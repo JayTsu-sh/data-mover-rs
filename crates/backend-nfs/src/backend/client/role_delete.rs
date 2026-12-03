@@ -1,7 +1,7 @@
 //! NFS 删除：私有产物清理与基于原观察的非递归源清理。
 use super::{
-    FType3, MAX_STALE_RETRIES, NFSStorage, is_retryable_with_invalidation, is_server_busy,
-    namespace_lookup,
+    FType3, MAX_STALE_RETRIES, NFSStorage, NfsPathEncoding, is_retryable_with_invalidation,
+    is_server_busy, namespace_lookup, valid_native_component,
 };
 use crate::model::{EntryKind, FailureClass, ObservedEntry, StoragePath, Transience};
 use crate::storage::artifacts::is_artifact_path;
@@ -34,14 +34,15 @@ impl NFSStorage {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(NfsProtocolFailure::protocol)?;
-        let (parent, current) = self.role_fresh_purge_child(path, native, name).await?;
+        let name = self.encode_name(name).map_err(classify_error)?;
+        let (parent, current) = self.role_fresh_purge_child(path, native, &name).await?;
         verify_current(expected, &current)?;
         // RFC 1813 §§3.3.12–13 / RFC 8881 §18.25：只删除此名称或空目录。
         // 协议没有 compare-and-unlink；调用方仍须排除并发源修改。
         let result = if kind == EntryKind::Directory {
-            self.mount.rmdir(parent, name).await
+            self.mount.rmdir(parent, &name).await
         } else {
-            self.mount.remove(parent, name).await
+            self.mount.remove(parent, &name).await
         };
         // 不复用旧 delete_file 的 stale/name 重试，也不清理目录中的隐藏产物。
         // 删除确认与 COMMIT 一样，须同时保留网络原因与未知结果。
@@ -58,12 +59,12 @@ impl NFSStorage {
         &self,
         path: &StoragePath,
         native: &Path,
-        name: &str,
+        name: &[u8],
     ) -> Result<(Bytes, NfsNamespaceObservation)> {
         let parent = native.parent().ok_or_else(NfsProtocolFailure::protocol)?;
         // 从原绑定根按当前名字重新解析父目录，拒绝根被替换或移除。
         let directory = namespace_lookup::lookup_handle(
-            self.mount.as_ref().as_ref(),
+            self,
             &self.root,
             &self.root_fh,
             &self.cache_root_fh,
@@ -105,7 +106,7 @@ impl NFSStorage {
         loop {
             let page = self.cleanup_page(directory, &mut handle, cookie).await?;
             for entry in page.entries {
-                let path = child(directory, &entry.file_name)?;
+                let path = child(directory, &entry.file_name, self.path_encoding)?;
                 if is_artifact_path(&path.to_string_lossy()) {
                     artifacts.push((path, entry));
                 } else if require_empty {
@@ -149,7 +150,7 @@ impl NFSStorage {
             loop {
                 let page = self.cleanup_page(&path, &mut handle, cookie).await?;
                 for entry in page.entries {
-                    pending.push((child(&path, &entry.file_name)?, entry));
+                    pending.push((child(&path, &entry.file_name, self.path_encoding)?, entry));
                 }
                 if page.eof {
                     break;
@@ -209,19 +210,20 @@ fn attributes_failure(error: NfsError) -> NfsProtocolFailure {
     failure
 }
 
-fn child(parent: &Path, name: &str) -> Result<PathBuf> {
-    if matches!(name, "" | "." | "..")
-        || name.contains('/')
-        || name.contains(char::REPLACEMENT_CHARACTER)
-    {
+fn child(parent: &Path, raw_name: &[u8], encoding: NfsPathEncoding) -> Result<PathBuf> {
+    let name = encoding.decode(raw_name).ok_or_else(|| {
+        NfsProtocolFailure::new(FailureClass::Unsupported, Transience::Permanent)
+            .with_status("NFS cleanup encountered an undecodable path component")
+    })?;
+    if !valid_native_component(&name) {
         return Err(NfsProtocolFailure::protocol());
     }
-    Ok(parent.join(name))
+    Ok(parent.join(name.as_ref()))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{attributes_failure, child};
+    use super::{NfsPathEncoding, attributes_failure, child};
     use crate::model::FailureClass;
     use nfs_rs::{Nfs3ErrorCode, Nfs4ErrorCode, NfsError};
 
@@ -246,11 +248,16 @@ mod tests {
 
     #[test]
     fn cleanup_rejects_directory_navigation_names() {
-        for name in [".", ".."] {
-            assert!(child(Path::new("artifact"), name).is_err(), "{name}");
+        for name in [b".".as_slice(), b".."] {
+            assert!(
+                child(Path::new("artifact"), name, NfsPathEncoding::Utf8).is_err(),
+                "{name:?}"
+            );
         }
         assert_eq!(
-            child(Path::new("artifact"), "file").ok().as_deref(),
+            child(Path::new("artifact"), b"file", NfsPathEncoding::Utf8)
+                .ok()
+                .as_deref(),
             Some(Path::new("artifact/file"))
         );
     }

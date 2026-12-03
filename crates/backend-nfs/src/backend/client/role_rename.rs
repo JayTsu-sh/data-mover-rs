@@ -128,7 +128,12 @@ impl RenameCalls for MountRename<'_> {
     async fn rename(&self, from_parent: Bytes, to_parent: Bytes) -> Result<(), NfsError> {
         self.storage
             .mount
-            .rename(from_parent, self.from_name, to_parent, self.to_name)
+            .rename(
+                from_parent,
+                &self.storage.encode_name(self.from_name)?,
+                to_parent,
+                &self.storage.encode_name(self.to_name)?,
+            )
             .await
     }
 

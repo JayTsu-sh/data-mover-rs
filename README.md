@@ -35,6 +35,28 @@ Path names are decoded once at the backend boundary. Encode a literal `#` or `?`
 S3 access and secret keys remain raw URL credential text, while SMB credentials may be encoded.
 A literal `%20` in a path name is written `%2520` in its URL.
 
+For NFS, `path-component-encoding` selects how names inside the export are
+represented on that endpoint. It applies to directory entries and to components
+of the optional `:/prefix`. Each source or destination URL can select `utf-8`
+(the default), `gbk`, or `gb18030`. For example,
+`nfs://nas/export:/资料?version=3&path-component-encoding=gbk` looks up the
+prefix `资料` using GBK bytes. The export path uses the NFS mount URL's path syntax.
+
+To copy GBK names from one NFS export to a UTF-8 NFS export, configure each URL:
+
+```text
+source      nfs://old-nas/export?version=3&path-component-encoding=gbk
+destination nfs://new-nas/export?version=3&path-component-encoding=utf-8
+```
+
+A directory entry that cannot be decoded and re-encoded to the same bytes is
+reported as a permanent entry failure with its raw name. Listing still returns
+its valid siblings. An outgoing name the destination encoding cannot represent
+is refused before the file or its staging data is created. The configured
+encoding must match the name bytes served by NFS. Changing it invalidates scan
+checkpoints for that endpoint. Symbolic link names use this setting, and their
+stored target bytes are carried as link content.
+
 S3 URL options (the query; leave one out for its default):
 
 | Option | Values | Default |

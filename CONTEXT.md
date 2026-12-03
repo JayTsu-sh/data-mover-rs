@@ -24,6 +24,9 @@ _Avoid_: Protocol, driver, client
 A storage backend that can act as either the source or destination of transfers with every other supported backend and participates in the common core capabilities.
 _Avoid_: Adapter, integration
 
+**NFS path component encoding**:
+The character encoding an NFS endpoint uses for the names of files, directories, and other entries in its namespace.
+
 **HDFS backend**:
 The first-class storage backend that accesses Hadoop Distributed File System clusters through `hdfs-native`.
 _Avoid_: HDFS protocol, HDFS adapter

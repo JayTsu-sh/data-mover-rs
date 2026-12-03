@@ -1097,18 +1097,19 @@ pub(super) mod tests {
     #[test]
     fn final_and_stage_paths_are_confined() {
         assert!(
-            checked_final(&StoragePath::new("file").unwrap_or_else(|error| panic!("{error}")))
+            checked_final(&StoragePath::new("file").unwrap_or_else(|error| panic!("{error}")), NfsPathEncoding::Utf8)
                 .is_ok()
         );
-        assert!(checked_final(&StoragePath::root()).is_err());
+        assert!(checked_final(&StoragePath::root(), NfsPathEncoding::Utf8).is_err());
         assert!(
-            checked_final(&StoragePath::new("../escape").unwrap_or_else(|error| panic!("{error}")))
+            checked_final(&StoragePath::new("../escape").unwrap_or_else(|error| panic!("{error}")), NfsPathEncoding::Utf8)
                 .is_err()
         );
         assert!(
             checked_final(
                 &StoragePath::new("nested/.data-mover-forged")
-                    .unwrap_or_else(|error| panic!("{error}"))
+                    .unwrap_or_else(|error| panic!("{error}")),
+                NfsPathEncoding::Utf8,
             )
             .is_err()
         );

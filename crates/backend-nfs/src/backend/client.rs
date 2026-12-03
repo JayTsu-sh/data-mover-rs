@@ -1,4 +1,5 @@
 // 标准库
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -34,6 +35,7 @@ use crate::storage::backends::nfs::source::{
     NfsProtocolFailure, NfsReadCursor, NfsSourceObservation, NfsSourceProtocol,
 };
 use crate::storage::backends::nfs::staged::{NfsStageFile, NfsStagedProtocol};
+use crate::storage::endpoint::{NfsPathEncoding, PATH_COMPONENT_ENCODING, decode_nfs_prefix};
 use crate::transfer_concurrency::{
     TransferBackend, TransferConcurrency, resolve_transfer_concurrency,
 };
@@ -52,6 +54,14 @@ mod role_rename;
 mod role_symlink;
 
 pub use owner::{owner_id, owners_are_strings};
+
+/// 检查解码后的名称能否作为一段本机路径使用。
+fn valid_native_component(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && !name.contains(['/', '\0'])
+        && (!cfg!(windows)
+            || matches!(Path::new(name).components().next(), Some(Component::Normal(part)) if part == name))
+}
 
 /// 将 `nfs_rs::Time` 转换为纳秒时间戳
 fn time_to_i64(time: Time) -> i64 {
@@ -634,12 +644,7 @@ impl NfsNamespaceProtocol for NFSStorage {
         path: &crate::model::StoragePath,
     ) -> std::result::Result<Bytes, NfsProtocolFailure> {
         let object = self.role_lookup_fh(Path::new(path.as_str())).await?;
-        let target = self
-            .mount
-            .readlink(object.fh)
-            .await
-            .map_err(crate::storage::backends::nfs::protocol::classify_error)?;
-        Ok(Bytes::from(target))
+        self.mount.readlink(object.fh).await.map_err(classify_error)
     }
 
     /// Creates one level, with stale-parent recovery in `src/storage/backends/nfs/client/role_namespace.rs`.
@@ -1176,6 +1181,7 @@ pub struct NFSStorage {
     root_fh: Bytes,
     /// 根路径（NFS 路径始终用 '/' 分隔，不依赖平台 `PathBuf`）
     root: Arc<String>,
+    path_encoding: NfsPathEncoding,
     /// 存储配置
     pub config: StorageConfig,
     /// 每次成功复核根绑定后递增，用于合并并发刷新。
@@ -1199,6 +1205,12 @@ fn build_cache_root_fh(server_id: u64, raw_fh: &Bytes) -> Bytes {
 }
 
 impl NFSStorage {
+    fn encode_name<'a>(&self, name: &'a str) -> nfs_rs::Result<Cow<'a, [u8]>> {
+        self.path_encoding.encode(name).map_err(|error| {
+            NfsError::InvalidInput(format!("{}: {error}", self.path_encoding.name()))
+        })
+    }
+
     fn role_namespace_observation(
         &self,
         path: &crate::model::StoragePath,
@@ -1232,7 +1244,7 @@ impl NFSStorage {
     ) -> std::result::Result<(Bytes, Attr), NfsProtocolFailure> {
         if fresh {
             return namespace_lookup::lookup(
-                self.mount.as_ref().as_ref(),
+                self,
                 &self.root,
                 &self.root_fh,
                 &self.cache_root_fh,
@@ -1402,9 +1414,9 @@ impl NFSStorage {
     /// - `url`：NFS URL 字符串
     ///
     /// # 返回值
-    /// - `Ok((nfs_url, root_dir))`：解析成功，返回标准 NFS URL 和根目录路径
+    /// - `Ok((nfs_url, root_dir, encoding))`：挂载 URL、根目录路径和路径分量编码
     /// - `Err(StorageError)`：解析失败，返回错误信息
-    fn parse_nfs_url(url: &str) -> Result<(String, String)> {
+    fn parse_nfs_url(url: &str) -> Result<(String, String, NfsPathEncoding)> {
         let without_scheme = url.strip_prefix("nfs://").ok_or_else(|| {
             let msg = format!("Invalid NFS URL format: {url}");
             error!("{msg}");
@@ -1426,9 +1438,23 @@ impl NFSStorage {
             || (path_part.to_string(), String::new()),
             |(p, r)| (p.to_string(), r.trim_matches('/').to_string()),
         );
-        let root_dir = crate::storage::endpoint::decode_nfs_prefix(&encoded_root_dir)
+        let root_dir = decode_nfs_prefix(&encoded_root_dir)
             .map_err(|error| StorageError::UrlParseError(error.to_string()))?;
+        let encoding = NfsPathEncoding::from_query(if nfs_path.contains('#') {
+            ""
+        } else {
+            query_part
+        })
+        .map_err(|error| StorageError::UrlParseError(error.to_string()))?;
 
+        let query_part = query_part
+            .split('&')
+            .filter(|part| {
+                !form_urlencoded::parse(part.as_bytes())
+                    .any(|(name, _)| name == PATH_COMPONENT_ENCODING)
+            })
+            .collect::<Vec<_>>()
+            .join("&");
         // 检查query_part是否包含uid和gid参数
         let query_has_user = query_part.contains("uid=");
         let query_has_group = query_part.contains("gid=");
@@ -1450,7 +1476,7 @@ impl NFSStorage {
 
         let nfs_url = format!("nfs://{server_part}{nfs_path}{query_suffix}");
 
-        Ok((nfs_url, root_dir))
+        Ok((nfs_url, root_dir, encoding))
     }
 
     /// 内部方法：解析 URL、挂载 NFS、构建初始 storage 实例
@@ -1460,7 +1486,7 @@ impl NFSStorage {
         block_size: Option<u64>,
         concurrency: Option<TransferConcurrency>,
     ) -> Result<(Self, String)> {
-        let (nfs_url, root_dir) = Self::parse_nfs_url(url)?;
+        let (nfs_url, root_dir, path_encoding) = Self::parse_nfs_url(url)?;
         info!(
             "Mounting NFS at: {:?} with root dir: {:?}",
             nfs_url, root_dir
@@ -1524,12 +1550,13 @@ impl NFSStorage {
             rsize, wsize, read_chunk_bytes, write_chunk_bytes
         );
 
-        let sid = get_or_assign_server_id(&nfs_url);
+        let sid = get_or_assign_server_id(&format!("{nfs_url}#{}", path_encoding.name()));
         let cache_fh = build_cache_root_fh(sid, &mount_fh);
         let storage = NFSStorage {
             root_fh: mount_fh,
             mount: Arc::new(mount),
             root: Arc::new(String::new()),
+            path_encoding,
             config: StorageConfig {
                 read_chunk_bytes,
                 write_chunk_bytes,
@@ -1629,9 +1656,10 @@ impl NFSStorage {
     async fn do_refresh_root_fh(&self) -> std::result::Result<(), NfsProtocolFailure> {
         let mut current_fh = self.mount.getfh().await;
         for component in self.root.split('/').filter(|s| !s.is_empty()) {
+            let encoded = self.encode_name(component).map_err(classify_error)?;
             let object = self
                 .mount
-                .lookup(current_fh, component)
+                .lookup(current_fh, &encoded)
                 .await
                 .map_err(|error| {
                     namespace_lookup::failed_root_lookup(error, &self.cache_root_fh)
@@ -1760,7 +1788,13 @@ impl NFSStorage {
             // 使用异步lookup调用
             let mount = self.mount.clone();
             let current_fh_clone = current_fh.clone();
-            match mount.lookup(current_fh_clone, dirname).await {
+            let encoded = self
+                .encode_name(dirname)
+                .map_err(|error| LookupFailure::Component {
+                    dirname: dirname.clone(),
+                    error,
+                })?;
+            match mount.lookup(current_fh_clone, &encoded).await {
                 Ok(obj) => {
                     // 目录已存在，继续使用现有句柄
                     current_fh = obj.fh.clone();
@@ -1835,6 +1869,7 @@ impl NFSStorage {
             ));
         };
 
+        let filename = self.encode_name(filename).map_err(classify_error)?;
         for attempt in 0..=MAX_STALE_RETRIES {
             // 获取父目录 fh（利用缓存；重试时缓存已被清除，会重新 lookup）
             let parent_fh = if parents.is_empty() {
@@ -1845,7 +1880,7 @@ impl NFSStorage {
             };
 
             // 调用 mount.open()：v3 内部走 lookup，v4.1 建立 stateid
-            match self.mount.open(parent_fh, filename, access).await {
+            match self.mount.open(parent_fh, &filename, access).await {
                 Ok(obj) => return Ok(NFSFileHandle::new(obj.fh, path.to_path_buf())),
                 Err(e) => {
                     if is_retryable_with_invalidation(&e) && attempt < MAX_STALE_RETRIES {
@@ -1893,11 +1928,11 @@ impl NFSStorage {
         // 提取文件名
         let filename = relative_path
             .file_name()
+            .and_then(|name| name.to_str())
             .ok_or_else(|| {
                 NfsProtocolFailure::new(FailureClass::InvalidInput, Transience::Permanent)
-            })?
-            .to_string_lossy()
-            .to_string();
+            })?;
+        let filename = self.encode_name(filename).map_err(classify_error)?;
 
         for attempt in 0..=MAX_STALE_RETRIES {
             // 查找文件父目录
@@ -1909,7 +1944,7 @@ impl NFSStorage {
                 self.role_lookup_fh(parent).await?
             } else {
                 trace!("Parent directory of {:?} is root directory", relative_path);
-                self.mount.lookup_path("/").await.map_err(classify_error)?
+                self.mount.lookup_path(b"/").await.map_err(classify_error)?
             };
 
             // 删除文件 - 使用父目录的file handle
@@ -2100,7 +2135,8 @@ pub async fn create_nfs_role_storage(
         .map_err(|error| StorageError::UrlParseError(error.to_string()))?;
     let (storage, root_dir) = NFSStorage::mount_and_build(url, block_size, concurrency).await?;
     let storage = storage.attach_root(root_dir, ensure_dir).await?;
-    crate::storage::backends::nfs::connect(Arc::new(storage), identity)
+    let path_encoding = storage.path_encoding;
+    crate::storage::backends::nfs::connect(Arc::new(storage), identity, path_encoding)
         .map_err(|error| StorageError::ConfigError(error.to_string()))
 }
 
@@ -2139,9 +2175,9 @@ impl NFSStorage {
         // 提取目录名
         let dirname = relative_path
             .file_name()
-            .ok_or_else(NfsProtocolFailure::protocol)?
-            .to_string_lossy()
-            .to_string();
+            .and_then(|name| name.to_str())
+            .ok_or_else(NfsProtocolFailure::protocol)?;
+        let dirname = self.encode_name(dirname).map_err(classify_error)?;
 
         // 查找父目录
         let parent_path = relative_path
@@ -2319,43 +2355,45 @@ mod tests {
     #[test]
     fn test_parse_nfs_url() {
         // 测试标准格式：nfs://server/path:root_dir
-        let (nfs_url, root_dir) = NFSStorage::parse_nfs_url("nfs://server/path:root_dir")
+        let (nfs_url, root_dir, _) = NFSStorage::parse_nfs_url("nfs://server/path:root_dir")
             .assert_value("test value should be present");
         assert_eq!(nfs_url, "nfs://server/path?uid=0&gid=0");
         assert_eq!(root_dir, "root_dir");
 
         // 测试没有根目录的格式：nfs://server/path
-        let (nfs_url, root_dir) = NFSStorage::parse_nfs_url("nfs://server/path")
+        let (nfs_url, root_dir, _) = NFSStorage::parse_nfs_url("nfs://server/path")
             .assert_value("test value should be present");
         assert_eq!(nfs_url, "nfs://server/path?uid=0&gid=0");
         assert_eq!(root_dir, "");
 
         // 测试带有查询参数的格式
-        let (nfs_url, root_dir) = NFSStorage::parse_nfs_url("nfs://server/path:root_dir?foo=bar")
-            .assert_value("test value should be present");
+        let (nfs_url, root_dir, _) =
+            NFSStorage::parse_nfs_url("nfs://server/path:root_dir?foo=bar")
+                .assert_value("test value should be present");
         assert_eq!(nfs_url, "nfs://server/path?foo=bar&uid=0&gid=0");
         assert_eq!(root_dir, "root_dir");
 
         // 测试带有 uid 参数的格式
-        let (nfs_url, root_dir) = NFSStorage::parse_nfs_url("nfs://server/path?uid=1000")
+        let (nfs_url, root_dir, _) = NFSStorage::parse_nfs_url("nfs://server/path?uid=1000")
             .assert_value("test value should be present");
         assert_eq!(nfs_url, "nfs://server/path?uid=1000&gid=0");
         assert_eq!(root_dir, "");
 
         // 测试带有 gid 参数的格式
-        let (nfs_url, root_dir) = NFSStorage::parse_nfs_url("nfs://server/path?gid=1000")
+        let (nfs_url, root_dir, _) = NFSStorage::parse_nfs_url("nfs://server/path?gid=1000")
             .assert_value("test value should be present");
         assert_eq!(nfs_url, "nfs://server/path?gid=1000&uid=0");
         assert_eq!(root_dir, "");
 
         // 测试带有 uid 和 gid 参数的格式
-        let (nfs_url, root_dir) = NFSStorage::parse_nfs_url("nfs://server/path?uid=1000&gid=1000")
-            .assert_value("test value should be present");
+        let (nfs_url, root_dir, _) =
+            NFSStorage::parse_nfs_url("nfs://server/path?uid=1000&gid=1000")
+                .assert_value("test value should be present");
         assert_eq!(nfs_url, "nfs://server/path?uid=1000&gid=1000");
         assert_eq!(root_dir, "");
 
         // 测试没有路径的格式：nfs://server
-        let (nfs_url, root_dir) =
+        let (nfs_url, root_dir, _) =
             NFSStorage::parse_nfs_url("nfs://server").assert_value("test value should be present");
         assert_eq!(nfs_url, "nfs://server/?uid=0&gid=0");
         assert_eq!(root_dir, "");
@@ -2381,7 +2419,7 @@ mod tests {
         assert!(NFSStorage::parse_nfs_url("nfs://server/path?uid=0#x&readdir-buffer=1").is_ok());
 
         // 测试带前导斜杠的 root_dir
-        let (nfs_url, root_dir) = NFSStorage::parse_nfs_url("nfs://server/path:/prefix/dir")
+        let (nfs_url, root_dir, _) = NFSStorage::parse_nfs_url("nfs://server/path:/prefix/dir")
             .assert_value("test value should be present");
         assert_eq!(nfs_url, "nfs://server/path?uid=0&gid=0");
         assert_eq!(root_dir, "prefix/dir");
@@ -2394,7 +2432,7 @@ mod tests {
             ("100%25", "100%"),
         ] {
             let url = format!("nfs://server/path:{input}");
-            let (_, root_dir) =
+            let (_, root_dir, _) =
                 NFSStorage::parse_nfs_url(&url).assert_value("NFS URL prefix should parse");
             assert_eq!(root_dir, expected, "{url}");
         }

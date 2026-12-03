@@ -96,7 +96,15 @@ async fn nested_listing_looks_up_only_the_child_name() {
         attr: None,
         ..entry("file", FType3::NF3REG, b"")
     })]);
-    let end = drain_readdirplus(&directory, entries, &mut pages, NFSVersion::NFSv3, &lookup).await;
+    let end = drain_readdirplus(
+        &directory,
+        entries,
+        &mut pages,
+        NFSVersion::NFSv3,
+        &lookup,
+        NfsPathEncoding::Utf8,
+    )
+    .await;
     assert!(matches!(end, Ok(NfsReadEnd::Complete)));
     assert_eq!(outcome(&pages.children), (vec!["level/inner/file"], vec![]));
     assert_eq!(lookup.asked(), ["LOOKUP file", "GETATTR fh-looked-up"]);
@@ -181,6 +189,7 @@ async fn completion_aborts_on_parent_staleness_transport_and_throttling() {
             &mut pages,
             NFSVersion::NFSv3,
             &lookup,
+            NfsPathEncoding::Utf8,
         )
         .await;
         assert!(matches!(end, Err(failure) if failure.restart == restart));
@@ -201,7 +210,10 @@ async fn completion_skips_hidden_invalid_replayed_and_stopped_children() {
     let entries = stream::iter([
         Ok(incomplete(".data-mover-test.stage")),
         Ok(incomplete("replayed")),
-        Ok(incomplete("bad\u{fffd}name")),
+        Ok(nfs_rs::ReaddirplusEntry {
+            file_name: Bytes::from_static(b"bad\xffname"),
+            ..incomplete("bad-name")
+        }),
         Ok(incomplete("../outside")),
     ]);
     let end = drain_readdirplus(
@@ -210,6 +222,7 @@ async fn completion_skips_hidden_invalid_replayed_and_stopped_children() {
         &mut pages,
         NFSVersion::NFSv3,
         &NoLookup,
+        NfsPathEncoding::Utf8,
     )
     .await;
     assert!(matches!(end, Ok(NfsReadEnd::Complete)));
@@ -228,6 +241,7 @@ async fn completion_skips_hidden_invalid_replayed_and_stopped_children() {
         &mut pages,
         NFSVersion::NFSv3,
         &NoLookup,
+        NfsPathEncoding::Utf8,
     )
     .await;
     assert!(matches!(end, Ok(NfsReadEnd::Stopped)));

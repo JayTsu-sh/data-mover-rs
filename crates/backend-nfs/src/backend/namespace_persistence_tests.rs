@@ -21,6 +21,7 @@ use crate::model::{
 };
 use crate::storage::backends::nfs::source::NfsProtocolFailure;
 use crate::storage::backends::nfs::staged::{NfsStageFile, NfsStagedProtocol};
+use crate::storage::endpoint::NfsPathEncoding;
 use crate::storage::{InlineOwnership, Namespace, StorageRoleFailure};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -227,6 +228,7 @@ fn fixture() -> Result<(NfsNamespaceAdapter, Arc<State>, StoragePath)> {
         protocol.clone(),
         BackendIdentity::new(BackendKind::Nfs, "persist")?,
         Some(protocol),
+        NfsPathEncoding::Utf8,
     );
     Ok((namespace, state, StoragePath::new("dir/file")?))
 }

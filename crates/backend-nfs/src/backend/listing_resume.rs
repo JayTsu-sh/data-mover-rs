@@ -111,7 +111,7 @@ impl Taken {
 
     /// Whether the entry `(fileid, name)` has not been taken yet (always, once the listing no
     /// longer remembers).
-    pub(super) fn first_sight(&mut self, fileid: u64, name: &str) -> bool {
+    pub(super) fn first_sight(&mut self, fileid: u64, name: &[u8]) -> bool {
         self.pending = None;
         let Some(digests) = &self.digests else {
             return true;
@@ -243,11 +243,11 @@ mod tests {
     #[test]
     fn an_entry_is_remembered_once_taken() {
         let mut taken = Taken::new();
-        assert!(taken.first_sight(1, "a\u{fffd}"));
-        assert!(taken.first_sight(1, "a\u{fffd}"), "looked at, not taken");
+        assert!(taken.first_sight(1, b"a\xFF"));
+        assert!(taken.first_sight(1, b"a\xFF"), "looked at, not taken");
         taken.take();
-        assert!(!taken.first_sight(1, "a\u{fffd}"));
-        assert!(taken.first_sight(2, "a\u{fffd}"));
+        assert!(!taken.first_sight(1, b"a\xFF"));
+        assert!(taken.first_sight(2, b"a\xFF"));
         taken.take();
         assert!(taken.progressed());
         assert!(!taken.progressed());
@@ -260,10 +260,10 @@ mod tests {
     fn remembering_is_bounded() {
         let mut taken = Taken::new();
         for fileid in 0..=u64::try_from(MAX_REMEMBERED).unwrap_or(u64::MAX) {
-            assert!(taken.first_sight(fileid, "f"));
+            assert!(taken.first_sight(fileid, b"f"));
             taken.take();
         }
         assert!(!taken.remembers());
-        assert!(taken.first_sight(0, "f"), "no longer remembered");
+        assert!(taken.first_sight(0, b"f"), "no longer remembered");
     }
 }

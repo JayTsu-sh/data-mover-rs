@@ -8,6 +8,7 @@ use std::time::Duration;
 use std::{error::Error, io};
 
 use bytes::{Buf, BufMut, Bytes};
+use futures::TryStreamExt;
 use nfs_rs::{Nfs3ErrorCode, NfsError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -21,7 +22,7 @@ use crate::model::{
     MetadataProvenance, ObservedEntry, SourceIdentity, SourceVersion, StoragePath,
     StorageTimestamp, TimePrecision, TimestampMetadata, Transience,
 };
-use crate::storage::{PurgeOutcome, ReadRequest, StorageRoleFailure};
+use crate::storage::{ListRequest, PurgeOutcome, ReadRequest, StorageRoleFailure};
 
 const NFS_PROGRAM: u32 = 100_003;
 const MOUNT_PROGRAM: u32 = 100_005;
@@ -31,6 +32,9 @@ const ORIGINAL: &[u8] = b"original";
 const REPLACEMENT: &[u8] = b"replacement";
 const NESTED: &[u8] = b"nested-parent";
 const LINKED_FILE: &[u8] = b"linked-file";
+const GBK_ROOT: &[u8] = b"\xd7\xca\xc1\xcf"; // 资料
+const GBK_FILE: &[u8] = b"\xb2\xe2\xca\xd4"; // 测试
+const INVALID_NAME: &[u8] = b"bad\xffname";
 
 #[derive(Clone, Copy)]
 enum RootReply {
@@ -98,7 +102,7 @@ impl Server {
         let mut lookups = self.lookups.lock().unwrap();
         lookups.push((parent.clone(), name.clone()));
         match (parent.as_ref(), name.as_ref()) {
-            (EXPORT, b"configured") => match self.next_root {
+            (EXPORT, b"configured" | GBK_ROOT) => match self.next_root {
                 _ if lookups.len() == 1 => lookup_ok(ORIGINAL, 2),
                 RootReply::Same => lookup_ok(ORIGINAL, 2),
                 RootReply::Replaced => lookup_ok(REPLACEMENT, 2),
@@ -115,7 +119,9 @@ impl Server {
                 payload.extend_from_slice(&[0; 8]); // No object or parent attributes.
                 payload
             }
-            (ORIGINAL | REPLACEMENT | NESTED, b"purge") => lookup_ok(LINKED_FILE, 1),
+            (ORIGINAL, GBK_FILE) | (ORIGINAL | REPLACEMENT | NESTED, b"purge") => {
+                lookup_ok(LINKED_FILE, 1)
+            }
             (ORIGINAL, b"absent") => lookup_error(2),
             (ORIGINAL, b"denied") => lookup_error(13), // NFS3ERR_ACCES.
             _ => panic!("unexpected LOOKUP {parent:?}/{name:?}"),
@@ -160,6 +166,7 @@ impl Server {
                 }
                 (ACL_PROGRAM, 0) | (MOUNT_PROGRAM, 3) => Vec::new(), // NFSACL NULL, MOUNT UMNT.
                 (NFS_PROGRAM, 3) => self.lookup(request),
+                (NFS_PROGRAM, 17) => encoded_directory(request),
                 (NFS_PROGRAM, 12) => {
                     let parent = take_opaque(&mut request);
                     let name = take_opaque(&mut request);
@@ -183,6 +190,77 @@ impl Server {
             }
         }
     }
+}
+
+fn encoded_directory(mut request: Bytes) -> Vec<u8> {
+    assert_eq!(take_opaque(&mut request).as_ref(), ORIGINAL);
+    let mut reply = vec![0; 16]; // NFS3_OK, no directory attributes, zero cookie verifier.
+    for (fileid, name, handle) in [(1, GBK_FILE, LINKED_FILE), (2, INVALID_NAME, b"bad")] {
+        reply.put_u32(1);
+        reply.put_u64(fileid);
+        opaque(&mut reply, name);
+        reply.put_u64(fileid);
+        reply.put_u32(1); // Entry attributes present.
+        reply.put_u32(1); // NF3REG.
+        reply.extend_from_slice(&[0; 80]);
+        reply.put_u32(1); // Entry file handle present.
+        opaque(&mut reply, handle);
+    }
+    reply.put_u32(0); // No next entry.
+    reply.put_u32(1); // EOF.
+    reply
+}
+
+#[tokio::test]
+async fn gbk_listing_preserves_raw_failures_and_uses_original_bytes_for_lookup_and_delete() {
+    timeout(Duration::from_secs(5), async {
+        let (url, server, task) = start_server(RootReply::Same).await;
+        let url = url.replace(":configured", ":资料") + "&path-component-encoding=gbk";
+        let storage = create_nfs_role_storage(&url, None, false, None)
+            .await
+            .unwrap();
+        let namespace = storage.namespace().unwrap();
+        assert_eq!(namespace.listing_resume_key(), b"gbk");
+        let mut listing = namespace.list(ListRequest::new(
+            StoragePath::root(),
+            CancellationToken::new(),
+        ));
+        let page = listing.try_next().await.unwrap().unwrap();
+        assert_eq!(page.children.len(), 1);
+        assert_eq!(page.children[0].name(), "测试");
+        assert_eq!(page.failures.len(), 1);
+        assert_eq!(page.failures[0].raw_name.as_deref(), Some(INVALID_NAME));
+        assert_eq!(page.failures[0].failure.transience(), Transience::Permanent);
+        assert!(listing.try_next().await.unwrap().is_none());
+        drop(listing);
+
+        let path = StoragePath::new("测试").unwrap();
+        namespace.stat(&path, true).await.unwrap();
+        assert!(
+            namespace
+                .stat(&StoragePath::new("😀").unwrap(), true)
+                .await
+                .is_err()
+        );
+        namespace.delete(&path).await.unwrap();
+        drop(namespace);
+        drop(storage);
+        task.await.unwrap().unwrap();
+        assert!(
+            server
+                .lookups
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(parent, name)| { parent.as_ref() == ORIGINAL && name.as_ref() == GBK_FILE })
+        );
+        assert_eq!(
+            server.removals.lock().unwrap().as_slice(),
+            &[(Bytes::from_static(ORIGINAL), Bytes::from_static(GBK_FILE))]
+        );
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -266,6 +344,7 @@ async fn stale_lookup_keeps_the_configured_root_binding() {
 async fn protected_purge_refuses_a_changed_root_before_removing_a_matching_handle() {
     for (next_root, path) in [
         (RootReply::Same, "purge"),
+        (RootReply::Same, "测试"),
         (RootReply::Same, "nested/purge"),
         (RootReply::Same, "absent"),
         (RootReply::Replaced, "purge"),
@@ -273,6 +352,11 @@ async fn protected_purge_refuses_a_changed_root_before_removing_a_matching_handl
     ] {
         timeout(Duration::from_secs(5), async {
             let (url, server, task) = start_server(next_root).await;
+            let url = if path == "测试" {
+                url + "&path-component-encoding=gbk"
+            } else {
+                url
+            };
             let storage = create_nfs_role_storage(&url, None, false, None)
                 .await
                 .unwrap();
@@ -309,12 +393,13 @@ async fn protected_purge_refuses_a_changed_root_before_removing_a_matching_handl
             let removals = server.removals.lock().unwrap();
 
             match (next_root, path) {
-                (RootReply::Same, "purge" | "nested/purge") => {
-                    let parent = if path == "purge" { ORIGINAL } else { NESTED };
+                (RootReply::Same, "purge" | "nested/purge" | "测试") => {
+                    let parent = if path == "nested/purge" { NESTED } else { ORIGINAL };
+                    let name = if path == "测试" { GBK_FILE } else { b"purge" };
                     assert!(matches!(result, Ok(PurgeOutcome::Deleted { records: 1 })));
                     assert_eq!(
                         removals.as_slice(),
-                        &[(Bytes::from_static(parent), Bytes::from_static(b"purge"))]
+                        &[(Bytes::from_static(parent), Bytes::from_static(name))]
                     );
                 }
                 (RootReply::Same, _) => {

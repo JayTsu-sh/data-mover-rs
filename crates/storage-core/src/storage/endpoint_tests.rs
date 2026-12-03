@@ -40,6 +40,38 @@ fn nfs_export_colon_prefix_equals_the_joined_path_and_is_normalized() -> TestRes
 }
 
 #[test]
+fn nfs_path_component_encoding_validates_options_and_derives_prefix_from_wire_bytes() -> TestResult
+{
+    assert_eq!(
+        text(nfs("nfs://h/vol:?path-component-encoding=gbk"))?,
+        "nfs://h/vol"
+    );
+    assert_eq!(
+        text(nfs("nfs://h/vol:测试?path-component-encoding=GBK"))?,
+        "nfs://h/vol/%B2%E2%CA%D4"
+    );
+    assert_eq!(
+        text(nfs(
+            "nfs://h/vol:%E6%B5%8B%E8%AF%95?path-component-encoding=gb18030"
+        ))?,
+        "nfs://h/vol/%B2%E2%CA%D4"
+    );
+    assert_eq!(
+        text(nfs("nfs://h/vol:测试?path-component-encoding=utf-8"))?,
+        "nfs://h/vol/%E6%B5%8B%E8%AF%95"
+    );
+    for suffix in [
+        "测试?path-component-encoding=unicode",
+        "测试?path-component-encoding=",
+        "测试?path-component-encoding=gbk&%70ath-component-encoding=utf-8",
+        "😀?path-component-encoding=gbk",
+    ] {
+        assert!(nfs(&format!("nfs://h/vol:{suffix}")).is_err(), "{suffix}");
+    }
+    Ok(())
+}
+
+#[test]
 fn nfs_ports_hosts_and_ipv6() -> TestResult {
     assert_eq!(text(nfs("nfs://h:2050/vol"))?, "nfs://h:2050/vol");
     // `nfsport=` wins over the authority port, as in nfs-rs.

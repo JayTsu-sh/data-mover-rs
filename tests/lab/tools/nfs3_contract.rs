@@ -113,7 +113,7 @@ async fn probe_nfs4_acl(
     file: &str,
     expect_setacl_unsupported: bool,
 ) -> ContractResult {
-    let object = mount.lookup_path(file).await?;
+    let object = mount.lookup_path(file.as_bytes()).await?;
     let acl = mount.getacl(object.fh.clone()).await?;
     eprintln!("nfs-rs GETACL returned {} ACE(s)", acl.aces.len());
     match mount.setacl(object.fh, &acl).await {
@@ -122,7 +122,7 @@ async fn probe_nfs4_acl(
             Ok(())
         }
         Ok(()) if !expect_setacl_unsupported => {
-            let fresh = mount.lookup_path(file).await?;
+            let fresh = mount.lookup_path(file.as_bytes()).await?;
             let read_back = mount.getacl(fresh.fh).await?;
             assert_acl_round_trip(&acl, &read_back)?;
             eprintln!("nfs-rs SETACL succeeded; GETACL read-back matched");
@@ -154,14 +154,14 @@ async fn seed_nfs4_fixture(
             prefix.push('/');
         }
         prefix.push_str(component);
-        if mount.lookup_path(&prefix).await.is_err() {
-            mount.mkdir_path(&prefix, 0o700).await?;
+        if mount.lookup_path(prefix.as_bytes()).await.is_err() {
+            mount.mkdir_path(prefix.as_bytes(), 0o700).await?;
         }
     }
     for relative in ["dir", "stale"] {
         let directory = format!("{root}/{relative}");
-        if mount.lookup_path(&directory).await.is_err() {
-            mount.mkdir_path(&directory, 0o700).await?;
+        if mount.lookup_path(directory.as_bytes()).await.is_err() {
+            mount.mkdir_path(directory.as_bytes(), 0o700).await?;
         }
     }
     for (relative, payload) in [
@@ -173,8 +173,8 @@ async fn seed_nfs4_fixture(
         ("stale/fixture.bin", b"stale-handle-fixture".as_slice()),
     ] {
         let file = format!("{root}/{relative}");
-        let _ = mount.remove_path(&file).await;
-        let created = mount.create_path(&file, Some(0o600)).await?;
+        let _ = mount.remove_path(file.as_bytes()).await;
+        let created = mount.create_path(file.as_bytes(), Some(0o600)).await?;
         let outcome = mount
             .write(created.fh.clone(), 0, Bytes::copy_from_slice(payload))
             .await?;
@@ -192,8 +192,10 @@ async fn seed_nfs4_fixture(
         mount.close(created.fh).await?;
     }
     let cancellation_file = format!("{root}/cancellation.bin");
-    let _ = mount.remove_path(&cancellation_file).await;
-    let created = mount.create_path(&cancellation_file, Some(0o600)).await?;
+    let _ = mount.remove_path(cancellation_file.as_bytes()).await;
+    let created = mount
+        .create_path(cancellation_file.as_bytes(), Some(0o600))
+        .await?;
     let chunk = Bytes::from(vec![0x5a; 64 * 1024]);
     let mut outcomes = Vec::with_capacity(8);
     for index in 0..8_u64 {
@@ -212,8 +214,8 @@ async fn seed_nfs4_fixture(
         .await?;
     mount.close(created.fh).await?;
     let link = format!("{root}/fixture.link");
-    let _ = mount.remove_path(&link).await;
-    mount.symlink_path("fixture.bin", &link).await?;
+    let _ = mount.remove_path(link.as_bytes()).await;
+    mount.symlink_path(b"fixture.bin", link.as_bytes()).await?;
     eprintln!("contract stage: probe raw nfs-rs ACL operations");
     probe_nfs4_acl(
         mount.as_ref(),
@@ -243,9 +245,9 @@ async fn validate_nfs4_stale_retry(
 
     let mount = nfs_rs::parse_url_and_mount(mount_url).await?;
     let native = format!("{root}/stale/fixture.bin");
-    let old = mount.lookup_path(&native).await?;
-    mount.remove_path(&native).await?;
-    let replacement = mount.create_path(&native, Some(0o600)).await?;
+    let old = mount.lookup_path(native.as_bytes()).await?;
+    mount.remove_path(native.as_bytes()).await?;
+    let replacement = mount.create_path(native.as_bytes(), Some(0o600)).await?;
     let payload = Bytes::from_static(b"stale-handle-fixture");
     let outcome = mount.write(replacement.fh.clone(), 0, payload).await?;
     mount
@@ -257,7 +259,7 @@ async fn validate_nfs4_stale_retry(
         )
         .await?;
     mount.close(replacement.fh).await?;
-    let fresh = mount.lookup_path(&native).await?;
+    let fresh = mount.lookup_path(native.as_bytes()).await?;
     if old.attr.as_ref().map(|attr| attr.fileid) == fresh.attr.as_ref().map(|attr| attr.fileid) {
         if require_identity_change {
             return Err("NFS stale fixture did not replace the file identity".into());

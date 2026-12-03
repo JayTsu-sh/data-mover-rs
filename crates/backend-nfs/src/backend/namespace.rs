@@ -15,6 +15,7 @@ use crate::model::{
     SymlinkTarget, SymlinkTargetEncoding, Transience,
 };
 use crate::storage::artifacts::{is_artifact_native, is_artifact_path};
+use crate::storage::endpoint::NfsPathEncoding;
 use crate::storage::{InlineOwnership, ListingFacts};
 use crate::storage::{
     ListRequest, ListingStream, Namespace, NamespaceCapabilities, PurgeFailure, PurgeOutcome,
@@ -26,10 +27,11 @@ pub struct NfsNamespaceAdapter {
     pub(super) protocol: Arc<dyn NfsNamespaceProtocol>,
     pub(super) identity: BackendIdentity,
     persistence: Option<Arc<dyn NfsStagedProtocol>>,
+    path_encoding: NfsPathEncoding,
     /// Leads every descent hint this namespace makes, so it reads only its own
-    /// (`listing::hinted_handle`): 8 bytes of the endpoint identity's digest. It keeps a hint from
-    /// another endpoint from being read by mistake; it is no proof — hints are plain bytes a
-    /// caller can make, and two endpoints given the same identity share a tag.
+    /// (`listing::hinted_handle`): 8 bytes of the endpoint identity and path encoding digest.
+    /// A tag prevents accidental cross-endpoint reuse. Hints are plain bytes and do not prove
+    /// a binding.
     pub(super) hint_tag: [u8; HINT_TAG_LEN],
 }
 
@@ -72,7 +74,7 @@ pub struct NfsUndescribedChild {
     pub failure: NfsProtocolFailure,
     /// What was wrong with it, for the diagnostic.
     pub reason: &'static str,
-    /// The name as nfs-rs decoded it, when no path can spell the child (see [`unnamed_child`]).
+    /// The original name bytes, when no path can spell the child (see [`unnamed_child`]).
     pub raw_name: Option<Bytes>,
 }
 
@@ -80,21 +82,18 @@ pub struct NfsUndescribedChild {
 pub type NfsListedChild = Result<NfsNamespaceObservation, NfsUndescribedChild>;
 
 /// A child of `directory` the role listing could not describe, blamed on the child's own path
-/// when it can be spelled and on the directory otherwise. A name nfs-rs decoded lossily (see
-/// [`lossily_decoded`]) cannot be trusted to spell the child, so it is blamed on the directory.
+/// when it can be spelled and on the directory otherwise.
 #[must_use]
 pub fn undescribed_child(
     directory: &StoragePath,
     child: &Path,
     reason: &'static str,
 ) -> NfsUndescribedChild {
-    let spelled = child.to_string_lossy();
     NfsUndescribedChild {
-        path: if lossily_decoded(&spelled) {
-            directory.clone()
-        } else {
-            StoragePath::new(spelled).unwrap_or_else(|_| directory.clone())
-        },
+        path: child
+            .to_str()
+            .and_then(|path| StoragePath::new(path).ok())
+            .unwrap_or_else(|| directory.clone()),
         // The server answered for the directory but not fully for this entry: a later look may
         // well succeed, so whether retrying helps is not known.
         failure: NfsProtocolFailure::new(FailureClass::Protocol, Transience::Unknown),
@@ -103,26 +102,15 @@ pub fn undescribed_child(
     }
 }
 
-/// A child of `directory` whose name the server sent in bytes that are not UTF-8. nfs-rs hands
-/// every name over as a `String`, replacing invalid bytes with U+FFFD, so the raw name is lost and
-/// the replaced one names a different entry (or none): a path built from it must not be listed,
-/// or the traversal would descend into it, find nothing, and count its whole subtree as gone.
-/// A name that really contains U+FFFD is reported the same way; it cannot be told apart.
+/// A child whose original name bytes cannot be represented in the configured encoding.
 #[must_use]
-pub fn unnamed_child(directory: &StoragePath, name: &str) -> NfsUndescribedChild {
+pub fn unnamed_child(directory: &StoragePath, name: &[u8]) -> NfsUndescribedChild {
     NfsUndescribedChild {
         path: directory.clone(),
         failure: NfsProtocolFailure::new(FailureClass::Unsupported, Transience::Permanent),
-        reason: "an NFS name is not UTF-8 (the NFS client replaced the invalid bytes), so no path \
-                 can spell it",
-        raw_name: Some(Bytes::copy_from_slice(name.as_bytes())),
+        reason: "an NFS name cannot be represented losslessly in the configured encoding",
+        raw_name: Some(Bytes::copy_from_slice(name)),
     }
-}
-
-/// Whether a name nfs-rs decoded may have been replaced: it holds U+FFFD.
-#[must_use]
-pub fn lossily_decoded(name: &str) -> bool {
-    name.contains(char::REPLACEMENT_CHARACTER)
 }
 
 /// How a READDIRPLUS read of a directory ended without a failure.
@@ -189,7 +177,7 @@ pub trait NfsListingPages: Send {
     /// already took — after it continued from a cookie the server may send part of a reply again,
     /// or the whole directory — which the reader then skips. The entry counts as taken once it is
     /// pushed or hidden.
-    fn first_sight(&mut self, fileid: u64, name: &str) -> bool;
+    fn first_sight(&mut self, fileid: u64, name: &[u8]) -> bool;
     /// Every entry of the server's reply up to `next` has been taken and the directory goes on:
     /// a later read continues from `next`. `false` when this read already reached `next`, so the
     /// server's cookies loop: the reader ends with [`NfsReadEnd::Repeated`].
@@ -264,14 +252,20 @@ impl NfsNamespaceAdapter {
         protocol: Arc<dyn NfsNamespaceProtocol>,
         identity: BackendIdentity,
         persistence: Option<Arc<dyn NfsStagedProtocol>>,
+        path_encoding: NfsPathEncoding,
     ) -> Self {
-        let digest = blake3::hash(identity.stable_id().as_bytes());
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(path_encoding.name().as_bytes());
+        hasher.update(&[0]);
+        hasher.update(identity.stable_id().as_bytes());
+        let digest = hasher.finalize();
         let mut hint_tag = [0_u8; HINT_TAG_LEN];
         hint_tag.copy_from_slice(&digest.as_bytes()[..HINT_TAG_LEN]);
         Self {
             protocol,
             identity,
             persistence,
+            path_encoding,
             hint_tag,
         }
     }
@@ -316,6 +310,10 @@ pub(super) fn undescribed(child: NfsUndescribedChild) -> EntryOperationFailure {
 
 #[async_trait]
 impl Namespace for NfsNamespaceAdapter {
+    fn listing_resume_key(&self) -> &[u8] {
+        self.path_encoding.name().as_bytes()
+    }
+
     async fn check_connectivity(&self) -> Result<(), StorageRoleFailure> {
         super::connectivity::check_root_listing(self).await
     }
@@ -734,7 +732,7 @@ mod tests {
     fn adapter(listing: Listing) -> NfsNamespaceAdapter {
         let identity = BackendIdentity::new(crate::model::BackendKind::Nfs, "nfs-listing-test")
             .unwrap_or_else(|error| panic!("{error}"));
-        NfsNamespaceAdapter::new(Arc::new(listing), identity, None)
+        NfsNamespaceAdapter::new(Arc::new(listing), identity, None, NfsPathEncoding::Utf8)
     }
 
     fn symlink_adapter(
@@ -747,7 +745,7 @@ mod tests {
         let identity = BackendIdentity::new(crate::model::BackendKind::Nfs, "nfs-symlink-test")
             .unwrap_or_else(|error| panic!("{error}"));
         (
-            NfsNamespaceAdapter::new(protocol.clone(), identity, None),
+            NfsNamespaceAdapter::new(protocol.clone(), identity, None, NfsPathEncoding::Utf8),
             protocol,
         )
     }
@@ -851,14 +849,13 @@ mod tests {
         assert!(failures[0].diagnostic().contains("omitted its attributes"));
     }
 
-    /// A name nfs-rs decoded lossily is a child no path can spell: a failure at the directory,
-    /// with the name as decoded, never a child listed under a path that names nothing (P7 C3).
+    /// An undecodable name produces a directory-scoped child failure with the original bytes.
     #[tokio::test]
-    async fn a_lossily_decoded_name_is_an_unnamed_failure() {
+    async fn an_undecodable_name_is_an_unnamed_failure() {
         let namespace = adapter(Listing(Some(|| {
             vec![
                 Ok(observed("d/a")),
-                Err(super::unnamed_child(&path("d"), "bad\u{FFFD}name")),
+                Err(super::unnamed_child(&path("d"), b"bad\xffname")),
             ]
         })));
         let page = list(&namespace, "d")
@@ -868,10 +865,7 @@ mod tests {
         assert_eq!(page.failures.len(), 1);
         let unnamed = &page.failures[0];
         assert_eq!(unnamed.name, None);
-        assert_eq!(
-            unnamed.raw_name.as_deref(),
-            Some("bad\u{FFFD}name".as_bytes())
-        );
+        assert_eq!(unnamed.raw_name.as_deref(), Some(b"bad\xffname".as_slice()));
         assert_eq!(unnamed.failure.path(), &path("d"));
         assert_eq!(unnamed.failure.class(), FailureClass::Unsupported);
         assert!(unnamed.failure.identity().is_some());

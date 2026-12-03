@@ -22,6 +22,7 @@ use crate::model::{
     TimestampMetadata, Transience,
 };
 use crate::storage::backends::nfs::source::NfsProtocolFailure;
+use crate::storage::endpoint::NfsPathEncoding;
 use crate::storage::{InlineOwnership, Namespace, PurgeOutcome, StorageRoleFailure};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -216,6 +217,7 @@ fn namespace(outcome: usize) -> Result<(NfsNamespaceAdapter, Arc<Protocol>)> {
         protocol.clone(),
         BackendIdentity::new(BackendKind::Nfs, "purge")?,
         None,
+        NfsPathEncoding::Utf8,
     );
     Ok((namespace, protocol))
 }

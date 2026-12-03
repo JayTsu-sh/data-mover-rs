@@ -21,6 +21,7 @@ use crate::model::{
     StorageTimestamp, TimePrecision, TimestampMetadata, Transience,
 };
 use crate::storage::backends::nfs::source::NfsProtocolFailure;
+use crate::storage::endpoint::NfsPathEncoding;
 use crate::storage::{Namespace, SourceDescriptor, StorageRoleFailure};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -131,7 +132,12 @@ fn fixture() -> Result<(NfsNamespaceAdapter, Arc<State>)> {
     let state = Arc::new(State::default());
     let identity = BackendIdentity::new(BackendKind::Nfs, "nfs-fresh-stat-test")?;
     Ok((
-        NfsNamespaceAdapter::new(Arc::new(Protocol(state.clone())), identity, None),
+        NfsNamespaceAdapter::new(
+            Arc::new(Protocol(state.clone())),
+            identity,
+            None,
+            NfsPathEncoding::Utf8,
+        ),
         state,
     ))
 }
