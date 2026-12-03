@@ -19,6 +19,7 @@ use super::{
     StorageConfig,
 };
 use crate::model::FailureClass;
+use crate::storage::endpoint::NfsPathEncoding;
 
 #[derive(Debug, Default)]
 struct CloseObserver {
@@ -120,6 +121,7 @@ fn staged_file(refuse: bool) -> (NfsRoleStageFile, Arc<CloseObserver>) {
         mount: Arc::new(Box::new(CloseMount(Arc::clone(&observer)))),
         root_fh: Bytes::from_static(b"root"),
         root: Arc::new(String::new()),
+        path_encoding: NfsPathEncoding::Utf8,
         config: StorageConfig {
             read_chunk_bytes: 4096,
             write_chunk_bytes: 4096,

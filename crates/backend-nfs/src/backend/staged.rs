@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -16,6 +16,7 @@ use crate::model::{
     AclEncoding, BackendIdentity, FailureClass, Operation, StoragePath, Transience,
 };
 use crate::storage::artifacts::is_artifact_native;
+use crate::storage::endpoint::NfsPathEncoding;
 use crate::storage::{
     ByteStream, CheckpointObservation, CopiedAclTarget, Metadata, MetadataMutation, PreparedStage,
     PublicationDisposition, PublicationEvidence, PublicationFailure, PublishRequest,
@@ -125,6 +126,7 @@ pub struct NfsStagedDestinationAdapter {
     prepared_handles: Mutex<HashMap<Bytes, Arc<dyn NfsStageFile>>>,
     metadata: Option<Arc<dyn Metadata>>,
     source: NfsReadSourceAdapter,
+    pub(super) path_encoding: NfsPathEncoding,
 }
 
 pub(super) enum NfsStageState {
@@ -167,12 +169,18 @@ impl NfsStagedDestinationAdapter {
             owned_stages: Mutex::new(HashSet::new()),
             prepared_handles: Mutex::new(HashMap::new()),
             metadata: None,
+            path_encoding: NfsPathEncoding::default(),
         }
     }
 
     #[must_use]
     pub fn with_metadata(mut self, metadata: Arc<dyn Metadata>) -> Self {
         self.metadata = Some(metadata);
+        self
+    }
+
+    pub(super) fn with_path_encoding(mut self, path_encoding: NfsPathEncoding) -> Self {
+        self.path_encoding = path_encoding;
         self
     }
 
@@ -918,28 +926,44 @@ type NfsHashFuture = std::pin::Pin<
     Box<dyn std::future::Future<Output = (usize, Result<Bytes, NfsProtocolFailure>)> + Send>,
 >;
 
-pub(super) fn checked_final(path: &StoragePath) -> Result<(), StorageRoleFailure> {
+pub(super) fn checked_final(
+    path: &StoragePath,
+    encoding: NfsPathEncoding,
+) -> Result<(), StorageRoleFailure> {
     let native = PathBuf::from(path.as_str());
     if path.as_str().is_empty()
         || native.is_absolute()
         || native.components().any(|part| {
             matches!(
                 part,
-                std::path::Component::ParentDir
-                    | std::path::Component::RootDir
-                    | std::path::Component::Prefix(_)
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
             )
         })
         || is_artifact_native(&native)
     {
-        Err(failure(
+        return Err(failure(
             path,
             FailureClass::InvalidInput,
             Transience::Permanent,
-        ))
-    } else {
-        Ok(())
+        ));
     }
+    if matches!(encoding, NfsPathEncoding::Utf8) {
+        return Ok(());
+    }
+    for component in native.components() {
+        if let Component::Normal(name) = component {
+            let name = name
+                .to_str()
+                .ok_or_else(|| failure(path, FailureClass::InvalidInput, Transience::Permanent))?;
+            encoding.encode(name).map_err(|error| {
+                let failure =
+                    NfsProtocolFailure::new(FailureClass::InvalidInput, Transience::Permanent)
+                        .with_status(format!("{}: {error}", encoding.name()));
+                role_failure(path, Operation::Prepare, failure)
+            })?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn sibling_path(

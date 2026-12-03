@@ -252,6 +252,7 @@ async fn an_entry_already_taken_is_skipped_before_it_is_looked_at() {
         &mut pages,
         NFSVersion::NFSv3,
         &NoLookup,
+        NfsPathEncoding::Utf8,
     )
     .await;
     assert!(matches!(end, Ok(NfsReadEnd::Complete)));
@@ -277,6 +278,7 @@ async fn reading_a_directory_caches_no_handle() {
         &mut pages,
         NFSVersion::NFSv3,
         &NoLookup,
+        NfsPathEncoding::Utf8,
     )
     .await;
     assert!(matches!(end, Ok(NfsReadEnd::Complete)));
@@ -315,6 +317,7 @@ async fn a_stopped_listing_takes_no_further_entry() {
         &mut pages,
         NFSVersion::NFSv3,
         &NoLookup,
+        NfsPathEncoding::Utf8,
     )
     .await;
     assert!(matches!(end, Ok(NfsReadEnd::Stopped)));
@@ -339,6 +342,7 @@ async fn a_failure_mid_directory_ends_the_read_after_the_entries_before_it() {
         &mut pages,
         NFSVersion::NFSv3,
         &NoLookup,
+        NfsPathEncoding::Utf8,
     )
     .await;
     assert!(matches!(
@@ -422,7 +426,15 @@ async fn drained(
 ) -> (Vec<NfsListedChild>, usize) {
     let mut pages = Collected::default();
     let entries = stream::iter(entries.into_iter().map(Ok));
-    let end = drain_readdirplus(&directory(), entries, &mut pages, version, lookup).await;
+    let end = drain_readdirplus(
+        &directory(),
+        entries,
+        &mut pages,
+        version,
+        lookup,
+        NfsPathEncoding::Utf8,
+    )
+    .await;
     assert!(matches!(end, Ok(NfsReadEnd::Complete)));
     (pages.children, pages.hidden)
 }
@@ -567,6 +579,7 @@ async fn a_lookup_failure_of_the_session_or_the_directory_ends_the_read() {
             &mut pages,
             NFSVersion::NFSv3,
             &lookup,
+            NfsPathEncoding::Utf8,
         )
         .await;
         assert!(

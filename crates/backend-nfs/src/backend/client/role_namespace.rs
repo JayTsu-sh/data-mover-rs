@@ -258,7 +258,11 @@ impl LevelCalls for MountLevel<'_> {
         let object = self
             .storage
             .mount
-            .mkdir(parent, self.name.as_bytes(), DIRECTORY_MODE)
+            .mkdir(
+                parent,
+                &self.storage.encode_name(self.name)?,
+                DIRECTORY_MODE,
+            )
             .await?;
         Ok(object.fh)
     }
@@ -267,7 +271,7 @@ impl LevelCalls for MountLevel<'_> {
         let object = self
             .storage
             .mount
-            .lookup(parent, self.name.as_bytes())
+            .lookup(parent, &self.storage.encode_name(self.name)?)
             .await?;
         let file_type = match object.attr {
             Some(attrs) => attrs.type_,
@@ -279,7 +283,7 @@ impl LevelCalls for MountLevel<'_> {
     async fn remove(&self, parent: Bytes) -> Result<(), NfsError> {
         self.storage
             .mount
-            .remove(parent, self.name.as_bytes())
+            .remove(parent, &self.storage.encode_name(self.name)?)
             .await
     }
 

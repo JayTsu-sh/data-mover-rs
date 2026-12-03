@@ -19,6 +19,7 @@ use crate::model::{
     BackendIdentity, BackendKind, EntryKind, FailureClass, StoragePath, Transience,
 };
 use crate::storage::create_dir::create_directory_all_with_namespace;
+use crate::storage::endpoint::NfsPathEncoding;
 use crate::storage::{CreateDirectoryAllFailure, StorageRoleFailure};
 
 /// A server that checks write access on the parent before the name, the way the permission
@@ -154,7 +155,7 @@ impl NfsNamespaceProtocol for AccessFirst {
 fn adapter(protocol: Arc<AccessFirst>) -> NfsNamespaceAdapter {
     let identity = BackendIdentity::new(BackendKind::Nfs, "nfs-create-dir-test")
         .unwrap_or_else(|error| panic!("{error}"));
-    NfsNamespaceAdapter::new(protocol, identity, None)
+    NfsNamespaceAdapter::new(protocol, identity, None, NfsPathEncoding::Utf8)
 }
 
 fn path(value: &str) -> StoragePath {

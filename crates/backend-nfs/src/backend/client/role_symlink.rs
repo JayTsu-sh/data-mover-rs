@@ -50,6 +50,7 @@ impl NFSStorage {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(invalid)?;
+        let name = self.encode_name(name).map_err(classify_error)?;
         let accessed = timestamp(request.accessed)?;
         let modified = timestamp(request.modified)?;
         for attempt in 0..=MAX_STALE_RETRIES {
@@ -59,7 +60,7 @@ impl NFSStorage {
                 .symlink_with_attrs(
                     target,
                     parent_handle,
-                    name.as_bytes(),
+                    &name,
                     request.uid,
                     request.gid,
                     accessed,

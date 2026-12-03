@@ -29,6 +29,9 @@ use url::{Url, form_urlencoded};
 
 use crate::model::{BackendIdentity, BackendKind};
 
+mod nfs_encoding;
+pub use nfs_encoding::{NfsPathEncoding, PATH_COMPONENT_ENCODING};
+
 /// Bytes escaped in every path segment.
 const SEGMENT: &AsciiSet = &CONTROLS.add(b' ').add(b'%').add(b'?').add(b'#');
 
@@ -57,7 +60,8 @@ type Derived = Result<BackendIdentity, EndpointError>;
 /// server, then encoded in the identity. The prefix's `..` may not climb out of the export.
 /// The port comes from the authority, or from the first `nfsport=` query value
 /// (as in nfs-rs); 2049 and 0 (portmapper) are dropped. `version`, `uid`, `gid`, `mountport` and
-/// every other option are excluded.
+/// every other option are excluded. The path component encoding determines the bytes of a
+/// configured prefix on the server.
 ///
 /// # Errors
 /// Returns an error for an invalid NFS endpoint or root.
@@ -71,6 +75,7 @@ pub fn nfs(url: &str) -> Derived {
     let (host, mut port) = host_and_port(authority)?;
     // With `#` in the export, nfs-rs reads the rest — query included — as a URL fragment.
     let query = if export.contains('#') { "" } else { query };
+    let encoding = NfsPathEncoding::from_query(query)?;
     let nfsport = form_urlencoded::parse(query.as_bytes()).find(|(key, _)| key == "nfsport");
     if let Some((_, value)) = nfsport {
         port = Some(
@@ -82,11 +87,9 @@ pub fn nfs(url: &str) -> Derived {
     let port = port.filter(|port| *port != 0 && *port != NFS_DEFAULT_PORT);
     let mut segments = nfs_export_segments(export)?;
     let prefix = decode_nfs_prefix(prefix)?;
-    segments.extend(
-        normalize(&prefix)?
-            .iter()
-            .map(|name| encode(name.as_bytes())),
-    );
+    for name in prefix.split('/').filter(|name| !name.is_empty()) {
+        segments.push(encode(&encoding.encode(name)?));
+    }
     derive(BackendKind::Nfs, "nfs", &host, port, &segments)
 }
 
@@ -109,8 +112,7 @@ pub fn decode_nfs_prefix(prefix: &str) -> Result<String, EndpointError> {
         .map(decode_nfs_segment)
         .collect::<Result<Vec<_>, _>>()?
         .join("/");
-    normalize(&decoded)?;
-    Ok(decoded)
+    Ok(normalize(&decoded)?.join("/"))
 }
 
 fn decode_nfs_segment(segment: &str) -> Result<String, EndpointError> {

@@ -15,6 +15,7 @@ use crate::model::{
     SymlinkTarget, SymlinkTargetEncoding, Transience,
 };
 use crate::storage::artifacts::{is_artifact_native, is_artifact_path};
+use crate::storage::endpoint::NfsPathEncoding;
 use crate::storage::{InlineOwnership, ListingFacts};
 use crate::storage::{
     ListRequest, ListingStream, Namespace, NamespaceCapabilities, PurgeFailure, PurgeOutcome,
@@ -26,10 +27,11 @@ pub struct NfsNamespaceAdapter {
     pub(super) protocol: Arc<dyn NfsNamespaceProtocol>,
     pub(super) identity: BackendIdentity,
     persistence: Option<Arc<dyn NfsStagedProtocol>>,
+    path_encoding: NfsPathEncoding,
     /// Leads every descent hint this namespace makes, so it reads only its own
-    /// (`listing::hinted_handle`): 8 bytes of the endpoint identity's digest. It keeps a hint from
-    /// another endpoint from being read by mistake; it is no proof — hints are plain bytes a
-    /// caller can make, and two endpoints given the same identity share a tag.
+    /// (`listing::hinted_handle`): 8 bytes of the endpoint identity and path encoding digest.
+    /// A tag prevents accidental cross-endpoint reuse. Hints are plain bytes and do not prove
+    /// a binding.
     pub(super) hint_tag: [u8; HINT_TAG_LEN],
 }
 
@@ -250,14 +252,20 @@ impl NfsNamespaceAdapter {
         protocol: Arc<dyn NfsNamespaceProtocol>,
         identity: BackendIdentity,
         persistence: Option<Arc<dyn NfsStagedProtocol>>,
+        path_encoding: NfsPathEncoding,
     ) -> Self {
-        let digest = blake3::hash(identity.stable_id().as_bytes());
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(path_encoding.name().as_bytes());
+        hasher.update(&[0]);
+        hasher.update(identity.stable_id().as_bytes());
+        let digest = hasher.finalize();
         let mut hint_tag = [0_u8; HINT_TAG_LEN];
         hint_tag.copy_from_slice(&digest.as_bytes()[..HINT_TAG_LEN]);
         Self {
             protocol,
             identity,
             persistence,
+            path_encoding,
             hint_tag,
         }
     }
@@ -302,6 +310,10 @@ pub(super) fn undescribed(child: NfsUndescribedChild) -> EntryOperationFailure {
 
 #[async_trait]
 impl Namespace for NfsNamespaceAdapter {
+    fn listing_resume_key(&self) -> &[u8] {
+        self.path_encoding.name().as_bytes()
+    }
+
     async fn check_connectivity(&self) -> Result<(), StorageRoleFailure> {
         super::connectivity::check_root_listing(self).await
     }
@@ -720,7 +732,7 @@ mod tests {
     fn adapter(listing: Listing) -> NfsNamespaceAdapter {
         let identity = BackendIdentity::new(crate::model::BackendKind::Nfs, "nfs-listing-test")
             .unwrap_or_else(|error| panic!("{error}"));
-        NfsNamespaceAdapter::new(Arc::new(listing), identity, None)
+        NfsNamespaceAdapter::new(Arc::new(listing), identity, None, NfsPathEncoding::Utf8)
     }
 
     fn symlink_adapter(
@@ -733,7 +745,7 @@ mod tests {
         let identity = BackendIdentity::new(crate::model::BackendKind::Nfs, "nfs-symlink-test")
             .unwrap_or_else(|error| panic!("{error}"));
         (
-            NfsNamespaceAdapter::new(protocol.clone(), identity, None),
+            NfsNamespaceAdapter::new(protocol.clone(), identity, None, NfsPathEncoding::Utf8),
             protocol,
         )
     }

@@ -24,7 +24,7 @@ use tracing::info;
 
 use super::{
     FType3, NFSStorage, attributes, attrs_timestamps, classify_role_error, invalidate_path_cache,
-    is_nfs_noent, is_retryable_with_invalidation, owners_are_strings,
+    is_nfs_noent, is_retryable_with_invalidation, owners_are_strings, valid_native_component,
 };
 use crate::model::{EntryKind, FailureClass, StoragePath, without_unowned_set_id};
 use crate::storage::artifacts::is_artifact_name;
@@ -34,6 +34,7 @@ use crate::storage::backends::nfs::namespace::{
 };
 use crate::storage::backends::nfs::protocol::classify_error;
 use crate::storage::backends::nfs::source::NfsProtocolFailure;
+use crate::storage::endpoint::NfsPathEncoding;
 use crate::storage::listing::child_path;
 
 /// One READDIRPLUS entry of a role listing, described straight from the reply: what the
@@ -62,6 +63,9 @@ pub(super) fn listed_child(
     // `FATTR4_FILEHANDLE` leaves: no identity can be built from it.
     if handle.is_empty() {
         return Err(undescribed("the server returned no file handle"));
+    }
+    if !valid_native_component(name) {
+        return Err(undescribed("its name cannot be spelled"));
     }
     let Ok(path) = child_path(directory, name) else {
         return Err(undescribed("its name cannot be spelled"));
@@ -140,7 +144,15 @@ impl NFSStorage {
                 .await
                 .map_err(read_failure)?;
             let entries = stream::iter(page.entries.into_iter().map(Ok));
-            let end = drain_readdirplus(path, entries, pages, self.version(), &lookup).await?;
+            let end = drain_readdirplus(
+                path,
+                entries,
+                pages,
+                self.version(),
+                &lookup,
+                self.path_encoding,
+            )
+            .await?;
             if end == NfsReadEnd::Stopped {
                 return Ok(end);
             }
@@ -241,7 +253,7 @@ async fn complete_v3_child(
         return Examined::Child;
     }
     let child = Path::new(directory.as_str()).join(name);
-    if name.is_empty() || name.contains(['/', '\0']) || child_path(directory, name).is_err() {
+    if !valid_native_component(name) || child_path(directory, name).is_err() {
         return Examined::Failed(undescribed_child(
             directory,
             &child,
@@ -340,6 +352,7 @@ pub(super) async fn drain_readdirplus<S>(
     pages: &mut dyn NfsListingPages,
     version: NFSVersion,
     lookup: &dyn ChildLookup,
+    encoding: NfsPathEncoding,
 ) -> std::result::Result<NfsReadEnd, NfsReadFailure>
 where
     S: Stream<Item = nfs_rs::Result<nfs_rs::ReaddirplusEntry>> + Unpin + Send,
@@ -358,7 +371,8 @@ where
             continue;
         }
         let file_name = std::mem::take(&mut entry.file_name);
-        let listed = if let Ok(name) = std::str::from_utf8(&file_name) {
+        let listed = if let Some(name) = encoding.decode(&file_name) {
+            let name = name.as_ref();
             if is_artifact_name(OsStr::new(name)) {
                 pages.hide();
                 continue;

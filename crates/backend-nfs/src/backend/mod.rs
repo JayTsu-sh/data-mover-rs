@@ -26,6 +26,7 @@ pub mod staged;
 use std::sync::Arc;
 
 use crate::model::{BackendIdentity, BackendKind};
+use crate::storage::endpoint::NfsPathEncoding;
 use crate::storage::{BackendCapabilities, CapabilityAvailability, Storage};
 
 pub use client::list_exports;
@@ -43,10 +44,10 @@ pub async fn connect_backend(
     .map_err(|error| crate::storage::BackendConnectError::new(BackendKind::Nfs, error))
 }
 
-#[allow(dead_code)]
-pub fn connect<P>(
+fn connect<P>(
     protocol: Arc<P>,
     identity: BackendIdentity,
+    path_encoding: NfsPathEncoding,
 ) -> Result<Storage, Box<dyn std::error::Error>>
 where
     P: source::NfsSourceProtocol
@@ -69,12 +70,14 @@ where
     ));
     let destination = Arc::new(
         staged::NfsStagedDestinationAdapter::new(protocol.clone(), identity.clone())
-            .with_metadata(Arc::clone(&metadata)),
+            .with_metadata(Arc::clone(&metadata))
+            .with_path_encoding(path_encoding),
     );
     let namespace = Arc::new(namespace::NfsNamespaceAdapter::new(
         protocol.clone(),
         identity.clone(),
         Some(protocol.clone()),
+        path_encoding,
     ));
     drop(protocol);
     Ok(Storage::connected(

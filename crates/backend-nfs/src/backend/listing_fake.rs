@@ -27,6 +27,7 @@ use crate::model::{
     BackendIdentity, BackendKind, EntryKind, FailureClass, StoragePath, TimestampMetadata,
     Transience,
 };
+use crate::storage::endpoint::NfsPathEncoding;
 
 /// A READDIRPLUS read of `path` that fails once `after` of its children have been read.
 #[derive(Clone)]
@@ -205,6 +206,7 @@ impl FakeNfs {
             Arc::clone(self) as Arc<dyn NfsNamespaceProtocol>,
             identity,
             None,
+            NfsPathEncoding::Utf8,
         )
     }
 

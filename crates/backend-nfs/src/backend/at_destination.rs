@@ -302,7 +302,7 @@ pub(super) async fn prepare(
     request: DestinationPrepareRequest,
 ) -> Result<PreparedStage, StorageRoleFailure> {
     let final_path = request.prepare.final_destination.path().clone();
-    super::staged::checked_final(&final_path)?;
+    super::staged::checked_final(&final_path, adapter.path_encoding)?;
     let artifacts = NfsArtifacts {
         adapter,
         stage: artifact_path(&final_path, ArtifactKind::Stage, false)?,

@@ -130,9 +130,9 @@ impl RenameCalls for MountRename<'_> {
             .mount
             .rename(
                 from_parent,
-                self.from_name.as_bytes(),
+                &self.storage.encode_name(self.from_name)?,
                 to_parent,
-                self.to_name.as_bytes(),
+                &self.storage.encode_name(self.to_name)?,
             )
             .await
     }

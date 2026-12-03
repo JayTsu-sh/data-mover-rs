@@ -299,7 +299,7 @@ impl FileCalls for MountFile<'_> {
         let object = self
             .storage
             .mount
-            .create(parent, self.name.as_bytes(), self.mode)
+            .create(parent, &self.storage.encode_name(self.name)?, self.mode)
             .await?;
         Ok(object.fh)
     }

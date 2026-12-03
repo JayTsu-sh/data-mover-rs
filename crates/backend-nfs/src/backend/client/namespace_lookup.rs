@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use nfs_rs::{Attr, Mount, NfsError, ObjRes};
+use nfs_rs::{Attr, NfsError, ObjRes};
 
 use super::{
     FType3, NFSStorage, NfsProtocolFailure, invalidate_subtree_cache, reconcile_namespace_cache,
@@ -20,15 +20,22 @@ pub(super) trait Calls: Send + Sync {
 }
 
 #[async_trait]
-impl Calls for dyn Mount {
+impl Calls for NFSStorage {
     async fn root(&self, path: &str) -> nfs_rs::Result<ObjRes> {
-        self.lookup_path(path.as_bytes()).await
+        let mut encoded = Vec::new();
+        for (index, name) in path.split('/').enumerate() {
+            if index != 0 {
+                encoded.push(b'/');
+            }
+            encoded.extend_from_slice(&self.encode_name(name)?);
+        }
+        self.mount.lookup_path(&encoded).await
     }
     async fn child(&self, parent: Bytes, name: &str) -> nfs_rs::Result<ObjRes> {
-        self.lookup(parent, name.as_bytes()).await
+        self.mount.lookup(parent, &self.encode_name(name)?).await
     }
     async fn attrs(&self, handle: Bytes) -> nfs_rs::Result<Attr> {
-        self.getattr(handle).await
+        self.mount.getattr(handle).await
     }
 }
 

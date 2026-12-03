@@ -161,7 +161,7 @@ impl NfsStagedDestinationAdapter {
         request: PrepareRequest,
         cancel: CancellationToken,
     ) -> Result<PreparedStage, StorageRoleFailure> {
-        checked_final(request.final_destination.path())?;
+        checked_final(request.final_destination.path(), self.path_encoding)?;
         let expected_size = request.source.size.ok_or_else(|| {
             entry_failure(
                 request.final_destination.path(),

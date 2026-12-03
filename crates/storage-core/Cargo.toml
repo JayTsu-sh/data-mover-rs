@@ -16,6 +16,7 @@ base64 = { workspace = true }
 blake3 = { workspace = true }
 bytes = { workspace = true, features = ["serde"] }
 cap-std = { workspace = true }
+encoding_rs = { workspace = true }
 filetime = { workspace = true }
 futures = { workspace = true }
 governor = { workspace = true }

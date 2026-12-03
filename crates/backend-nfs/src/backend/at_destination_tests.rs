@@ -2,11 +2,13 @@ use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 
 use futures::stream;
+use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::model::{BackendIdentity, EntryKind, IdentityStrength, SourceIdentity, SourceVersion};
 use crate::storage::ListingFacts;
 use crate::storage::backends::nfs::staged::tests::{FakeProtocol, adapter};
+use crate::storage::endpoint::NfsPathEncoding;
 use crate::storage::{
     FinalDestination, PrepareFact, PrepareRequest, PublishRequest, RestartReason, ResumeMode,
     SourceDescriptor, StagedDestination,
@@ -39,6 +41,32 @@ async fn new_data_file_is_readable_but_checkpoint_is_private_from_creation() -> 
         ]
     );
     destination.discard(stage).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unencodable_final_name_fails_before_creating_a_file_or_stage() -> TestResult {
+    let (destination, protocol, backend) = adapter();
+    let destination = destination.with_path_encoding(NfsPathEncoding::Gbk);
+    let mut prepare = request(&backend, 12, BINDING, ResumeMode::Restart)?;
+    prepare.prepare.final_destination = FinalDestination::new(StoragePath::new("dir/😀")?);
+    let direct = destination
+        .prepare_direct(prepare.prepare.clone(), CancellationToken::new())
+        .await;
+    let staged = destination.prepare_at_destination(prepare).await;
+    for result in [direct, staged] {
+        assert!(matches!(result, Err(StorageRoleFailure::Entry(error))
+            if error.class() == FailureClass::InvalidInput
+                && error.transience() == Transience::Permanent
+                && error.diagnostic().contains("cannot be encoded losslessly")));
+    }
+    assert!(
+        protocol
+            .creations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    );
     Ok(())
 }
 
