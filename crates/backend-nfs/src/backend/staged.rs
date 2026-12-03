@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::path::{Component, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -15,7 +14,6 @@ use super::source::{
 use crate::model::{
     AclEncoding, BackendIdentity, FailureClass, Operation, StoragePath, Transience,
 };
-use crate::storage::artifacts::is_artifact_native;
 use crate::storage::endpoint::NfsPathEncoding;
 use crate::storage::{
     ByteStream, CheckpointObservation, CopiedAclTarget, Metadata, MetadataMutation, PreparedStage,
@@ -25,12 +23,16 @@ use crate::storage::{
 
 #[path = "direct.rs"]
 mod direct;
+#[path = "staged_paths.rs"]
+mod paths;
 #[path = "positioned_writer.rs"]
 mod positioned_writer;
 #[path = "staged_acl.rs"]
 mod staged_acl;
 #[path = "staged_metadata.rs"]
 mod staged_metadata;
+
+pub(super) use paths::{checked_final, sibling_path};
 
 #[async_trait]
 pub trait NfsStageFile: Send + Sync {
@@ -925,63 +927,6 @@ fn deferred_checkpoint_due(
 type NfsHashFuture = std::pin::Pin<
     Box<dyn std::future::Future<Output = (usize, Result<Bytes, NfsProtocolFailure>)> + Send>,
 >;
-
-pub(super) fn checked_final(
-    path: &StoragePath,
-    encoding: NfsPathEncoding,
-) -> Result<(), StorageRoleFailure> {
-    let native = PathBuf::from(path.as_str());
-    if path.as_str().is_empty()
-        || native.is_absolute()
-        || native.components().any(|part| {
-            matches!(
-                part,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
-        || is_artifact_native(&native)
-    {
-        return Err(failure(
-            path,
-            FailureClass::InvalidInput,
-            Transience::Permanent,
-        ));
-    }
-    if matches!(encoding, NfsPathEncoding::Utf8) {
-        return Ok(());
-    }
-    for component in native.components() {
-        if let Component::Normal(name) = component {
-            let name = name
-                .to_str()
-                .ok_or_else(|| failure(path, FailureClass::InvalidInput, Transience::Permanent))?;
-            encoding.encode(name).map_err(|error| {
-                let failure =
-                    NfsProtocolFailure::new(FailureClass::InvalidInput, Transience::Permanent)
-                        .with_status(format!("{}: {error}", encoding.name()));
-                role_failure(path, Operation::Prepare, failure)
-            })?;
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn sibling_path(
-    final_path: &StoragePath,
-    name: &str,
-) -> Result<StoragePath, StorageRoleFailure> {
-    let final_native = PathBuf::from(final_path.as_str());
-    let parent = final_native
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new(""));
-    StoragePath::new(parent.join(name).to_string_lossy()).map_err(|_| {
-        failure(
-            final_path,
-            FailureClass::InvalidInput,
-            Transience::Permanent,
-        )
-    })
-}
 
 fn failure(path: &StoragePath, class: FailureClass, transience: Transience) -> StorageRoleFailure {
     entry_failure(path, Operation::Write, class, transience)
