@@ -374,7 +374,7 @@ impl NfsNamespaceProtocol for FakeNfs {
                     return Ok(NfsReadEnd::Stopped);
                 }
                 self.read.fetch_add(1, Ordering::SeqCst);
-                if !pages.first_sight(cookie_of(index + 1), name) {
+                if !pages.first_sight(cookie_of(index + 1), name.as_bytes()) {
                     continue;
                 }
                 if let Some(fault) = &fault

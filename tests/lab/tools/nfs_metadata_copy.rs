@@ -285,7 +285,7 @@ fn raw_location(endpoint: &str, relative: &str) -> Result<(String, String)> {
 async fn raw_acl(endpoint: &str, relative: &str) -> Result<(Box<dyn Mount>, String, Acl)> {
     let (url, path) = raw_location(endpoint, relative)?;
     let mount = nfs_rs::parse_url_and_mount(&url).await?;
-    let acl = mount.getacl_path(&path).await?;
+    let acl = mount.getacl_path(path.as_bytes()).await?;
     Ok((mount, path, acl))
 }
 
@@ -327,7 +327,7 @@ async fn mark_acl(mark: Mark, endpoint: &str, relative: &str) -> Result {
             everyone.access_mask.0 |= AceMask::WRITE_ACL;
         }
     }
-    mount.setacl_path(&path, &acl).await?;
+    mount.setacl_path(path.as_bytes(), &acl).await?;
     let (_, _, marked) = raw_acl(endpoint, relative).await?;
     if !is_marked(mark, &marked) {
         return Err(format!("the server dropped the {mark:?} mark: {marked:?}").into());

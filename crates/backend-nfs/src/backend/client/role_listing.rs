@@ -30,8 +30,7 @@ use crate::model::{EntryKind, FailureClass, StoragePath, without_unowned_set_id}
 use crate::storage::artifacts::is_artifact_name;
 use crate::storage::backends::nfs::namespace::{
     NfsListedChild, NfsListingPages, NfsNamespaceObservation, NfsReadEnd, NfsReadFailure,
-    NfsRestart, NfsUndescribedChild, inline_ownership, lossily_decoded, undescribed_child,
-    unnamed_child,
+    NfsRestart, NfsUndescribedChild, inline_ownership, undescribed_child, unnamed_child,
 };
 use crate::storage::backends::nfs::protocol::classify_error;
 use crate::storage::backends::nfs::source::NfsProtocolFailure;
@@ -50,28 +49,21 @@ use crate::storage::listing::child_path;
 pub(super) fn listed_child(
     directory: &StoragePath,
     native: &Path,
-    entry: nfs_rs::ReaddirplusEntry,
+    name: &str,
+    attr: Option<nfs_rs::Attr>,
+    handle: Bytes,
     owners_are_strings: bool,
 ) -> NfsListedChild {
-    let nfs_rs::ReaddirplusEntry {
-        file_name,
-        attr,
-        handle,
-        ..
-    } = entry;
-    let undescribed = |reason| undescribed_child(directory, &native.join(&file_name), reason);
+    let undescribed = |reason| undescribed_child(directory, &native.join(name), reason);
     let Some(attrs) = attr else {
         return Err(undescribed("the server omitted its attributes"));
     };
-    if lossily_decoded(&file_name) {
-        return Err(unnamed_child(directory, &file_name));
-    }
     // An empty handle is what `post_op_fh3::FALSE` (v3) or a v4 entry whose attributes lack
     // `FATTR4_FILEHANDLE` leaves: no identity can be built from it.
     if handle.is_empty() {
         return Err(undescribed("the server returned no file handle"));
     }
-    let Ok(path) = child_path(directory, &file_name) else {
+    let Ok(path) = child_path(directory, name) else {
         return Err(undescribed("its name cannot be spelled"));
     };
     Ok(observation(path, handle, &attrs, owners_are_strings))
@@ -179,14 +171,14 @@ impl NFSStorage {
 }
 
 /// The name ONTAP gives a volume's snapshot directory over NFS.
-const SNAPSHOT_DIRECTORY: &str = ".snapshot";
+const SNAPSHOT_DIRECTORY: &[u8] = b".snapshot";
 
 /// LOOKUP and GETATTR of a child of the directory being read, for READDIRPLUS entries that
 /// need their optional attributes or handle completed (see [`complete_v3_child`]).
 #[async_trait]
 pub(super) trait ChildLookup: Sync {
     /// LOOKUP of the child `name` of the directory being read.
-    async fn lookup(&self, name: &str) -> nfs_rs::Result<nfs_rs::ObjRes>;
+    async fn lookup(&self, name: &[u8]) -> nfs_rs::Result<nfs_rs::ObjRes>;
     /// GETATTR of `handle`.
     async fn getattr(&self, handle: Bytes) -> nfs_rs::Result<nfs_rs::Attr>;
 }
@@ -199,7 +191,7 @@ struct MountChildLookup<'a> {
 
 #[async_trait]
 impl ChildLookup for MountChildLookup<'_> {
-    async fn lookup(&self, name: &str) -> nfs_rs::Result<nfs_rs::ObjRes> {
+    async fn lookup(&self, name: &[u8]) -> nfs_rs::Result<nfs_rs::ObjRes> {
         self.mount.lookup(self.directory.clone(), name).await
     }
 
@@ -211,7 +203,7 @@ impl ChildLookup for MountChildLookup<'_> {
 /// What the listing makes of a READDIRPLUS entry before describing it.
 enum Examined {
     /// Describe it as it is (or as looked up).
-    Child(nfs_rs::ReaddirplusEntry),
+    Child,
     /// ONTAP's snapshot directory: hidden, not a child.
     Hidden,
     /// Looking it up failed: a child failure with the lookup's class.
@@ -239,30 +231,26 @@ enum Examined {
 /// entries and `NFSv4` entries need no extra request. Unspellable names are never looked up.
 async fn complete_v3_child(
     directory: &StoragePath,
-    mut entry: nfs_rs::ReaddirplusEntry,
+    entry: &mut nfs_rs::ReaddirplusEntry,
+    name: &str,
+    raw_name: &[u8],
     version: NFSVersion,
     lookup: &dyn ChildLookup,
 ) -> Examined {
     if !matches!(version, NFSVersion::NFSv3) || (entry.attr.is_some() && !entry.handle.is_empty()) {
-        return Examined::Child(entry);
+        return Examined::Child;
     }
-    if lossily_decoded(&entry.file_name) {
-        return Examined::Failed(unnamed_child(directory, &entry.file_name));
-    }
-    let child = Path::new(directory.as_str()).join(&entry.file_name);
-    if entry.file_name.is_empty()
-        || entry.file_name.contains('/')
-        || child_path(directory, &entry.file_name).is_err()
-    {
+    let child = Path::new(directory.as_str()).join(name);
+    if name.is_empty() || name.contains(['/', '\0']) || child_path(directory, name).is_err() {
         return Examined::Failed(undescribed_child(
             directory,
             &child,
             "its name cannot be spelled",
         ));
     }
-    let snapshot = entry.file_name == SNAPSHOT_DIRECTORY && entry.attr.is_none();
+    let snapshot = raw_name == SNAPSHOT_DIRECTORY && entry.attr.is_none();
     let completed = if snapshot || entry.handle.is_empty() {
-        looked_up(lookup, &entry.file_name).await
+        looked_up(lookup, raw_name).await
     } else {
         lookup
             .getattr(entry.handle.clone())
@@ -282,7 +270,7 @@ async fn complete_v3_child(
             entry.attr = Some(attr);
             // A copy: the LOOKUP reply is not kept alive by the listing.
             entry.handle = Bytes::copy_from_slice(&handle);
-            Examined::Child(entry)
+            Examined::Child
         }
         Err(failed) => lookup_failed(directory, &child, failed),
     }
@@ -295,7 +283,7 @@ type LookupFailure = (NfsError, bool);
 /// GETATTR of the handle it returned when that reply carries no attributes.
 async fn looked_up(
     lookup: &dyn ChildLookup,
-    name: &str,
+    name: &[u8],
 ) -> std::result::Result<(Bytes, nfs_rs::Attr), LookupFailure> {
     let found = lookup.lookup(name).await.map_err(|error| (error, true))?;
     if found.fh.is_empty() {
@@ -365,22 +353,35 @@ where
         let Some(next) = entries.next().await else {
             return Ok(NfsReadEnd::Complete);
         };
-        let entry = next.map_err(read_failure)?;
+        let mut entry = next.map_err(read_failure)?;
         if !pages.first_sight(entry.fileid, &entry.file_name) {
             continue;
         }
-        if is_artifact_name(OsStr::new(&entry.file_name)) {
-            pages.hide();
-            continue;
-        }
-        let listed = match complete_v3_child(directory, entry, version, lookup).await {
-            Examined::Child(entry) => listed_child(directory, &native, entry, owners_are_strings),
-            Examined::Hidden => {
+        let file_name = std::mem::take(&mut entry.file_name);
+        let listed = if let Ok(name) = std::str::from_utf8(&file_name) {
+            if is_artifact_name(OsStr::new(name)) {
                 pages.hide();
                 continue;
             }
-            Examined::Failed(failed) => Err(failed),
-            Examined::Abort(failure) => return Err(failure),
+            match complete_v3_child(directory, &mut entry, name, &file_name, version, lookup).await
+            {
+                Examined::Child => listed_child(
+                    directory,
+                    &native,
+                    name,
+                    entry.attr,
+                    entry.handle,
+                    owners_are_strings,
+                ),
+                Examined::Hidden => {
+                    pages.hide();
+                    continue;
+                }
+                Examined::Failed(failed) => Err(failed),
+                Examined::Abort(failure) => return Err(failure),
+            }
+        } else {
+            Err(unnamed_child(directory, &file_name))
         };
         if pages.push(listed) && !pages.hand_over().await {
             return Ok(NfsReadEnd::Stopped);

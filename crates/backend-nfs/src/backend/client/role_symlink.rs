@@ -43,7 +43,7 @@ impl NFSStorage {
         {
             return Err(invalid());
         }
-        let target = std::str::from_utf8(request.target.as_bytes()).map_err(|_| invalid())?;
+        let target = request.target.as_bytes();
         let native = Path::new(request.path.as_str());
         let parent = native.parent().ok_or_else(invalid)?;
         let name = native
@@ -59,7 +59,7 @@ impl NFSStorage {
                 .symlink_with_attrs(
                     target,
                     parent_handle,
-                    name,
+                    name.as_bytes(),
                     request.uid,
                     request.gid,
                     accessed,

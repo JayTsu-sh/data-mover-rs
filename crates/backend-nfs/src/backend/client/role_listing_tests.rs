@@ -20,12 +20,9 @@ fn listed(name: &str, attr: Option<nfs_rs::Attr>, handle: &'static [u8]) -> NfsL
     listed_child(
         &StoragePath::new("dir").unwrap_or_else(|error| panic!("{error}")),
         Path::new("dir"),
-        nfs_rs::ReaddirplusEntry {
-            fileid: 1,
-            file_name: name.to_owned(),
-            attr,
-            handle: Bytes::from_static(handle),
-        },
+        name,
+        attr,
+        Bytes::from_static(handle),
         false,
     )
 }
@@ -76,12 +73,9 @@ fn a_listed_childs_ownership_and_times_are_what_a_getattr_reports() {
             let listed = listed_child(
                 &directory,
                 Path::new("dir"),
-                nfs_rs::ReaddirplusEntry {
-                    fileid: 1,
-                    file_name: "x".to_owned(),
-                    attr: Some(attrs.clone()),
-                    handle: Bytes::from_static(b"h"),
-                },
+                "x",
+                Some(attrs.clone()),
+                Bytes::from_static(b"h"),
                 owners_are_strings,
             )
             .unwrap_or_else(|_| panic!("a child with attributes is described"));
@@ -188,7 +182,7 @@ fn attrs(type_: FType3) -> nfs_rs::Attr {
 fn entry(name: &str, type_: FType3, handle: &'static [u8]) -> nfs_rs::ReaddirplusEntry {
     nfs_rs::ReaddirplusEntry {
         fileid: 1,
-        file_name: name.to_owned(),
+        file_name: Bytes::copy_from_slice(name.as_bytes()),
         attr: Some(attrs(type_)),
         handle: Bytes::from_static(handle),
     }
@@ -233,8 +227,8 @@ impl NfsListingPages for Collected {
             .is_some_and(|limit| self.children.len() >= limit)
     }
 
-    fn first_sight(&mut self, _fileid: u64, name: &str) -> bool {
-        !self.taken.contains(&name)
+    fn first_sight(&mut self, _fileid: u64, name: &[u8]) -> bool {
+        !self.taken.iter().any(|taken| taken.as_bytes() == name)
     }
 
     fn reached(&mut self, _next: DirectoryCookie) -> bool {
@@ -362,8 +356,8 @@ struct NoLookup;
 
 #[async_trait::async_trait]
 impl ChildLookup for NoLookup {
-    async fn lookup(&self, name: &str) -> nfs_rs::Result<nfs_rs::ObjRes> {
-        panic!("unexpected LOOKUP of {name}")
+    async fn lookup(&self, name: &[u8]) -> nfs_rs::Result<nfs_rs::ObjRes> {
+        panic!("unexpected LOOKUP of {name:?}")
     }
 
     async fn getattr(&self, _: Bytes) -> nfs_rs::Result<nfs_rs::Attr> {
@@ -401,11 +395,11 @@ impl Answering {
 
 #[async_trait::async_trait]
 impl ChildLookup for Answering {
-    async fn lookup(&self, name: &str) -> nfs_rs::Result<nfs_rs::ObjRes> {
+    async fn lookup(&self, name: &[u8]) -> nfs_rs::Result<nfs_rs::ObjRes> {
         self.asked
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(format!("LOOKUP {name}"));
+            .push(format!("LOOKUP {}", String::from_utf8_lossy(name)));
         (self.found)()
     }
 

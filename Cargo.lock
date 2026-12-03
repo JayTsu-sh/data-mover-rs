@@ -2990,8 +2990,8 @@ dependencies = [
 
 [[package]]
 name = "nfs-rs"
-version = "0.12.0"
-source = "git+https://github.com/JayTsu-sh/nfs-rs?rev=5b1daaf97e8af6be5ff2a137350653971dc5acdf#5b1daaf97e8af6be5ff2a137350653971dc5acdf"
+version = "0.13.2"
+source = "git+https://github.com/JayTsu-sh/nfs-rs?rev=53e960d495416a220d029641e3884445df3f21b4#53e960d495416a220d029641e3884445df3f21b4"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -2999,7 +2999,6 @@ dependencies = [
  "fastxdr",
  "futures",
  "nix",
- "path-clean",
  "percent-encoding",
  "rand 0.9.4",
  "serde_json",

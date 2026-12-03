@@ -39,9 +39,9 @@ impl NFSStorage {
         // RFC 1813 §§3.3.12–13 / RFC 8881 §18.25：只删除此名称或空目录。
         // 协议没有 compare-and-unlink；调用方仍须排除并发源修改。
         let result = if kind == EntryKind::Directory {
-            self.mount.rmdir(parent, name).await
+            self.mount.rmdir(parent, name.as_bytes()).await
         } else {
-            self.mount.remove(parent, name).await
+            self.mount.remove(parent, name.as_bytes()).await
         };
         // 不复用旧 delete_file 的 stale/name 重试，也不清理目录中的隐藏产物。
         // 删除确认与 COMMIT 一样，须同时保留网络原因与未知结果。
@@ -72,7 +72,7 @@ impl NFSStorage {
         .await?;
         let object = self
             .mount
-            .lookup(directory.clone(), name)
+            .lookup(directory.clone(), name.as_bytes())
             .await
             .map_err(classify_error)?;
         let attrs = match object.attr {
@@ -209,11 +209,9 @@ fn attributes_failure(error: NfsError) -> NfsProtocolFailure {
     failure
 }
 
-fn child(parent: &Path, name: &str) -> Result<PathBuf> {
-    if matches!(name, "" | "." | "..")
-        || name.contains('/')
-        || name.contains(char::REPLACEMENT_CHARACTER)
-    {
+fn child(parent: &Path, raw_name: &[u8]) -> Result<PathBuf> {
+    let name = std::str::from_utf8(raw_name).map_err(|_| NfsProtocolFailure::protocol())?;
+    if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
         return Err(NfsProtocolFailure::protocol());
     }
     Ok(parent.join(name))
@@ -246,11 +244,11 @@ mod tests {
 
     #[test]
     fn cleanup_rejects_directory_navigation_names() {
-        for name in [".", ".."] {
-            assert!(child(Path::new("artifact"), name).is_err(), "{name}");
+        for name in [b".".as_slice(), b".."] {
+            assert!(child(Path::new("artifact"), name).is_err(), "{name:?}");
         }
         assert_eq!(
-            child(Path::new("artifact"), "file").ok().as_deref(),
+            child(Path::new("artifact"), b"file").ok().as_deref(),
             Some(Path::new("artifact/file"))
         );
     }

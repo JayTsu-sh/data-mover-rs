@@ -463,7 +463,7 @@ impl NfsListingPages for Pages<'_> {
         self.request.cancel.is_cancelled() || self.sink.is_closed()
     }
 
-    fn first_sight(&mut self, fileid: u64, name: &str) -> bool {
+    fn first_sight(&mut self, fileid: u64, name: &[u8]) -> bool {
         self.position.sent();
         self.taken.first_sight(fileid, name)
     }

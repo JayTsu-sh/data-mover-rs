@@ -201,7 +201,10 @@ async fn completion_skips_hidden_invalid_replayed_and_stopped_children() {
     let entries = stream::iter([
         Ok(incomplete(".data-mover-test.stage")),
         Ok(incomplete("replayed")),
-        Ok(incomplete("bad\u{fffd}name")),
+        Ok(nfs_rs::ReaddirplusEntry {
+            file_name: Bytes::from_static(b"bad\xffname"),
+            ..incomplete("bad-name")
+        }),
         Ok(incomplete("../outside")),
     ]);
     let end = drain_readdirplus(

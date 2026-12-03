@@ -634,12 +634,7 @@ impl NfsNamespaceProtocol for NFSStorage {
         path: &crate::model::StoragePath,
     ) -> std::result::Result<Bytes, NfsProtocolFailure> {
         let object = self.role_lookup_fh(Path::new(path.as_str())).await?;
-        let target = self
-            .mount
-            .readlink(object.fh)
-            .await
-            .map_err(crate::storage::backends::nfs::protocol::classify_error)?;
-        Ok(Bytes::from(target))
+        self.mount.readlink(object.fh).await.map_err(classify_error)
     }
 
     /// Creates one level, with stale-parent recovery in `src/storage/backends/nfs/client/role_namespace.rs`.
@@ -1631,7 +1626,7 @@ impl NFSStorage {
         for component in self.root.split('/').filter(|s| !s.is_empty()) {
             let object = self
                 .mount
-                .lookup(current_fh, component)
+                .lookup(current_fh, component.as_bytes())
                 .await
                 .map_err(|error| {
                     namespace_lookup::failed_root_lookup(error, &self.cache_root_fh)
@@ -1760,7 +1755,7 @@ impl NFSStorage {
             // 使用异步lookup调用
             let mount = self.mount.clone();
             let current_fh_clone = current_fh.clone();
-            match mount.lookup(current_fh_clone, dirname).await {
+            match mount.lookup(current_fh_clone, dirname.as_bytes()).await {
                 Ok(obj) => {
                     // 目录已存在，继续使用现有句柄
                     current_fh = obj.fh.clone();
@@ -1845,7 +1840,11 @@ impl NFSStorage {
             };
 
             // 调用 mount.open()：v3 内部走 lookup，v4.1 建立 stateid
-            match self.mount.open(parent_fh, filename, access).await {
+            match self
+                .mount
+                .open(parent_fh, filename.as_bytes(), access)
+                .await
+            {
                 Ok(obj) => return Ok(NFSFileHandle::new(obj.fh, path.to_path_buf())),
                 Err(e) => {
                     if is_retryable_with_invalidation(&e) && attempt < MAX_STALE_RETRIES {
@@ -1909,11 +1908,15 @@ impl NFSStorage {
                 self.role_lookup_fh(parent).await?
             } else {
                 trace!("Parent directory of {:?} is root directory", relative_path);
-                self.mount.lookup_path("/").await.map_err(classify_error)?
+                self.mount.lookup_path(b"/").await.map_err(classify_error)?
             };
 
             // 删除文件 - 使用父目录的file handle
-            match self.mount.remove(parent_obj.fh.clone(), &filename).await {
+            match self
+                .mount
+                .remove(parent_obj.fh.clone(), filename.as_bytes())
+                .await
+            {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     // 目标已不存在时交付 NotFound；幂等由调用方决定。
@@ -2156,7 +2159,11 @@ impl NFSStorage {
             let parent_obj = self.role_lookup_fh(parent_path).await?;
 
             // 删除目录
-            match self.mount.rmdir(parent_obj.fh.clone(), &dirname).await {
+            match self
+                .mount
+                .rmdir(parent_obj.fh.clone(), dirname.as_bytes())
+                .await
+            {
                 Ok(()) => {
                     self.forget_subtree(relative_path);
                     return Ok(());

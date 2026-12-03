@@ -234,7 +234,7 @@ pub async fn remove_run(endpoint: &str, dir: &str) -> Result<Vec<String>> {
             // The NFS namespace refuses `.data-mover-*` paths, so they go through a raw mount first.
             let (mount, directory) = nfs_mount(endpoint, dir).await?;
             for name in &removed {
-                mount.remove_path(&join(&directory, name)).await?;
+                mount.remove_path(join(&directory, name).as_bytes()).await?;
             }
         }
     } else if !endpoint.starts_with("smb:") && !endpoint.starts_with("hdfs://") {
@@ -274,12 +274,15 @@ async fn names(endpoint: &str, dir: &str) -> Result<Vec<String>> {
     if endpoint.starts_with("nfs://") {
         let (mount, directory) = nfs_mount(endpoint, dir).await?;
         let names = mount
-            .readdir_path(&directory)
+            .readdir_path(directory.as_bytes())
             .await?
             .map_ok(|entry| entry.file_name)
             .try_collect::<Vec<_>>()
             .await?;
-        return Ok(names);
+        return Ok(names
+            .into_iter()
+            .map(|name| String::from_utf8(name.to_vec()))
+            .collect::<std::result::Result<_, _>>()?);
     }
     #[cfg(feature = "backend-cifs")]
     if endpoint.starts_with("smb:") {

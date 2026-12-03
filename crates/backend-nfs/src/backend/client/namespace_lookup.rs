@@ -22,10 +22,10 @@ pub(super) trait Calls: Send + Sync {
 #[async_trait]
 impl Calls for dyn Mount {
     async fn root(&self, path: &str) -> nfs_rs::Result<ObjRes> {
-        self.lookup_path(path).await
+        self.lookup_path(path.as_bytes()).await
     }
     async fn child(&self, parent: Bytes, name: &str) -> nfs_rs::Result<ObjRes> {
-        self.lookup(parent, name).await
+        self.lookup(parent, name.as_bytes()).await
     }
     async fn attrs(&self, handle: Bytes) -> nfs_rs::Result<Attr> {
         self.getattr(handle).await
