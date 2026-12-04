@@ -264,14 +264,14 @@ output="$(wait_for_inspect append-killed.bin)"
 
 def test_independent_cleanup_restores_only_fault_marked_runs_before_any_deletion() -> None:
     cleanup = (ROOT / "tests/lab/cleanup-run.sh").read_text()
-    for mode in ("ordinary", "interrupted", "restore-failed"):
+    for mode in ("ordinary", "interrupted", "restore-failed", "shared-pending", "reconcile-only", "non-hdfs"):
         with tempfile.TemporaryDirectory(prefix="hdfs-cancel-cleanup-") as directory:
             sandbox = Path(directory)
             run_id = f"nightly-cancel-contract-{sandbox.name}"
             run_root = Path("/tmp/data-mover-lab") / run_id
             run_root.mkdir(parents=True, exist_ok=False)
             try:
-                if mode != "ordinary":
+                if mode not in ("ordinary", "non-hdfs"):
                     marker = run_root / "hdfs-fault/restore-required"
                     marker.parent.mkdir()
                     marker.touch()
@@ -298,18 +298,38 @@ restore_hdfs_services() {
   touch "$RESTORED"
 }
 ''')
+                arguments = ["bash", str(sandbox / "cleanup-run.sh"), run_id]
+                if mode == "reconcile-only":
+                    arguments.append("--restore-hdfs-fault-only")
+                elif mode == "non-hdfs":
+                    arguments.append("--non-hdfs")
                 result = subprocess.run(
-                    ["bash", str(sandbox / "cleanup-run.sh"), run_id],
+                    arguments,
                     capture_output=True, text=True, timeout=5,
                     env={**os.environ, "MODE": mode, "RUN_ID": "different-inherited-run",
                          "TRACE": str(sandbox / "trace"),
+                         "LAB_HDFS_BASE_PATH": "/tmp/terrasync-nightly/terrasync-lab-ci" if mode == "shared-pending" else "",
                          "RESTORED": str(sandbox / "restored")},
                 )
-                trace = (sandbox / "trace").read_text().splitlines()
+                trace_file = sandbox / "trace"
+                trace = trace_file.read_text().splitlines() if trace_file.exists() else []
                 if mode == "restore-failed":
                     assert result.returncode != 0
                     assert trace == ["restore"]
                     assert run_root.exists()
+                elif mode == "shared-pending":
+                    assert result.returncode != 0
+                    assert trace == []
+                    assert marker.exists()
+                elif mode == "reconcile-only":
+                    assert result.returncode == 0, result.stderr
+                    assert trace == ["restore", "hdfs-delete"]
+                    assert run_root.exists()
+                    assert not marker.exists()
+                elif mode == "non-hdfs":
+                    assert result.returncode == 0, result.stderr
+                    assert trace and set(trace) == {"remote-delete"}
+                    assert not run_root.exists()
                 else:
                     assert result.returncode == 0, result.stderr
                     assert "hdfs-delete" in trace

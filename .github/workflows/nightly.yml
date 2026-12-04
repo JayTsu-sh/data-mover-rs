@@ -25,37 +25,35 @@ jobs:
       TERRASYNC_S3_SOURCE: http://10.10.1.12:9000
       TERRASYNC_S3_DEST: http://10.10.1.13:9000
       LAB_SSH_KEY: /home/github-runner/.ssh/terrasync_lab
-      LAB_HDFS_LOCATION: hdfs://hdfs%2Fterrasync-runner%40HDFS.LOCAL@10.131.9.30:9000/
-      LAB_HDFS_ADMIN_USER: hdfs/terrasync-runner@HDFS.LOCAL
-      LAB_HDFS_CONFIG_DIR: /var/lib/data-mover-lab/hadoop
-      LAB_HDFS_KEYTAB: /var/lib/data-mover-lab/terrasync-runner.keytab
-      LAB_HDFS_HA_LOCATION: hdfs://hdfs%2Fterrasync-runner%40HDFS.LOCAL@hdfs-ha/tmp/data-mover-nightly/nightly-${{ github.run_id }}-${{ github.run_attempt }}/hdfs/ha
-      LAB_HDFS_MEMORY_LOCATION: hdfs://hdfs%2Fterrasync-runner%40HDFS.LOCAL@hdfs-ha/tmp/data-mover-nightly/nightly-${{ github.run_id }}-${{ github.run_attempt }}/hdfs
-      LAB_HDFS_HA_CONFIG_DIR: /var/lib/data-mover-lab/hadoop
-      LAB_HDFS_HA_NAMENODE1_ID: nn1
-      LAB_HDFS_HA_NAMENODE1_HOST: 10.131.9.30
-      LAB_HDFS_HA_NAMENODE1_VMID: "301"
-      LAB_HDFS_HA_NAMENODE1_NAME: hdfs-namenode
-      LAB_HDFS_HA_NAMENODE1_SERVICE: hadoop-namenode.service
-      LAB_HDFS_HA_NAMENODE2_ID: nn2
-      LAB_HDFS_HA_NAMENODE2_HOST: 10.131.9.33
-      LAB_HDFS_HA_NAMENODE2_VMID: "304"
-      LAB_HDFS_HA_NAMENODE2_NAME: hdfs-namenode2
-      LAB_HDFS_HA_NAMENODE2_SERVICE: hadoop-namenode.service
+      HDFS_TUNNEL: .lab/terrasync-hdfs/tests/lab/with-hdfs-tunnel.sh
       PERF_HARDWARE_ID: terrasync-lab-v1
     steps:
       - uses: actions/checkout@v5
+      - name: Check out the shared HDFS tunnel
+        uses: actions/checkout@v5
+        with:
+          repository: JayTsu-sh/terrasync-rs
+          ref: 52971a73be1b282d1874b5e9878ae6e311c4482c
+          path: .lab/terrasync-hdfs
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tests/lab/with-hdfs-tunnel.sh
+            /tests/lab/probe-hdfs-forwards.py
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: clippy
-      - run: tests/lab/health-check.sh
-      - run: tests/lab/prepare-run.sh "$RUN_ID"
+      - name: Check lab readiness
+        run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_TUNNEL" tests/lab/health-check.sh
+      - name: Prepare lab fixtures
+        id: lab_prepare
+        run: tests/lab/prepare-run.sh "$RUN_ID"
       - run: flock --wait 10800 /tmp/terrasync-lab-tests.lock cargo test --workspace --no-fail-fast
       - run: cargo build --examples
       - name: cargo clippy (all targets, deny warnings)
         run: python3 .claude/skills/quality-clippy/scripts/run.py
       - name: Rolling hdfs-native contract and real HDFS lab
-        run: flock --wait 10800 /tmp/terrasync-lab-tests.lock python3 tests/hdfs_upstream_contract.py --nightly --run-id "$RUN_ID"
+        run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_TUNNEL" python3 tests/hdfs_upstream_contract.py --nightly --run-id "$RUN_ID"
       - name: ArchitectureReady NFSv3 contract
         run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-nfs3-contract.sh "$RUN_ID"
       - name: ArchitectureReady NFSv4.0 contract
@@ -75,17 +73,17 @@ jobs:
           name: dxn-s3-evidence-${{ github.run_id }}
           path: dxn-s3-evidence.json
       - name: Storage matrix E2E (protocol defaults)
-        run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-e2e.sh "$RUN_ID"
+        run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_TUNNEL" tests/lab/run-e2e.sh "$RUN_ID"
       - name: Storage matrix E2E (serial transfer pipelines)
         env:
           DATA_MOVER_READ_INFLIGHT: "1"
           DATA_MOVER_WRITE_INFLIGHT: "1"
-        run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-e2e.sh "$RUN_ID"
+        run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_TUNNEL" tests/lab/run-e2e.sh "$RUN_ID"
       - name: Storage matrix E2E (high transfer concurrency)
         env:
           DATA_MOVER_READ_INFLIGHT: "8"
           DATA_MOVER_WRITE_INFLIGHT: "16"
-        run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-e2e.sh "$RUN_ID"
+        run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_TUNNEL" tests/lab/run-e2e.sh "$RUN_ID"
       - name: Independent integrity check E2E
         env:
           DATA_MOVER_READ_INFLIGHT: "8"
@@ -95,24 +93,24 @@ jobs:
         env:
           DATA_MOVER_READ_INFLIGHT: "8"
           DATA_MOVER_WRITE_INFLIGHT: "16"
-        run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-resume-e2e.sh "$RUN_ID"
+        run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_TUNNEL" tests/lab/run-resume-e2e.sh "$RUN_ID"
       - name: Real-backend strict bandwidth QoS E2E
-        run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-qos-e2e.sh "$RUN_ID" qos-bandwidth-strict.csv
+        run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_TUNNEL" tests/lab/run-qos-e2e.sh "$RUN_ID" qos-bandwidth-strict.csv
       - name: Real-backend soft and hard bandwidth QoS E2E
         env:
           QOS_LAB_SOFT_RATE_MIB: "8"
           QOS_LAB_HARD_RATE_MIB: "12"
           QOS_LAB_PEAK_DURATION_MS: "500"
-        run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-qos-e2e.sh "$RUN_ID" qos-bandwidth-soft-hard.csv
+        run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_TUNNEL" tests/lab/run-qos-e2e.sh "$RUN_ID" qos-bandwidth-soft-hard.csv
       - name: Real-backend strict IOPS QoS E2E
         env:
           QOS_LAB_PROFILE: iops
-        run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-qos-e2e.sh "$RUN_ID" qos-iops-strict.csv
+        run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_TUNNEL" tests/lab/run-qos-e2e.sh "$RUN_ID" qos-iops-strict.csv
       - name: Real-backend soft and hard IOPS QoS E2E
         env:
           QOS_LAB_PROFILE: iops
           QOS_LAB_IOPS_MODE: soft-hard
-        run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-qos-e2e.sh "$RUN_ID" qos-iops-soft-hard.csv
+        run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_TUNNEL" tests/lab/run-qos-e2e.sh "$RUN_ID" qos-iops-soft-hard.csv
       - name: Upload QoS measurements
         if: always()
         uses: actions/upload-artifact@v6
@@ -130,11 +128,11 @@ jobs:
       - name: HDFS 1 GiB to 24 GiB bounded-memory gate
         env:
           HDFS_MEMORY_SCALE_GIB: "24"
-        run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-hdfs-memory-e2e.sh "$RUN_ID" hdfs-memory.csv
+        run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_TUNNEL" tests/lab/run-hdfs-memory-e2e.sh "$RUN_ID" hdfs-memory.csv
       - name: HDFS service fault recovery
-        run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-hdfs-fault-e2e.sh "$RUN_ID" hdfs-fault.log
+        run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/with-legacy-hdfs-fault-lab.sh "$RUN_ID" tests/lab/run-hdfs-fault-e2e.sh "$RUN_ID" hdfs-fault.log
       - name: Conditional HDFS HA acceptance
-        run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-hdfs-ha-e2e.sh "$RUN_ID"
+        run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/with-legacy-hdfs-fault-lab.sh "$RUN_ID" tests/lab/run-hdfs-ha-e2e.sh "$RUN_ID"
       - name: Upload HDFS fault diagnostics
         if: always()
         uses: actions/upload-artifact@v6
@@ -150,8 +148,13 @@ jobs:
             hdfs-memory.csv
             hdfs-memory.csv.samples.csv
       - name: Cleanup
-        if: always()
-        run: tests/lab/cleanup-run.sh "$RUN_ID"
+        if: always() && (steps.lab_prepare.outcome == 'success' || steps.lab_prepare.outcome == 'failure' || steps.lab_prepare.outcome == 'cancelled')
+        run: |
+          flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock tests/lab/with-legacy-hdfs-fault-lab.sh "$RUN_ID" tests/lab/cleanup-run.sh "$RUN_ID" --restore-hdfs-fault-only
+          status=0
+          flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock "$HDFS_TUNNEL" tests/lab/cleanup-run.sh "$RUN_ID" --hdfs-only || status=$?
+          flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock tests/lab/cleanup-run.sh "$RUN_ID" --non-hdfs || status=$?
+          exit "$status"
 
   attest-performance-baseline:
     needs: storage-contracts

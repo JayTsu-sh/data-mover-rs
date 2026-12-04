@@ -312,30 +312,32 @@ independent inspection retains three source versions plus the sentinel per case.
 This does not establish NFS/CIFS/HDFS fault behavior, atomic source metadata
 snapshots or task-level source purge readiness.
 
-The runner must resolve the canonical Kerberos HDFS hostnames to their lab
-management/data addresses. `health-check.sh` verifies the NameNode and both
-DataNode mappings (plus the second NameNode when HA is configured) before any
-long-running test starts.
+For direct HDFS runs, `health-check.sh` verifies the canonical Kerberos names
+before long-running tests start. On the shared cluster the TerraSync tunnel
+checks NameNode, DataNode and KDC reachability before running the health check.
 
 `run-hdfs-smoke.sh <run-id>` exercises the HDFS dependency and backend contract.
 For a Kerberized cluster, `LAB_HDFS_LOCATION` contains the percent-encoded
 principal in its username, while `LAB_HDFS_CONFIG_DIR` and `LAB_HDFS_KEYTAB`
 provide client-scoped configuration for that backend. The keytab must be mounted
 into the process running the test and is never embedded in the URL. Stateful HDFS
-cases run with one test thread so concurrent creates, appends, block deletion,
-and lease recovery do not compete for the two shared lab DataNodes.
+cases run with one test thread to limit contention for the shared DataNodes
+while creating, appending, deleting blocks and recovering leases.
 Root lifecycle cases use `LAB_HDFS_ADMIN_USER` (default
 `hdfs/hdfs-namenode@HDFS.LOCAL`) only to create
 and remove their isolated `/tmp/data-mover-nightly` namespace; read-only smoke
 coverage continues to use the user embedded in `LAB_HDFS_LOCATION`.
 
-To run functional HDFS checks against `hdfscluster`, enter through the
-TerraSync lab tunnel. The tunnel supplies the logical HA address, client
-keytab and `LAB_HDFS_BASE_PATH=/tmp/terrasync-nightly/terrasync-lab-ci`.
+Nightly and Release check out the same pinned TerraSync lab tunnel for the
+functional HDFS checks against `hdfscluster`. The tunnel supplies the logical
+HA address, client keytab and `LAB_HDFS_BASE_PATH=/tmp/terrasync-nightly/terrasync-lab-ci`.
 Each `data-mover` run writes under `data-mover-nightly/<run-id>/hdfs` or
 `data-mover-release/<run-id>/hdfs` beneath that base. The cleanup check binds
 the shared base to the `hdfscluster` nameservice and validates the run ID and
 directory shape before deleting the run root.
+The service-stop and HA drills use the dedicated legacy fault lab. If a drill
+is interrupted, cleanup reconciles its service fault marker and removes its
+legacy HDFS fixtures before entering the shared tunnel to clean regular fixtures.
 The `Windows native runtime` workflow runs filesystem tests on GitHub-hosted Windows,
 using the native Rust MSVC target. Its `local_transfer_runtime` target covers Local
 AtomicReplace/Checkpointed copy and overwrite, read-back enabled/disabled, cancellation,
