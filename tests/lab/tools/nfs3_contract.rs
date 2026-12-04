@@ -6,8 +6,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use clap::{Parser, ValueEnum};
 use data_mover::model::{
-    FailureClass, MetadataObservation, ObservationMode, ObservationPlan, OwnershipMode,
-    StoragePath, Transience,
+    AclEncoding, FailureClass, MetadataFamily, MetadataObservation, ObservationMode,
+    ObservationPlan, ObservationSupport, OwnershipMode, StoragePath, Transience,
 };
 use data_mover::storage::{
     BackendConfig, ByteStream, DestinationPrepareRequest, FinalDestination, MetadataMutation,
@@ -297,20 +297,17 @@ async fn connect_destination(url: &str) -> ContractResult<Storage> {
 }
 
 fn validate_fixture_metadata(
-    dialect: ContractDialect,
+    expected_acl: Option<AclEncoding>,
     acl: &MetadataObservation<data_mover::model::AclMetadata>,
     xattrs: &MetadataObservation<Vec<data_mover::model::ExtendedAttribute>>,
 ) -> ContractResult {
-    match dialect {
-        ContractDialect::Nfs3 if !matches!(acl, MetadataObservation::Unsupported) => {
-            return Err(format!("NFSv3 ACL was not typed unsupported: {acl:?}").into());
-        }
-        ContractDialect::Nfs40 | ContractDialect::Nfs41
-            if !matches!(acl, MetadataObservation::Value { .. }) =>
-        {
-            return Err(format!("NFSv4 GETACL did not return a value: {acl:?}").into());
-        }
-        _ => {}
+    let acl_matches = match (expected_acl, acl) {
+        (None, MetadataObservation::Unsupported) => true,
+        (Some(expected), MetadataObservation::Value { value, .. }) => value.encoding() == expected,
+        _ => false,
+    };
+    if !acl_matches {
+        return Err(format!("NFS ACL observation did not match {expected_acl:?}: {acl:?}").into());
     }
     if !matches!(xattrs, MetadataObservation::Unsupported) {
         return Err(format!("NFS named attributes were not typed unsupported: {xattrs:?}").into());
@@ -321,17 +318,22 @@ fn validate_fixture_metadata(
 async fn validate_traversal(source: &Storage, dialect: ContractDialect) -> ContractResult {
     let mut traversal_completed = Vec::new();
     let traversal = StorageTraversalSource::new(source)?;
-    let acl_mode = match dialect {
-        ContractDialect::Nfs3 => ObservationMode::Required,
-        ContractDialect::Nfs40 | ContractDialect::Nfs41 => ObservationMode::BestEffort,
+    let acl_support = source
+        .metadata()?
+        .observation_capabilities()
+        .support(MetadataFamily::Acl);
+    let expected_acl = match dialect {
+        ContractDialect::Nfs3 if acl_support == ObservationSupport::Unsupported => None,
+        ContractDialect::Nfs3 => Some(AclEncoding::Posix),
+        ContractDialect::Nfs40 | ContractDialect::Nfs41 => Some(AclEncoding::NfsV4),
     };
     let mut session = traversal.traverse(
         TraversalRequest::new(StoragePath::root())
             .max_inflight_operations(nonzero(4)?)
             .observation_plan(
                 ObservationPlan::default()
-                    .with_acl(acl_mode)
-                    .with_xattrs(ObservationMode::Required)
+                    .with_acl(ObservationMode::BestEffort)
+                    .with_xattrs(ObservationMode::BestEffort)
                     .with_ownership_mode(ObservationMode::InlineOnly)
                     .with_timestamps(ObservationMode::InlineOnly),
             )
@@ -350,14 +352,21 @@ async fn validate_traversal(source: &Storage, dialect: ContractDialect) -> Contr
         saw_fixture |= entry.path().as_str() == "fixture.bin";
         saw_link |= entry.path().as_str() == "fixture.link" && entry.symlink_target().is_some();
         if entry.path().as_str() == "fixture.bin" {
-            validate_fixture_metadata(dialect, entry.metadata().acl(), entry.metadata().xattrs())?;
+            validate_fixture_metadata(
+                expected_acl,
+                entry.metadata().acl(),
+                entry.metadata().xattrs(),
+            )?;
         }
     }
-    assert!(saw_fixture && saw_link);
     assert!(matches!(
         session.finish().await?,
         TraversalOutcome::Completed(_)
     ));
+    assert!(
+        saw_fixture && saw_link,
+        "expected file and symlink in traversal: saw_fixture={saw_fixture}, saw_link={saw_link}"
+    );
     Ok(())
 }
 

@@ -390,7 +390,8 @@ session-limited effective `wsize`.
 
 `run-nfs3-contract.sh <run-id>` is the dedicated `DM-NFS3-CONTRACT` gate. It bypasses
 the legacy storage enum and validates the public NFS role handle, protocol-neutral traversal,
-typed unsupported NFSv3 ACL/xattr observations, streaming overwrite publication, and recovery
+POSIX ACL observation when the mount supports it, typed unsupported metadata, streaming
+overwrite publication, and recovery
 of a remotely re-observed durable prefix after a fresh mount.
 
 `run-nfs40-contract.sh <run-id>` is the independent `DM-NFS40-CONTRACT` gate against the
