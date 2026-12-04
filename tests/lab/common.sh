@@ -144,14 +144,15 @@ validate_run_id() {
 hdfs_run_root() {
   local run_id="$1"
   validate_run_id "$run_id"
-  python3 - "$LAB_HDFS_LOCATION" "$LAB_HDFS_ADMIN_USER" "$run_id" "$LAB_HDFS_CONFIG_DIR" <<'PY'
+  python3 - "$LAB_HDFS_LOCATION" "$LAB_HDFS_ADMIN_USER" "$run_id" "$LAB_HDFS_CONFIG_DIR" \
+    "${LAB_HDFS_BASE_PATH:-}" <<'PY'
 import pathlib
 import re
 import sys
 import urllib.parse
 import xml.etree.ElementTree as ET
 
-location, admin_user, run_id, config_dir = sys.argv[1:]
+location, admin_user, run_id, config_dir, base_path = sys.argv[1:]
 parsed = urllib.parse.urlsplit(location)
 if (
     parsed.scheme != "hdfs"
@@ -177,9 +178,13 @@ if parsed.port is None:
 kind = run_id.split("-", 1)[0]
 if kind not in {"nightly", "release"}:
     raise SystemExit("invalid HDFS lab run kind")
+shared_cluster = parsed.hostname == "hdfscluster" and parsed.port is None
+expected_base = "/tmp/terrasync-nightly/terrasync-lab-ci" if shared_cluster else ""
+if base_path != expected_base:
+    raise SystemExit("LAB_HDFS_BASE_PATH must match the configured HDFS lab cluster")
 user = urllib.parse.quote(admin_user, safe="")
 host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
-root = f"/tmp/data-mover-{kind}/{run_id}/hdfs"
+root = f"{base_path or '/tmp'}/data-mover-{kind}/{run_id}/hdfs"
 authority = f"{host}:{parsed.port}" if parsed.port is not None else host
 print(f"hdfs://{user}@{authority}{root}")
 PY

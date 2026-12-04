@@ -328,6 +328,14 @@ Root lifecycle cases use `LAB_HDFS_ADMIN_USER` (default
 `hdfs/hdfs-namenode@HDFS.LOCAL`) only to create
 and remove their isolated `/tmp/data-mover-nightly` namespace; read-only smoke
 coverage continues to use the user embedded in `LAB_HDFS_LOCATION`.
+
+To run functional HDFS checks against `hdfscluster`, enter through the
+TerraSync lab tunnel. The tunnel supplies the logical HA address, client
+keytab and `LAB_HDFS_BASE_PATH=/tmp/terrasync-nightly/terrasync-lab-ci`.
+Each `data-mover` run writes under `data-mover-nightly/<run-id>/hdfs` or
+`data-mover-release/<run-id>/hdfs` beneath that base. The cleanup check binds
+the shared base to the `hdfscluster` nameservice and validates the run ID and
+directory shape before deleting the run root.
 The `Windows native runtime` workflow runs filesystem tests on GitHub-hosted Windows,
 using the native Rust MSVC target. Its `local_transfer_runtime` target covers Local
 AtomicReplace/Checkpointed copy and overwrite, read-back enabled/disabled, cancellation,

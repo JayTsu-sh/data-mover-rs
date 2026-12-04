@@ -59,6 +59,7 @@ def test_hdfs_root_accepts_only_configured_port_free_nameservices() -> None:
             **os.environ,
             "LAB_HDFS_CONFIG_DIR": directory,
             "LAB_HDFS_ADMIN_USER": "hdfs/runner@LAB.LOCAL",
+            "LAB_HDFS_BASE_PATH": "",
         }
         for location, authority in (
             ("hdfs://user@lab-ha/", "lab-ha"),
@@ -82,6 +83,37 @@ def test_hdfs_root_accepts_only_configured_port_free_nameservices() -> None:
                     f"hdfs://hdfs%2Frunner%40LAB.LOCAL@{authority}"
                     "/tmp/data-mover-nightly/nightly-test/hdfs"
                 )
+
+
+def test_tunnel_root_is_confined_to_the_shared_cluster() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        Path(directory, "hdfs-site.xml").write_text(
+            "<configuration><property><name>dfs.nameservices</name>"
+            "<value>hdfscluster, other-ha</value></property></configuration>"
+        )
+        base = "/tmp/terrasync-nightly/terrasync-lab-ci"
+        env = {**os.environ, "LAB_HDFS_CONFIG_DIR": directory, "LAB_HDFS_ADMIN_USER": "ci@HDFS.INTERNAL"}
+        for path, location, kind, expected in (
+            (base, "hdfs://ci@hdfscluster/", "nightly", True),
+            (base, "hdfs://ci@hdfscluster/", "release", True),
+            (base, "hdfs://ci@other-ha/", "nightly", False),
+            (base, "hdfs://ci@hdfscluster:8020/", "nightly", False),
+            ("", "hdfs://ci@hdfscluster/", "nightly", False),
+            (base + "/../other", "hdfs://ci@hdfscluster/", "nightly", False),
+        ):
+            result = subprocess.run(
+                ["bash", "-c", 'source tests/lab/common.sh; hdfs_run_root "$1"', "_", f"{kind}-test"],
+                cwd=ROOT,
+                env={**env, "LAB_HDFS_LOCATION": location, "LAB_HDFS_BASE_PATH": path},
+                text=True, capture_output=True, check=False,
+            )
+            if expected:
+                assert result.returncode == 0, result.stderr
+                assert result.stdout.strip() == (
+                    f"hdfs://ci%40HDFS.INTERNAL@hdfscluster{base}/data-mover-{kind}/{kind}-test/hdfs"
+                )
+            else:
+                assert result.returncode != 0, result.stdout
 
 
 def test_hdfs_smoke_keeps_failure_status_after_successful_cleanup() -> None:
