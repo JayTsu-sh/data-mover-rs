@@ -759,10 +759,22 @@ Before writing fixtures, the gate checks active NameNode HTTPS metrics and the
 configured replication factor. It accounts for all retained HDFS source and
 destination copies and keeps an 8 GiB margin per replica. The 24 GiB gate
 at replication three requires about 221.25 GiB of raw space and about 73.75 GiB
-free on each of three healthy DataNodes. For a tunneled HDFS run, set
-`LAB_HDFS_MEMORY_JMX_URLS` to comma-separated HTTPS origins for the matching
-NameNodes reachable from the runner. Set `LAB_HDFS_MEMORY_JMX_CA_FILE` when
-using a TLS CA file for those origins.
+free on each of three healthy DataNodes.
+
+For a tunneled `hdfscluster` run, the capacity probe uses a separate SSH key,
+`capacity_key`, and pinned `capacity_known_hosts` under
+`~/.local/share/terrasync-hdfs-ci`. Set `LAB_HDFS_MEMORY_CAPACITY_SSH_DIR` to
+use a different credential directory. Install `hdfs-capacity-query.sh` as a
+root-owned forced command for `terrasync-hdfs-capacity` on the two SSH gateways.
+Restrict the public key to VM 102 and disable forwarding and PTY access.
+The command accepts only the fixed NameNode and metric queries. The runner
+tries the primary gateway first and verifies that the responder describes the
+active NameNode and the correct nameservice.
+
+For a direct HTTPS capacity check, set `LAB_HDFS_MEMORY_JMX_URLS` to
+comma-separated HTTPS origins for the matching NameNodes reachable from the
+runner. Set `LAB_HDFS_MEMORY_JMX_CA_FILE` when using a TLS CA file for those
+origins.
 
 For the long run, `hdfs_memory_sampler.py` samples only the copy child's Linux
 `VmRSS` every 100 ms into `hdfs-memory.csv.samples.csv`. The example's optional

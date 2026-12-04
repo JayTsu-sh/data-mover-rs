@@ -6,7 +6,11 @@ import http.client
 import json
 import socket
 import ssl
+import subprocess
 import sys
+from contextlib import closing
+from functools import partial
+from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
@@ -18,6 +22,15 @@ from hdfs_memory_budget import (
     SCALE_GIB_OPTIONS,
     SCALE_SMALL_BYTES,
 )
+
+GATEWAYS = ("10.128.135.164", "10.128.135.161")
+CAPACITY_QUERIES = {
+    "/jmx?qry=Hadoop:service=NameNode,name=FSNamesystem": "summary",
+    "/jmx?qry=Hadoop:service=NameNode,name=NameNodeInfo": "nodes",
+    "/conf?name=dfs.nameservices": "nameservices",
+    "/conf?name=dfs.replication": "replication",
+}
+RESPONSE_LIMIT = 2 * 1024 * 1024
 
 
 def require_capacity(scale_gib, replication, node_remaining, cluster_remaining):
@@ -37,24 +50,44 @@ def require_capacity(scale_gib, replication, node_remaining, cluster_remaining):
     return required
 
 
-def fetch(connection, path):
+def fetch_https(connection, path):
     connection.request("GET", path)
     response = connection.getresponse()
     if response.status != 200:
         raise ValueError(f"NameNode capacity endpoint returned HTTP {response.status}")
-    limit = 2 * 1024 * 1024
-    payload = response.read(limit + 1)
-    if len(payload) > limit:
+    payload = response.read(RESPONSE_LIMIT + 1)
+    if len(payload) > RESPONSE_LIMIT:
         raise ValueError("NameNode capacity response is too large")
     return payload
 
 
-def jmx(connection, name):
-    return json.loads(fetch(connection, f"/jmx?qry=Hadoop:service=NameNode,name={name}"))["beans"][0]
+def fetch_ssh(ssh_dir, gateway, node, path):
+    response = subprocess.run(
+        [
+            "ssh", "-F", "/dev/null", "-T", "-i", str(ssh_dir / "capacity_key"),
+            "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+            "-o", "ConnectTimeout=4", "-o", "StrictHostKeyChecking=yes", "-o", "ClearAllForwardings=yes",
+            "-o", f"UserKnownHostsFile={ssh_dir / 'capacity_known_hosts'}",
+            "-o", "GlobalKnownHostsFile=/dev/null", f"terrasync-hdfs-capacity@{gateway}",
+            f"{node} {CAPACITY_QUERIES[path]}",
+        ],
+        stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=9,
+    )
+    if response.returncode != 0:
+        diagnostics = response.stderr.decode(errors="replace").strip().splitlines()
+        detail = f": {diagnostics[-1][:180]}" if diagnostics else ""
+        raise ValueError(f"SSH capacity query exited {response.returncode}{detail}")
+    if len(response.stdout) > RESPONSE_LIMIT:
+        raise ValueError("NameNode capacity response is too large")
+    return response.stdout
 
 
-def conf(connection, name):
-    root = ElementTree.fromstring(fetch(connection, f"/conf?name={name}"))
+def jmx(read, name):
+    return json.loads(read(f"/jmx?qry=Hadoop:service=NameNode,name={name}"))["beans"][0]
+
+
+def conf(read, name):
+    root = ElementTree.fromstring(read(f"/conf?name={name}"))
     return next((p.findtext("value", "") for p in root.findall("property") if p.findtext("name") == name), "")
 
 
@@ -62,27 +95,27 @@ def addresses(host):
     return {record[4][0] for record in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)}
 
 
-def check_cluster(connection, target):
+def check_cluster(read, target):
     if target.port is None:
-        nameservices = {name.strip() for name in conf(connection, "dfs.nameservices").split(",")}
+        nameservices = {name.strip() for name in conf(read, "dfs.nameservices").split(",")}
         if target.hostname not in nameservices:
             raise ValueError("NameNode capacity endpoint does not serve the HDFS run nameservice")
     else:
-        status = jmx(connection, "NameNodeStatus")
+        status = jmx(read, "NameNodeStatus")
         rpc = urlsplit("hdfs://" + status["HostAndPort"])
         if rpc.port != target.port or not addresses(rpc.hostname) & addresses(target.hostname):
             raise ValueError("NameNode capacity endpoint does not match the direct HDFS run address")
 
 
-def read_capacity(connection, target):
-    summary = jmx(connection, "FSNamesystem")
+def read_capacity(read, target):
+    summary = jmx(read, "FSNamesystem")
     if summary["tag.HAState"] != "active":
         raise ValueError("NameNode capacity endpoint is not active")
-    check_cluster(connection, target)
-    replication = int(conf(connection, "dfs.replication"))
+    check_cluster(read, target)
+    replication = int(conf(read, "dfs.replication"))
     if target.hostname == "hdfscluster" and target.port is None and replication != 3:
         raise ValueError("hdfscluster memory acceptance requires three replicas")
-    nodes = json.loads(jmx(connection, "NameNodeInfo")["LiveNodes"])
+    nodes = json.loads(jmx(read, "NameNodeInfo")["LiveNodes"])
     node_remaining = {
         node["xferaddr"]: int(node["remaining"])
         for node in nodes.values()
@@ -91,31 +124,52 @@ def read_capacity(connection, target):
     return replication, list(node_remaining.values()), int(summary["CapacityRemaining"])
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scale-gib", required=True, type=int, choices=SCALE_GIB_OPTIONS)
-    parser.add_argument("--hdfs-root", required=True, type=urlsplit)
-    parser.add_argument("--ca-file")
-    parser.add_argument("jmx_urls", nargs="+", type=urlsplit)
-    args = parser.parse_args()
-    if args.hdfs_root.scheme != "hdfs" or not args.hdfs_root.hostname or args.hdfs_root.password is not None:
-        parser.error("expected an explicit password-free HDFS run root")
-    # Like the existing HDFS lab readiness probe, support the lab's self-signed
-    # HTTPS endpoints. The NameNode capacity requests carry no credentials.
+def read_https(endpoint, context, target):
+    with closing(http.client.HTTPSConnection(endpoint.hostname, endpoint.port, timeout=5, context=context)) as connection:
+        return read_capacity(partial(fetch_https, connection), target)
+
+
+def sources(parser, args):
+    if args.ssh_dir:
+        if args.jmx_urls or args.ca_file or args.hdfs_root.hostname != "hdfscluster" or args.hdfs_root.port is not None:
+            parser.error("SSH capacity queries require the hdfscluster nameservice and no HTTPS options")
+        for file in ("capacity_key", "capacity_known_hosts"):
+            if not (args.ssh_dir / file).is_file():
+                parser.error(f"HDFS capacity SSH configuration is missing {file}")
+        for gateway in GATEWAYS:
+            for node in ("nn1", "nn2"):
+                read = partial(fetch_ssh, args.ssh_dir, gateway, node)
+                yield f"{gateway}/{node}", partial(read_capacity, read, args.hdfs_root)
+        return
+
+    if not args.jmx_urls:
+        parser.error("configure a NameNode JMX origin or the HDFS capacity SSH directory")
+    # The lab's legacy HTTPS endpoints are self-signed. Capacity requests carry no credentials.
     context = ssl.create_default_context(cafile=args.ca_file) if args.ca_file else ssl._create_unverified_context()
     for endpoint in args.jmx_urls:
         if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
                 or endpoint.path not in ("", "/") or endpoint.query or endpoint.fragment):
             parser.error("expected HTTPS NameNode JMX origins without credentials")
-        connection = http.client.HTTPSConnection(endpoint.hostname, endpoint.port, timeout=5, context=context)
+        yield endpoint.hostname, partial(read_https, endpoint, context, args.hdfs_root)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scale-gib", required=True, type=int, choices=SCALE_GIB_OPTIONS)
+    parser.add_argument("--hdfs-root", required=True, type=urlsplit)
+    parser.add_argument("--ca-file")
+    parser.add_argument("--ssh-dir", type=Path)
+    parser.add_argument("jmx_urls", nargs="*", type=urlsplit)
+    args = parser.parse_args()
+    if args.hdfs_root.scheme != "hdfs" or not args.hdfs_root.hostname or args.hdfs_root.password is not None:
+        parser.error("expected an explicit password-free HDFS run root")
+    for label, probe in sources(parser, args):
         try:
-            capacity = read_capacity(connection, args.hdfs_root)
+            capacity = probe()
         except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, IndexError,
-                ElementTree.ParseError) as error:
-            print(f"NameNode capacity at {endpoint.hostname} unavailable: {error}", file=sys.stderr)
+                ElementTree.ParseError, subprocess.TimeoutExpired) as error:
+            print(f"NameNode capacity at {label} unavailable: {error}", file=sys.stderr)
             continue
-        finally:
-            connection.close()
         required = require_capacity(args.scale_gib, *capacity)
         print(
             f"HDFS capacity verified for {args.scale_gib} GiB gate: "

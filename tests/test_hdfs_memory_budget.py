@@ -1,6 +1,7 @@
 import csv
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -80,6 +81,61 @@ class HdfsMemoryTraceTests(_TraceFixture):
 
 
 class HdfsMemoryBudgetTests(_TraceFixture):
+    def test_capacity_gateway_rejects_commands_outside_the_read_only_contract(self) -> None:
+        script = Path(__file__).parent / "lab/hdfs-capacity-query.sh"
+        for command in ("", "id", "nn3 summary", "nn1 arbitrary", "nn1 summary extra",
+                        "nn1 summary\nid", "nn1  summary", "nn1 $(id)"):
+            with self.subTest(command=command):
+                result = subprocess.run(
+                    ["bash", str(script)], env={**os.environ, "SSH_ORIGINAL_COMMAND": command},
+                    text=True, capture_output=True, timeout=5, check=False,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_capacity_query_uses_backup_gateway_and_active_namenode(self) -> None:
+        script = Path(__file__).with_name("hdfs_memory_capacity.py")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("capacity_key", "capacity_known_hosts"):
+                (root / name).touch()
+            ssh = root / "ssh"
+            ssh.write_text(f"#!{sys.executable}\n" + '''
+import json
+import sys
+assert "BatchMode=yes" in sys.argv and "StrictHostKeyChecking=yes" in sys.argv
+gateway, (node, query) = sys.argv[-2], sys.argv[-1].split()
+if gateway == "terrasync-hdfs-capacity@10.128.135.164":
+    sys.exit(255)
+assert gateway == "terrasync-hdfs-capacity@10.128.135.161"
+gib = 1024**3
+if query == "summary":
+    print(json.dumps({"beans": [{"tag.HAState": "standby" if node == "nn1" else "active",
+                                  "CapacityRemaining": 234 * gib}]}))
+elif query == "nodes":
+    assert node == "nn2"
+    nodes = {str(i): {"xferaddr": f"data-{i}:9866", "remaining": 78 * gib,
+                     "adminState": "In Service", "volfails": 0} for i in range(3)}
+    print(json.dumps({"beans": [{"LiveNodes": json.dumps(nodes)}]}))
+else:
+    assert node == "nn2"
+    key, value = {"nameservices": ("dfs.nameservices", "hdfscluster"),
+                  "replication": ("dfs.replication", "3")}[query]
+    print(f"<configuration><property><name>{key}</name><value>{value}</value>"
+          "</property></configuration>")
+''')
+            ssh.chmod(0o755)
+            result = subprocess.run(
+                [sys.executable, str(script), "--ssh-dir", str(root), "--scale-gib", "24",
+                 "--hdfs-root", "hdfs://tester@hdfscluster/tmp/test/hdfs"],
+                env={**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"]},
+                text=True, capture_output=True, timeout=5, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("234.00 GiB raw free, 221.25 GiB required", result.stdout)
+            self.assertIn("10.128.135.164/nn1 unavailable", result.stderr)
+            self.assertIn("10.128.135.161/nn1 unavailable", result.stderr)
+
     def test_capacity_check_precedes_build_and_hdfs_cleanup(self) -> None:
         runner = Path(__file__).parent / "lab/run-hdfs-memory-e2e.sh"
         with tempfile.TemporaryDirectory() as directory:
