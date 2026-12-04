@@ -335,9 +335,8 @@ Each `data-mover` run writes under `data-mover-nightly/<run-id>/hdfs` or
 `data-mover-release/<run-id>/hdfs` beneath that base. The cleanup check binds
 the shared base to the `hdfscluster` nameservice and validates the run ID and
 directory shape before deleting the run root.
-The service-stop and HA drills use the dedicated legacy fault lab. If a drill
-is interrupted, cleanup reconciles its service fault marker and removes its
-legacy HDFS fixtures before entering the shared tunnel to clean regular fixtures.
+The client connection fault gate uses the same cluster with isolated forwarding.
+Actual NameNode role switches are exercised in the manual HA maintenance workflow.
 The `Windows native runtime` workflow runs filesystem tests on GitHub-hosted Windows,
 using the native Rust MSVC target. Its `local_transfer_runtime` target covers Local
 AtomicReplace/Checkpointed copy and overwrite, read-back enabled/disabled, cancellation,
@@ -827,44 +826,22 @@ transport session. Before starting it, the probe rechecks source size, observati
 and derived transfer identity; a changed source or unexpected read/connection error
 still fails the gate rather than being silently retried.
 
-`run-hdfs-fault-e2e.sh` is the destructive HDFS service-recovery gate. Before
-every mutation it verifies that PVE VM 301/302/303 still map to the expected
-NameNode and two DataNodes by VM name, configured IP, guest hostname and exact
-systemd unit. It stops only `hadoop-namenode.service` or
-`hadoop-datanode.service`, never a VM. An EXIT trap restores all three units and
-waits for SafeMode to be off with two live DataNodes before exact run-root
-cleanup. The gate proves replica failover with one DataNode down, bounded and
-root-relative failure with both replicas down, bounded NameNode failure, and
-successful independent reopen/hash verification after each recovery. Its
-artifact contains structured redacted diagnostics only.
-The raw append checkpoint opens a writer but sends no append payload before SIGKILL.
-After services are healthy, the harness explicitly recovers ONLY that killed
-writer's file lease and waits for closure (120 seconds including RPC waits, with
-an outer 125-second process bound). It then independently reopens the file and
-requires the exact original size AND BLAKE3 digest, not just a size range. A healthy
-new-write probe does not establish closure of an unrelated abandoned append lease;
-ordinary readers must not fence potentially live writers to make such a file readable.
-Reopen retries have a 90-second overall deadline and bounded individual probes;
-their last redacted failure is preserved in the artifact instead of being discarded.
+`run-hdfs-fault-e2e.sh` exercises the real HDFS client through the shared tunnel
+in `--client-faults` mode. The proxy controls only this run's NameNode and DataNode
+connections. The gate interrupts an active replica read and verifies unchanged
+content, checks bounded failures when every path to a role is unavailable,
+and cancels a read whose DataNode connections accept requests without answering.
+Each recovery uses an independent content check. All fixtures stay inside the
+confined run root. A fresh tunnel can remove that root after interruption.
+The client still uses its normal Kerberos identity. The fault proxy leaves the
+KDC path and cluster services available for other clients.
 
-Cancellation can kill the fault harness before its EXIT restoration finishes.
-Before any service mutation the harness writes a run-scoped `restore-required`
-marker. Independent cleanup restores the validated services and cluster health
-before deleting any fixtures when that marker is present. Restoration failure
-stops cleanup and retains the marker for another attempt; ordinary unmarked
-runs do not restart or fail over services.
-The run-root delete additionally retries only the NameNode restart
-`SafeModeException` (including Hadoop's `RetriableException` wrapper), with one
-120-second deadline covering both RPC waits and retry sleeps. Other errors fail
-immediately. This does not force SafeMode off or broaden deletion authority:
-the same validated run root is deleted, and repeated deletion remains idempotent.
-
-Fault cleanup also restores the direct NameNode to HA active. A systemd service can be active
-before its RPC/HA ports accept requests, so restoration retries state queries and failed
-failovers under one 120-second administration deadline, including blocked CLI calls. Each
-attempt queries the current state; only a successful `active` observation completes restoration.
-Node validation and credential failures still fail restoration, and the temporary Kerberos
-cache is destroyed on exit.
+The raw append probe opens a writer and stops at the pre-write checkpoint.
+After SIGKILL the harness recovers only that writer's file lease, with a
+120-second RPC budget and a 125-second outer bound. Independent readback must
+match the original size and digest. Reopen retries share a 90-second deadline
+and preserve the final redacted failure. The other mutation checkpoints verify
+create, close, rename and permissions through independent reads.
 
 Runner transport failures are separate from storage test failures. For example,
 nightly #188's runner exhausted ten broker long-poll retries and canceled its
@@ -879,21 +856,14 @@ The dedicated service drop-in is `zz-broker-direct.conf` under
 The original `lab.conf` is unchanged. Rollback consists of removing only this
 drop-in, reloading systemd, and restarting this runner while it is idle.
 
-`run-hdfs-ha-e2e.sh` is a separate, opt-in HA acceptance gate. The current
-10.131.9.30/31/32 lab has one NameNode and two DataNodes, so it is not an HA
-topology and this gate visibly reports `NOT RUN`; that result is not HA
-acceptance. A real run requires an all-or-none set of
-`LAB_HDFS_HA_LOCATION`, `LAB_HDFS_HA_CONFIG_DIR`, and
-`LAB_HDFS_HA_NAMENODE{1,2}_{ID,HOST,VMID,NAME,SERVICE}`. The location must be a
-password-free logical NameService URL whose path is the exact run-scoped HDFS
-root, and the configuration directory must contain the matching Hadoop client
-XML files. When configured, the runner validates both PVE guests and exact
-NameNode services, discovers active/standby state, streams a fixture through
-the logical NameService, stops only the validated active service, verifies that
-the former standby becomes active and independently reopens and hashes the
-fixture, then restores both services and deletes the run root from an EXIT
-trap. Hadoop XML contents and credentials must be provisioned outside the
-repository and must not be printed or uploaded.
+Use the manual **HDFS HA maintenance observation** workflow during a coordinated
+maintenance window. After the step reports the active NameNode and the observer
+is ready, a cluster operator performs the planned role switch. The runner polls
+the existing read-only capacity identity for both NameNode states. It requires
+an active/standby pair before and after the switch, continuous metadata access
+through the logical nameservice, and an unchanged payload digest. The observer
+waits up to six minutes for the switch and deletes its confined fixture on
+exit. The cluster operator owns service changes and any rollback.
 
 `run-integrity-e2e.sh` independently re-reads both the small and large complete
 4-by-4 directed matrices through Local, NFSv3, NFSv4.1, and S3: four

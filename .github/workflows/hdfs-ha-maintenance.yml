@@ -1,0 +1,38 @@
+name: HDFS HA maintenance observation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terrasync-lab
+  cancel-in-progress: false
+
+jobs:
+  observe:
+    runs-on: [self-hosted, linux, x64, terrasync-lab, data-mover-rs]
+    timeout-minutes: 25
+    env:
+      RUN_ID: release-ha-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check out the shared HDFS tunnel
+        uses: actions/checkout@v5
+        with:
+          repository: JayTsu-sh/terrasync-rs
+          ref: 0e6187aced81b5479a641456f706e2e48ffaff5f
+          path: .lab/terrasync-hdfs
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tests/lab/with-hdfs-tunnel.sh
+            /tests/lab/probe-hdfs-forwards.py
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: Observe a maintenance switch on hdfscluster
+        id: observe
+        run: exec flock --no-fork --wait 180 /tmp/terrasync-lab-tests.lock .lab/terrasync-hdfs/tests/lab/with-hdfs-tunnel.sh tests/lab/run-hdfs-ha-e2e.sh "$RUN_ID"
+      - name: Reconcile the HDFS fixture
+        if: always() && (steps.observe.outcome == 'failure' || steps.observe.outcome == 'cancelled')
+        run: exec flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock .lab/terrasync-hdfs/tests/lab/with-hdfs-tunnel.sh tests/lab/cleanup-run.sh "$RUN_ID" --hdfs-only

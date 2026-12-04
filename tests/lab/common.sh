@@ -19,8 +19,6 @@ LAB_HDFS_LOCATION="${LAB_HDFS_LOCATION:-hdfs://root@10.131.9.30:9000/}"
 LAB_HDFS_ADMIN_USER="${LAB_HDFS_ADMIN_USER:-hdfs/hdfs-namenode@HDFS.LOCAL}"
 LAB_HDFS_CONFIG_DIR="${LAB_HDFS_CONFIG_DIR:-}"
 LAB_HDFS_KEYTAB="${LAB_HDFS_KEYTAB:-}"
-LAB_HDFS_PVE_HOST="${LAB_HDFS_PVE_HOST:-10.131.9.20}"
-LAB_HDFS_SSH_USER="${LAB_HDFS_SSH_USER:-ubuntu}"
 LAB_HDFS_NAMENODE_HOST="${LAB_HDFS_NAMENODE_HOST:-10.131.9.30}"
 LAB_HDFS_NAMENODE_HTTPS_PORT="${LAB_HDFS_NAMENODE_HTTPS_PORT:-9871}"
 LAB_HDFS_DATANODE1_HOST="${LAB_HDFS_DATANODE1_HOST:-10.131.9.31}"
@@ -115,18 +113,6 @@ ssh_lab_root() {
     -o ConnectTimeout=10 \
     -o StrictHostKeyChecking=accept-new \
     "$LAB_ROOT_SSH_USER@$host" "$@"
-}
-
-ssh_hdfs() {
-  local host="$1"
-  shift
-  local -a identity=()
-  [[ -r "$LAB_SSH_KEY" ]] && identity=(-i "$LAB_SSH_KEY")
-  ssh "${identity[@]}" \
-    -o BatchMode=yes \
-    -o ConnectTimeout=10 \
-    -o StrictHostKeyChecking=accept-new \
-    "$LAB_HDFS_SSH_USER@$host" "$@"
 }
 
 validate_run_id() {
