@@ -750,11 +750,21 @@ The full gate also fails closed unless all nine baseline profile/direction group
 contain both exact fixture sizes with their declared concurrency settings.
 The same run also preloads sparse deterministic zero fixtures into HDFS, then
 measures one `high` HDFS→HDFS transfer at `1 GiB + 137 bytes` and one at
-`100 GiB + 137 bytes`, with identical inflight, chunk, channel and file-concurrency
-settings. The short run is a size/absolute-budget control, NOT the reference for
-long-run RSS: peaks from unrelated processes cannot demonstrate sustained growth.
+`24 GiB + 137 bytes`, with identical inflight, chunk, channel and file-concurrency
+settings. Set `HDFS_MEMORY_SCALE_GIB=100` for a dedicated 100 GiB run on a cluster
+with enough space. The short run is a size and absolute-budget control. The long
+run supplies its own steady-state reference.
 
-For the 100 GiB run, `hdfs_memory_sampler.py` samples only the copy child's Linux
+Before writing fixtures, the gate checks active NameNode HTTPS metrics and the
+configured replication factor. It accounts for all retained HDFS source and
+destination copies and keeps an 8 GiB margin per replica. The 24 GiB gate
+at replication three requires about 221.25 GiB of raw space and about 73.75 GiB
+free on each of three healthy DataNodes. For a tunneled HDFS run, set
+`LAB_HDFS_MEMORY_JMX_URLS` to comma-separated HTTPS origins for the matching
+NameNodes reachable from the runner. Set `LAB_HDFS_MEMORY_JMX_CA_FILE` when
+using a TLS CA file for those origins.
+
+For the long run, `hdfs_memory_sampler.py` samples only the copy child's Linux
 `VmRSS` every 100 ms into `hdfs-memory.csv.samples.csv`. The example's optional
 `--report-phases` markers distinguish transfer (including its policy verification)
 from the subsequent independent content comparison. In EACH phase, the p90 RSS
@@ -773,7 +783,8 @@ later `storage_inspect` processes, propagates copy failure, kills a timed-out ch
 after 90 minutes, and preserves partial traces for diagnostics.
 
 Nightly and release validation upload BOTH CSVs, even after failure. Validate with
-`python3 tests/hdfs_memory_budget.py --require-100-gib --trace hdfs-memory.csv.samples.csv hdfs-memory.csv`.
+`python3 tests/hdfs_memory_budget.py --scale-gib 24 --trace hdfs-memory.csv.samples.csv hdfs-memory.csv`.
+Use `--scale-gib 100` only for evidence from the dedicated 100 GiB run.
 Old peak-only artifacts intentionally cannot pass the rebuilt growth gate: a new
 real run is required. No measured result for the old peak-comparison gate is
 retroactively reclassified as passing.

@@ -114,7 +114,8 @@ Measured children use four Tokio runtime workers regardless of the runner's CPU 
 the CSV records `runtime_workers` and the validator rejects incompatible runtime profiles.
 This fixes per-thread allocator variability while retaining all read/write inflight windows,
 including read=8/write=16 for the high profile. Library consumers retain control of their runtime.
-The 100 GiB release copy is additionally sampled within a single process, separately
+The long HDFS copy (24 GiB in the regular gate and 100 GiB in the dedicated gate)
+is sampled within a single process, separately
 for transfer and independent content comparison; early and late steady-state RSS
 windows must remain within 10%. A short-process peak is not a statistically valid
 reference for a long-process peak. Raw traces, full commit/run binding and coverage

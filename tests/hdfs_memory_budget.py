@@ -12,6 +12,7 @@ from pathlib import Path
 
 
 MIB = 1024 * 1024
+GIB = 1024 * MIB
 COPY_CHANNEL_CHUNKS = 4
 ACTIVE_CHUNKS = 2
 # Keep runtime/allocator overhead reproducible independently of runner CPU count.
@@ -20,8 +21,9 @@ RUNTIME_WORKERS = 4
 # Nightly #185 peaked at 191.86 MiB with flat/decreasing steady-state windows;
 # add 16 MiB to the previous 96 MiB allowance, keeping the 10% growth guard.
 FIXED_OVERHEAD_MIB = 112
-SCALE_SMALL_BYTES = 1024**3 + 137
-SCALE_LARGE_BYTES = 100 * 1024**3 + 137
+DEFAULT_SCALE_GIB = 24
+SCALE_GIB_OPTIONS = (DEFAULT_SCALE_GIB, 100)
+SCALE_SMALL_BYTES = GIB + 137
 SCALE_SHORT_SAMPLES = 1
 BASELINE_SMALL_BYTES = 256 * 1024**2 + 137
 BASELINE_LARGE_BYTES = 2 * 1024**3 + 137
@@ -120,7 +122,11 @@ def budget_mib(
     return file_concurrency * retained * chunk_mib + FIXED_OVERHEAD_MIB
 
 
-def validate(path: Path, *, require_100_gib: bool = False, trace: Path | None = None) -> None:
+def validate(path: Path, *, scale_gib: int | None = None, trace: Path | None = None) -> None:
+    if scale_gib is not None and scale_gib not in SCALE_GIB_OPTIONS:
+        raise ValueError(f"HDFS memory scale must be one of {SCALE_GIB_OPTIONS} GiB")
+    expected_gib = DEFAULT_SCALE_GIB if scale_gib is None else scale_gib
+    scale_large_bytes = expected_gib * GIB + 137
     with path.open(newline="") as stream:
         rows = list(csv.DictReader(stream))
     if not rows:
@@ -136,12 +142,12 @@ def validate(path: Path, *, require_100_gib: bool = False, trace: Path | None = 
         raise ValueError("HDFS memory CSV must bind exactly one full commit")
 
     grouped: dict[tuple[str, str, str], list[tuple[int, int, tuple[int, ...]]]] = defaultdict(list)
-    has_100_gib = False
+    has_scale_sample = False
     for row in rows:
         if row.get("runtime_workers") != str(RUNTIME_WORKERS):
             raise ValueError(f"HDFS memory profile requires {RUNTIME_WORKERS} runtime workers")
         size = int(row["bytes"])
-        has_100_gib |= row["sample_set"] == "scale" and size == SCALE_LARGE_BYTES
+        has_scale_sample |= row["sample_set"] == "scale" and size == scale_large_bytes
         measured = int(row["max_rss_kib"])
         if size <= 0 or measured <= 0:
             raise ValueError("HDFS memory sizes and RSS must be positive")
@@ -176,9 +182,9 @@ def validate(path: Path, *, require_100_gib: bool = False, trace: Path | None = 
             (size, measured, settings)
         )
 
-    if require_100_gib and not has_100_gib:
-        raise ValueError("HDFS memory CSV must contain a real 100 GiB sample")
-    if require_100_gib:
+    if scale_gib is not None and not has_scale_sample:
+        raise ValueError(f"HDFS memory CSV must contain a real {expected_gib} GiB sample")
+    if scale_gib is not None:
         expected_baselines = {
             ("baseline", profile, direction)
             for profile in BASELINE_SETTINGS
@@ -197,20 +203,20 @@ def validate(path: Path, *, require_100_gib: bool = False, trace: Path | None = 
         samples.sort()
         if key[0] == "scale":
             if key[1:] != ("high", "hdfs-hdfs"):
-                raise ValueError("100 GiB scale pair must use high HDFS-to-HDFS profile")
+                raise ValueError(f"{expected_gib} GiB scale pair must use high HDFS-to-HDFS profile")
             short = [sample for sample in samples if sample[0] == SCALE_SMALL_BYTES]
-            large = [sample for sample in samples if sample[0] == SCALE_LARGE_BYTES]
+            large = [sample for sample in samples if sample[0] == scale_large_bytes]
             if len(short) != SCALE_SHORT_SAMPLES or len(large) != 1 or len(samples) != 2:
                 raise ValueError(
                     f"{key} must contain exactly {SCALE_SHORT_SAMPLES} 1 GiB "
-                    "samples and exactly one 100 GiB sample"
+                    f"samples and exactly one {expected_gib} GiB sample"
                 )
             if any(sample[2] != large[0][2] for sample in short):
                 raise ValueError(f"{key} scale samples must use identical settings")
             if large[0][2] != (1, 2, 8, 16):
                 raise ValueError(f"{key} scale samples must use the real high profile settings")
             if trace is None:
-                raise ValueError("100 GiB growth gate requires a same-process memory trace")
+                raise ValueError(f"{expected_gib} GiB growth gate requires a same-process memory trace")
             for diagnostic in validate_trace(
                 trace, run_id=next(iter(run_ids)), commit=next(iter(commits)),
                 peak_kib=large[0][1],
@@ -229,7 +235,7 @@ def validate(path: Path, *, require_100_gib: bool = False, trace: Path | None = 
             raise ValueError(f"unknown HDFS memory baseline group: {key}")
         if samples[0][2] != expected_settings:
             raise ValueError(f"{key} does not use its declared profile settings")
-        if require_100_gib and [sample[0] for sample in samples] != [
+        if scale_gib is not None and [sample[0] for sample in samples] != [
             BASELINE_SMALL_BYTES,
             BASELINE_LARGE_BYTES,
         ]:
@@ -242,11 +248,11 @@ def validate(path: Path, *, require_100_gib: bool = False, trace: Path | None = 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("csv", type=Path)
-    parser.add_argument("--require-100-gib", action="store_true")
+    parser.add_argument("--scale-gib", type=int, choices=SCALE_GIB_OPTIONS, default=DEFAULT_SCALE_GIB)
     parser.add_argument("--trace", type=Path)
     args = parser.parse_args()
-    validate(args.csv, require_100_gib=args.require_100_gib, trace=args.trace)
-    print(f"HDFS memory contract verified: {args.csv}")
+    validate(args.csv, scale_gib=args.scale_gib, trace=args.trace)
+    print(f"HDFS memory contract verified at {args.scale_gib} GiB: {args.csv}")
     return 0
 
 

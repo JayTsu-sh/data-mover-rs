@@ -80,6 +80,49 @@ class HdfsMemoryTraceTests(_TraceFixture):
 
 
 class HdfsMemoryBudgetTests(_TraceFixture):
+    def test_capacity_check_precedes_build_and_hdfs_cleanup(self) -> None:
+        runner = Path(__file__).parent / "lab/run-hdfs-memory-e2e.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            keytab = root / "keytab"
+            keytab.touch()
+            python = root / "python3"
+            python.write_text(
+                '#!/bin/sh\nprintf "%s\\n" "$@" > "$CALLS"\nexit 47\n'
+            )
+            python.chmod(0o755)
+            cargo = root / "cargo"
+            cargo.write_text('#!/bin/sh\necho called > "$CARGO_CALLS"\nexit 99\n')
+            cargo.chmod(0o755)
+            result = subprocess.run(
+                ["bash", str(runner), "nightly-test", str(root / "hdfs-memory.csv")],
+                cwd=Path(__file__).resolve().parents[1],
+                env={**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"],
+                     "CALLS": str(root / "calls"), "CARGO_CALLS": str(root / "cargo-calls"),
+                     "LAB_HDFS_CONFIG_DIR": directory, "LAB_HDFS_KEYTAB": str(keytab),
+                     "LAB_HDFS_MEMORY_LOCATION": "hdfs://test@hdfscluster/tmp/test",
+                     "LAB_HDFS_MEMORY_JMX_URLS": "https://nn1:9871,https://nn2:9871",
+                     "HDFS_MEMORY_SCALE_GIB": "24"},
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            self.assertEqual(result.returncode, 47, result.stderr)
+            self.assertTrue((root / "calls").read_text().startswith("tests/hdfs_memory_capacity.py\n"))
+            self.assertFalse((root / "cargo-calls").exists())
+            self.assertFalse((root / "hdfs-memory.csv").exists())
+
+    def test_capacity_check_counts_both_copies_and_the_replica_budget(self) -> None:
+        from hdfs_memory_capacity import require_capacity
+
+        gib = 1024**3
+        self.assertEqual(require_capacity(24, 3, [78 * gib] * 3, 234 * gib),
+                         3 * (73 * gib + 768 * 1024**2 + 2466))
+        with self.assertRaisesRegex(ValueError, "insufficient"):
+            require_capacity(100, 3, [78 * gib] * 3, 234 * gib)
+        with self.assertRaisesRegex(ValueError, "insufficient"):
+            require_capacity(24, 3, [90 * gib, 90 * gib, 54 * gib], 234 * gib)
+        with self.assertRaisesRegex(ValueError, "insufficient"):
+            require_capacity(24, 3, [90 * gib] * 3, 200 * gib)
+
     def test_runtime_workers_are_bound_to_the_memory_profile(self) -> None:
         for workers in (None, "", "0", "24"):
             with self.subTest(workers=workers):
@@ -138,20 +181,22 @@ inspect_probe() { printf '1024\tdigest\n'; }
     def test_real_runner_wires_the_exact_scale_pair(self) -> None:
         runner = (Path(__file__).parent / "lab" / "run-hdfs-memory-e2e.sh").read_text()
         self.assertIn("scale_small_size=$((1024 * 1024 * 1024 + 137))", runner)
-        self.assertIn("scale_large_size=$((100 * 1024 * 1024 * 1024 + 137))", runner)
+        self.assertIn("scale_large_size=$((scale_gib * 1024 * 1024 * 1024 + 137))", runner)
         self.assertIn("run_case scale high hdfs-hdfs scale-1g", runner)
         self.assertNotIn("for scale_attempt", runner)
         self.assertIn("tests/hdfs_memory_sampler.py", runner)
         self.assertIn('--trace "$trace_output"', runner)
         self.assertIn("--report-phases", runner)
-        self.assertIn("run_case scale high hdfs-hdfs scale-100g", runner)
-        self.assertIn("--require-100-gib", runner)
+        self.assertIn('run_case scale high hdfs-hdfs "$scale_label"', runner)
+        self.assertIn('--scale-gib "$scale_gib"', runner)
         self.assertIn("resuming durable partial", runner)
         root = Path(__file__).resolve().parents[1]
         for workflow in ["nightly.yml", "release-validation.yml"]:
             with self.subTest(workflow=workflow):
-                self.assertIn("hdfs-memory.csv.samples.csv",
-                              (root / ".github" / "workflows" / workflow).read_text())
+                contents = (root / ".github" / "workflows" / workflow).read_text()
+                self.assertIn("hdfs-memory.csv.samples.csv", contents)
+                self.assertIn("HDFS 1 GiB to 24 GiB bounded-memory gate", contents)
+                self.assertIn('HDFS_MEMORY_SCALE_GIB: "24"', contents)
 
     def test_budget_is_derived_from_windows_chunks_and_file_concurrency(self) -> None:
         self.assertEqual(budget_mib(1, 2, 1, 1), 132)
@@ -231,9 +276,9 @@ inspect_probe() { printf '1024\tdigest\n'; }
         )
         self._append_complete_baseline(path)
         trace = self._trace([75_000] * 100)
-        validate(path, require_100_gib=True, trace=trace)
+        validate(path, scale_gib=100, trace=trace)
         with self.assertRaisesRegex(ValueError, "trace"):
-            validate(path, require_100_gib=True)
+            validate(path, scale_gib=100)
 
         missing = self._csv(
             [(1024**3 + 137, 70_000), (2 * 1024**3 + 137, 75_000)],
@@ -242,7 +287,7 @@ inspect_probe() { printf '1024\tdigest\n'; }
             sample_set="scale",
         )
         with self.assertRaisesRegex(ValueError, "100 GiB"):
-            validate(missing, require_100_gib=True)
+            validate(missing, scale_gib=100)
 
         unstable = self._csv(
             [(1024**3 + 137, 75_000), (hundred_gib, 170_000)],
@@ -255,8 +300,24 @@ inspect_probe() { printf '1024\tdigest\n'; }
         )
         self._append_complete_baseline(unstable)
         with self.assertRaisesRegex(ValueError, "10%"):
-            validate(unstable, require_100_gib=True,
+            validate(unstable, scale_gib=100,
                      trace=self._trace([100_000 + i * 600 for i in range(100)]))
+
+    def test_24_gib_gate_requires_its_exact_sizes_and_stable_trace(self) -> None:
+        path = self._csv(
+            [(1024**3 + 137, 75_000), (24 * 1024**3 + 137, 170_000)],
+            profile="high", read=8, write=16, budget=204,
+            direction="hdfs-hdfs", sample_set="scale",
+        )
+        self._append_complete_baseline(path)
+        stable = self._trace([100_000] * 100)
+        validate(path, scale_gib=24, trace=stable)
+        with self.assertRaisesRegex(ValueError, "100 GiB"):
+            validate(path, scale_gib=100, trace=stable)
+        with self.assertRaisesRegex(ValueError, "trace"):
+            validate(path, scale_gib=24)
+        with self.assertRaisesRegex(ValueError, "10%"):
+            validate(path, scale_gib=24, trace=self._trace([100_000 + i * 600 for i in range(100)]))
 
     def test_cross_process_peaks_are_not_used_as_a_growth_estimator(self) -> None:
         hundred_gib = 100 * 1024 * 1024 * 1024 + 137
@@ -275,7 +336,7 @@ inspect_probe() { printf '1024\tdigest\n'; }
         )
         self._append_complete_baseline(path)
 
-        validate(path, require_100_gib=True, trace=self._trace([130_000] * 100))
+        validate(path, scale_gib=100, trace=self._trace([130_000] * 100))
 
     def test_full_gate_rejects_missing_baseline_coverage(self) -> None:
         path = self._csv(
@@ -285,7 +346,7 @@ inspect_probe() { printf '1024\tdigest\n'; }
             direction="hdfs-hdfs", sample_set="scale",
         )
         with self.assertRaisesRegex(ValueError, "baseline coverage"):
-            validate(path, require_100_gib=True,
+            validate(path, scale_gib=100,
                      trace=self._trace([130_000] * 100))
 
     def _append_complete_baseline(self, path: Path) -> None:

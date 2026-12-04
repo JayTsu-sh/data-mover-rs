@@ -127,7 +127,9 @@ jobs:
         with:
           name: performance-baseline-${{ github.run_id }}
           path: performance-baseline.*
-      - name: HDFS 1 GiB to 100 GiB bounded-memory gate
+      - name: HDFS 1 GiB to 24 GiB bounded-memory gate
+        env:
+          HDFS_MEMORY_SCALE_GIB: "24"
         run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-hdfs-memory-e2e.sh "$RUN_ID" hdfs-memory.csv
       - name: HDFS service fault recovery
         run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-hdfs-fault-e2e.sh "$RUN_ID" hdfs-fault.log

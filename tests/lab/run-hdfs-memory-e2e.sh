@@ -5,10 +5,34 @@ source "$(dirname "$0")/common.sh"
 run_id="${1:?run id required}"
 output="${2:-hdfs-memory.csv}"
 trace_output="$output.samples.csv"
+scale_gib="${HDFS_MEMORY_SCALE_GIB:-24}"
+case "$scale_gib" in
+  24|100) ;;
+  *) echo 'HDFS_MEMORY_SCALE_GIB must be 24 or 100' >&2; exit 2 ;;
+esac
+scale_label="scale-${scale_gib}g"
 validate_run_id "$run_id"
 prepare_hdfs_kerberos "$run_id"
 export LAB_HDFS_RUN_ROOT
 LAB_HDFS_RUN_ROOT="${LAB_HDFS_MEMORY_LOCATION:-$(hdfs_run_root "$run_id")}"
+
+if [[ -n "${LAB_HDFS_MEMORY_JMX_URLS:-}" ]]; then
+  IFS=, read -r -a capacity_urls <<< "$LAB_HDFS_MEMORY_JMX_URLS"
+elif [[ -n "${LAB_HDFS_BASE_PATH:-}" ]]; then
+  echo 'LAB_HDFS_MEMORY_JMX_URLS is required for the tunneled HDFS memory gate' >&2
+  exit 2
+else
+  capacity_urls=("https://${LAB_HDFS_HA_NAMENODE1_HOST:-$LAB_HDFS_NAMENODE_HOST}:$LAB_HDFS_NAMENODE_HTTPS_PORT")
+  if [[ -n "${LAB_HDFS_HA_NAMENODE2_HOST:-}" ]]; then
+    capacity_urls+=("https://$LAB_HDFS_HA_NAMENODE2_HOST:$LAB_HDFS_NAMENODE_HTTPS_PORT")
+  fi
+fi
+capacity_ca=()
+if [[ -n "${LAB_HDFS_MEMORY_JMX_CA_FILE:-}" ]]; then
+  capacity_ca=(--ca-file "$LAB_HDFS_MEMORY_JMX_CA_FILE")
+fi
+python3 tests/hdfs_memory_capacity.py --scale-gib "$scale_gib" --hdfs-root "$LAB_HDFS_RUN_ROOT" \
+  "${capacity_ca[@]}" "${capacity_urls[@]}"
 
 cleanup_memory_run() {
   local original_status="$1" cleanup_status=0
@@ -35,7 +59,7 @@ cargo build --release --locked --example storage_copy --example storage_inspect
 small_size=$((256 * 1024 * 1024 + 137))
 large_size=$((2 * 1024 * 1024 * 1024 + 137))
 scale_small_size=$((1024 * 1024 * 1024 + 137))
-scale_large_size=$((100 * 1024 * 1024 * 1024 + 137))
+scale_large_size=$((scale_gib * 1024 * 1024 * 1024 + 137))
 
 generate_fixture() {
   local path="$1"
@@ -81,7 +105,7 @@ for specification in "small:$small_size" "large:$large_size"; do
   preload_fixture "$label"
 done
 
-for specification in "scale-1g:$scale_small_size" "scale-100g:$scale_large_size"; do
+for specification in "scale-1g:$scale_small_size" "$scale_label:$scale_large_size"; do
   label="${specification%%:*}"
   size="${specification#*:}"
   truncate -s "$size" "$source_root/$label.bin"
@@ -123,7 +147,7 @@ run_case() {
         --path "$payload.bin" --report-phases
   )
   local measured_status=0
-  if [[ "$sample_set" == scale && "$payload" == scale-100g ]]; then
+  if [[ "$sample_set" == scale && "$payload" == "$scale_label" ]]; then
     python3 tests/hdfs_memory_sampler.py --trace "$trace_output" \
       --metrics "$metrics" --log "$log" --run-id "$run_id" --commit "$commit" \
       -- "${copy_command[@]}" || measured_status=$?
@@ -158,6 +182,6 @@ for profile_spec in serial:1:1 default:4:1 high:8:16; do
 done
 
 run_case scale high hdfs-hdfs scale-1g "$scale_small_size" 8 16
-run_case scale high hdfs-hdfs scale-100g "$scale_large_size" 8 16
+run_case scale high hdfs-hdfs "$scale_label" "$scale_large_size" 8 16
 
-python3 tests/hdfs_memory_budget.py --require-100-gib --trace "$trace_output" "$output"
+python3 tests/hdfs_memory_budget.py --scale-gib "$scale_gib" --trace "$trace_output" "$output"
