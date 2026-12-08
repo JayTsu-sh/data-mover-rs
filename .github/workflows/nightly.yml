@@ -32,7 +32,7 @@ jobs:
       - name: Check out the shared HDFS tunnel
         uses: actions/checkout@v5
         with:
-          repository: JayTsu-sh/terrasync-rs
+          repository: JayTsu-sh/deepsync
           ref: 0e6187aced81b5479a641456f706e2e48ffaff5f
           path: .lab/terrasync-hdfs
           persist-credentials: false
