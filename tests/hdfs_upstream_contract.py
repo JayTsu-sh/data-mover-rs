@@ -13,15 +13,14 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCK_SOURCE = re.compile(
-    r"^git\+https://github\.com/kimahriman/hdfs-native"
-    r"\?rev=695fc47e9f88804e39bba1d30bf128e66da9b8d6"
-    r"#(695fc47e9f88804e39bba1d30bf128e66da9b8d6)$"
-)
 EXPECTED_DEPENDENCY = {
-    "git": "https://github.com/kimahriman/hdfs-native",
-    "rev": "695fc47e9f88804e39bba1d30bf128e66da9b8d6",
+    "git": "https://github.com/JayTsu-sh/hdfs-native",
+    "rev": "ce732d579a1ff9a60e4376ec5ffe4814c25715d9",
 }
+LOCK_SOURCE = re.compile(
+    re.escape(f"git+{EXPECTED_DEPENDENCY['git']}?rev={EXPECTED_DEPENDENCY['rev']}#")
+    + f"({EXPECTED_DEPENDENCY['rev']})"
+)
 
 
 def resolved_commit(lock_data: bytes) -> str:

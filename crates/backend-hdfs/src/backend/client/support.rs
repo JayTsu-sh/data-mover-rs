@@ -217,6 +217,7 @@ fn hdfs_operation_error(
         | HdfsError::SASLError(_)
         | HdfsError::GSSAPIError(_, _, _)
         | HdfsError::NoSASLMechanism
+        | HdfsError::NamespaceIdentity(_)
         | HdfsError::IOError(_)
         | HdfsError::OperationFailed(_)
         | HdfsError::InternalError(_)
@@ -269,6 +270,11 @@ fn hdfs_structured_attributes(
         HdfsError::SASLError(_) | HdfsError::GSSAPIError(_, _, _) | HdfsError::NoSASLMechanism => (
             crate::error::HdfsErrorKind::Authentication,
             "authentication failed",
+            false,
+        ),
+        HdfsError::NamespaceIdentity(detail) => (
+            HdfsErrorKind::NamespaceIdentity,
+            detail,
             false,
         ),
         HdfsError::IOError(error) => hdfs_io_attributes(error),
