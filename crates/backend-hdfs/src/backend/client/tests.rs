@@ -309,6 +309,25 @@ mod tests {
     }
 
     #[test]
+    fn namespace_guard_refusal_is_never_classified_as_target_absent() {
+        let error = super::hdfs_operation_error(
+            "delete",
+            Some(Path::new("isolated-run")),
+            &hdfs_native::HdfsError::NamespaceIdentity("identity file does not exist"),
+        );
+        assert!(matches!(
+            &error,
+            crate::error::StorageError::HdfsOperation(details)
+                if details.kind == crate::error::HdfsErrorKind::NamespaceIdentity
+                    && !details.retryable
+        ));
+        let (class, transience, is_session) = super::hdfs_role_classify(&error);
+        assert_eq!(class, super::RoleFailureClass::InvalidInput);
+        assert_eq!(transience, super::RoleTransience::Permanent);
+        assert!(is_session);
+    }
+
+    #[test]
     fn rpc_classes_map_without_inspecting_messages() {
         for (class, expected) in [
             ("org.apache.hadoop.fs.FileNotFoundException", "not-found"),

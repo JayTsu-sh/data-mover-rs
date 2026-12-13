@@ -510,6 +510,9 @@ fn hdfs_role_classify(error: &StorageError) -> (RoleFailureClass, RoleTransience
                 RoleHdfsErrorKind::Authentication => {
                     (RoleFailureClass::Authentication, transience, true)
                 }
+                RoleHdfsErrorKind::NamespaceIdentity => {
+                    (RoleFailureClass::InvalidInput, transience, true)
+                }
                 RoleHdfsErrorKind::AlreadyExists => (RoleFailureClass::Conflict, transience, false),
                 RoleHdfsErrorKind::Unsupported => {
                     (RoleFailureClass::Unsupported, transience, false)

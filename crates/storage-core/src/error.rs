@@ -13,6 +13,7 @@ pub enum HdfsErrorKind {
     Timeout,
     Rpc,
     Authentication,
+    NamespaceIdentity,
     Unsupported,
     Internal,
 }
