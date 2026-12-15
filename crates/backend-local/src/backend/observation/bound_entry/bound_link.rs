@@ -1,4 +1,4 @@
-//! 通过已验证的 O_PATH 链接句柄修改属性，绝不按路径重开或跟随链接。
+//! 通过已验证的 `O_PATH` 链接句柄修改属性，绝不按路径重开或跟随链接。
 use cap_std::fs::{Dir, File};
 use rustix::fs::{AtFlags, Gid, Timestamps, Uid, chownat, utimensat};
 use tokio_util::sync::CancellationToken;
@@ -13,7 +13,7 @@ pub(super) fn apply(
     backend: &BackendIdentity,
     path: &StoragePath,
     expected: EntryIdentityKey,
-    mutations: Vec<MetadataMutation>,
+    mutations: &[MetadataMutation],
     cancel: &CancellationToken,
 ) -> Result<(), MetadataBatchFailure> {
     let whole = |error| MetadataBatchFailure::whole_batch(mutations.len(), 0, Some(error));
@@ -29,7 +29,7 @@ pub(super) fn apply(
     {
         return Err(whole(metadata_failure(path, FailureClass::Conflict)));
     }
-    for (index, mutation) in mutations.into_iter().enumerate() {
+    for (index, mutation) in mutations.iter().enumerate() {
         let failure = |error| MetadataBatchFailure {
             failed_index: index,
             completed: index,
@@ -47,7 +47,7 @@ pub(super) fn apply(
 fn write(
     link: &File,
     path: &StoragePath,
-    mutation: MetadataMutation,
+    mutation: &MetadataMutation,
 ) -> Result<(), StorageRoleFailure> {
     let flags = AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW;
     let invalid = || metadata_failure(path, FailureClass::InvalidInput);

@@ -37,7 +37,14 @@ pub(super) async fn apply(
         }
         #[cfg(target_os = "linux")]
         if kind == EntryKind::Symlink {
-            return bound_link::apply(&root, &identity, &destination, expected, mutations, &cancel);
+            return bound_link::apply(
+                &root,
+                &identity,
+                &destination,
+                expected,
+                &mutations,
+                &cancel,
+            );
         }
         debug_assert_eq!(kind, EntryKind::Directory);
         let directory =
