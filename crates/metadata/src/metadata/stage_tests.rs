@@ -206,14 +206,16 @@ impl Metadata for ScriptedDirectory<'_> {
         panic!("a bound directory plan must not use a path-only write")
     }
 
-    async fn apply_bound_directory(
+    async fn apply_bound_entry(
         &self,
+        kind: EntryKind,
         path: &StoragePath,
         expected: EntryIdentityKey,
         mutations: Vec<MetadataMutation>,
         cancel: CancellationToken,
     ) -> Result<(), MetadataBatchFailure> {
         assert_eq!(path.as_str(), "file");
+        assert_eq!(kind, EntryKind::Directory);
         assert_eq!(expected, directory_identity());
         self.0
             .apply_metadata_batch(&stage(), mutations, cancel)

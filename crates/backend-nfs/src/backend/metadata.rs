@@ -545,18 +545,26 @@ impl Metadata for NfsMetadataAdapter {
         self.observe_entry(path, plan, entry).await
     }
 
-    fn supports_bound_directory_metadata(&self) -> bool {
-        self.protocol.supports_bound_directory_metadata()
+    fn supports_bound_metadata(&self, kind: EntryKind) -> bool {
+        kind == EntryKind::Directory && self.protocol.supports_bound_directory_metadata()
     }
 
-    async fn apply_bound_directory(
+    async fn apply_bound_entry(
         &self,
+        kind: EntryKind,
         path: &StoragePath,
         expected: EntryIdentityKey,
         mutations: Vec<MetadataMutation>,
         cancel: CancellationToken,
     ) -> Result<(), MetadataBatchFailure> {
         let total = mutations.len();
+        if kind != EntryKind::Directory {
+            return Err(MetadataBatchFailure::whole_batch(
+                total,
+                0,
+                (!cancel.is_cancelled()).then(|| unsupported(path)),
+            ));
+        }
         let file_handle = self
             .resolve_expected_directory(path, expected, &cancel)
             .await

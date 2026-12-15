@@ -1,6 +1,10 @@
 //! Regression tests for metadata written through a bound directory handle.
+#[cfg(target_os = "linux")]
+use crate::model::OwnershipMode;
 use std::fs::{self, FileTimes, Permissions};
 use std::io;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -51,7 +55,8 @@ async fn bound_configured_root_removal_or_replacement_is_conflict_for_write_and_
         let cancel = CancellationToken::new();
         assert!(
             metadata
-                .apply_bound_directory(
+                .apply_bound_entry(
+                    EntryKind::Directory,
                     &root,
                     key,
                     vec![MetadataMutation::Mode(0o751)],
@@ -80,7 +85,8 @@ async fn bound_configured_root_removal_or_replacement_is_conflict_for_write_and_
         }
         for path in [root, StoragePath::new(".")?] {
             let write = metadata
-                .apply_bound_directory(
+                .apply_bound_entry(
+                    EntryKind::Directory,
                     &path,
                     key,
                     vec![MetadataMutation::Mode(0o755)],
@@ -142,7 +148,7 @@ async fn a_handle_only_root_cannot_attest_current_name() -> Result<(), Box<dyn s
             Err(StorageRoleFailure::Entry(error)) if error.class() == FailureClass::Unsupported
         ));
         assert!(matches!(
-            handle_only.apply_bound_directory(
+            handle_only.apply_bound_entry(EntryKind::Directory,
                 &path, key, vec![MetadataMutation::Mode(0o755)], CancellationToken::new()
             ).await,
             Err(failure) if matches!(failure.error.as_ref(), Some(StorageRoleFailure::Entry(error))
@@ -184,7 +190,8 @@ fn dropping_a_queued_bound_write_prevents_late_mutation() -> io::Result<()> {
                 let _ = wait.recv();
             });
             occupied.await.map_err(io::Error::other)?;
-            let mut write = Box::pin(adapter.apply_bound_directory(
+            let mut write = Box::pin(adapter.apply_bound_entry(
+                EntryKind::Directory,
                 &path,
                 expected,
                 vec![MetadataMutation::Mode(0o750)],
@@ -223,9 +230,10 @@ async fn bound_directory_metadata_updates_mode_and_time() -> io::Result<()> {
         .identity_key();
     let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_123);
     let stamp = system_time_to_timestamp(modified).ok_or_else(|| io::Error::other("timestamp"))?;
-    assert!(adapter.supports_bound_directory_metadata());
+    assert!(adapter.supports_bound_metadata(EntryKind::Directory));
     adapter
-        .apply_bound_directory(
+        .apply_bound_entry(
+            EntryKind::Directory,
             &path,
             expected,
             vec![
@@ -270,7 +278,8 @@ async fn bound_directory_metadata_reports_partial_xattrs_and_stops_batch() -> io
         (vec![valid, invalid], Transience::Unknown),
     ] {
         let result = adapter
-            .apply_bound_directory(
+            .apply_bound_entry(
+                EntryKind::Directory,
                 &path,
                 expected,
                 vec![
@@ -337,7 +346,13 @@ async fn bound_directory_metadata_refuses_replacement_and_symlink() -> io::Resul
             symlink("held", &directory)?;
         }
         let result = adapter
-            .apply_bound_directory(&path, expected, mutations.clone(), CancellationToken::new())
+            .apply_bound_entry(
+                EntryKind::Directory,
+                &path,
+                expected,
+                mutations.clone(),
+                CancellationToken::new(),
+            )
             .await;
         assert!(matches!(
             result,
@@ -373,7 +388,13 @@ async fn bound_directory_metadata_validates_empty_root_and_reports_prefix() -> i
         .identity_key();
     assert!(
         adapter
-            .apply_bound_directory(&path, expected, vec![], CancellationToken::new())
+            .apply_bound_entry(
+                EntryKind::Directory,
+                &path,
+                expected,
+                vec![],
+                CancellationToken::new()
+            )
             .await
             .is_ok()
     );
@@ -381,7 +402,8 @@ async fn bound_directory_metadata_validates_empty_root_and_reports_prefix() -> i
     cancelled.cancel();
     assert!(matches!(
         adapter
-            .apply_bound_directory(
+            .apply_bound_entry(
+                EntryKind::Directory,
                 &path,
                 expected,
                 vec![MetadataMutation::Mode(0o777)],
@@ -396,7 +418,8 @@ async fn bound_directory_metadata_validates_empty_root_and_reports_prefix() -> i
         })
     ));
     let result = adapter
-        .apply_bound_directory(
+        .apply_bound_entry(
+            EntryKind::Directory,
             &path,
             expected,
             vec![
@@ -418,5 +441,102 @@ async fn bound_directory_metadata_validates_empty_root_and_reports_prefix() -> i
     ));
     assert_eq!(fs::metadata(&root.0)?.permissions().mode() & 0o7777, 0o750);
     assert_eq!(fs::read(root.0.join("child"))?, b"original");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bound_link_updates_only_the_observed_symlink() -> Result<(), Box<dyn std::error::Error>> {
+    let root = TestRoot::new()?;
+    let adapter = adapter(&root.0)?;
+    assert!(adapter.supports_bound_metadata(EntryKind::Symlink));
+    assert!(!adapter.supports_bound_metadata(EntryKind::File));
+    let referent = root.0.join("file");
+    fs::write(&referent, b"keep")?;
+    let before = fs::metadata(&referent)?;
+    for (name, target) in [("link", "file"), ("dangling", "missing")] {
+        let path = StoragePath::new(name)?;
+        let link = root.0.join(name);
+        symlink(target, &link)?;
+        let expected = adapter.observe(path.clone()).await?.identity_key();
+        let original = fs::symlink_metadata(&link)?;
+        let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_123);
+        let mutations = vec![
+            MetadataMutation::NumericOwnership(OwnershipMode {
+                uid: original.uid(),
+                gid: original.gid(),
+                mode: 0o777,
+            }),
+            MetadataMutation::Timestamps(TimestampMetadata {
+                accessed: None,
+                modified: system_time_to_timestamp(modified),
+                created: None,
+            }),
+        ];
+        adapter
+            .apply_bound_entry(
+                EntryKind::Symlink,
+                &path,
+                expected,
+                mutations,
+                CancellationToken::new(),
+            )
+            .await
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        let after = fs::symlink_metadata(&link)?;
+        assert_eq!(after.ino(), original.ino());
+        assert_eq!(after.modified()?, modified);
+        assert_eq!(fs::read_link(&link)?, std::path::Path::new(target));
+        assert_eq!(fs::metadata(&referent)?.modified()?, before.modified()?);
+        assert_eq!(fs::metadata(&referent)?.ctime(), before.ctime());
+        assert_eq!(fs::metadata(&referent)?.ctime_nsec(), before.ctime_nsec());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bound_link_refuses_replacements_unsupported_mode_and_cancelled_writes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = TestRoot::new()?;
+    let adapter = adapter(&root.0)?;
+    let path = StoragePath::new("link")?;
+    let link = root.0.join("link");
+    symlink("file", &link)?;
+    let expected = adapter.observe(path.clone()).await?.identity_key();
+    let apply = |stop| {
+        adapter.apply_bound_entry(
+            EntryKind::Symlink,
+            &path,
+            expected,
+            vec![MetadataMutation::Mode(0o600)],
+            stop,
+        )
+    };
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    assert!(matches!(
+        apply(cancel).await,
+        Err(MetadataBatchFailure {
+            completed: 0,
+            error: None,
+            ..
+        })
+    ));
+    assert!(
+        matches!(apply(CancellationToken::new()).await, Err(MetadataBatchFailure { completed:0,error:Some(StorageRoleFailure::Entry(e)),..}) if e.class() == FailureClass::Unsupported)
+    );
+    fs::rename(&link, root.0.join("held"))?;
+    for replacement in ["link", "file"] {
+        if replacement == "link" {
+            symlink("file", &link)?;
+        } else {
+            fs::write(&link, b"keep")?;
+        }
+        assert!(
+            matches!(apply(CancellationToken::new()).await, Err(MetadataBatchFailure { completed:0,error:Some(StorageRoleFailure::Entry(e)),..}) if e.class() == FailureClass::Conflict)
+        );
+        fs::remove_file(&link)?;
+    }
     Ok(())
 }

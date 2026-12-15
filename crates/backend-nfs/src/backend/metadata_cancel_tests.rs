@@ -197,7 +197,8 @@ async fn bound_directory_uses_one_fresh_resolution_and_all_writes_use_its_handle
         }),
     ];
     let result = adapter
-        .apply_bound_directory(
+        .apply_bound_entry(
+            EntryKind::Directory,
             &path,
             expected.identity_key(),
             mutations.clone(),
@@ -233,7 +234,13 @@ async fn bound_directory_rejects_replacement_before_writing_including_empty_batc
     let cancel = CancellationToken::new();
     cancel.cancel();
     let failure = adapter
-        .apply_bound_directory(&path, expected.identity_key(), Vec::new(), cancel)
+        .apply_bound_entry(
+            EntryKind::Directory,
+            &path,
+            expected.identity_key(),
+            Vec::new(),
+            cancel,
+        )
         .await
         .err()
         .ok_or("expected cancelled binding")?;
@@ -246,7 +253,8 @@ async fn bound_directory_rejects_replacement_before_writing_including_empty_batc
     for mutations in [vec![], vec![MetadataMutation::Mode(0o755)]] {
         let count = mutations.len();
         let result = adapter
-            .apply_bound_directory(
+            .apply_bound_entry(
+                EntryKind::Directory,
                 &path,
                 expected.identity_key(),
                 mutations,
@@ -285,7 +293,8 @@ async fn bound_directory_cancellation_reports_unknown_current_write_and_confirme
         b"current-directory",
     )?;
     let cancel = CancellationToken::new();
-    let request = adapter.apply_bound_directory(
+    let request = adapter.apply_bound_entry(
+        EntryKind::Directory,
         &path,
         expected.identity_key(),
         vec![
