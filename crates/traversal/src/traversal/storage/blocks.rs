@@ -156,7 +156,7 @@ async fn flush_terminal_errors(
             Err(error) => output.remember_terminal_observations(error.observations),
         }
     }
-    let prefix = output.flush(runtime).await;
+    let prefix = output.flush(runtime, || false).await;
     let details = output.flush_terminal(runtime).await;
     prefix.and(details).and(result)
 }
@@ -211,8 +211,18 @@ async fn drive(
         if let Some(peak) = probe.peak.as_ref() {
             peak.record(cursor.residency());
         }
-        state.output.flush(runtime).await?;
-        resume::blocks::checkpoint_if_due(runtime, cursor, &state.output).await;
+        // 一个窗口可能合并多个目录。即使游标已到末尾，也要先交付确认点后的剩余条目。
+        let periodic = runtime.shared.resume.as_ref();
+        loop {
+            let more = state
+                .output
+                .flush(runtime, || periodic.is_some_and(resume::Resume::is_due))
+                .await?;
+            resume::blocks::checkpoint_if_due(runtime, cursor, &state.output).await;
+            if !more {
+                break;
+            }
+        }
         match step {
             Step::Done if observations.is_idle() => return Ok(()),
             // Nothing in flight means every admitted entry has settled, so the flush above
