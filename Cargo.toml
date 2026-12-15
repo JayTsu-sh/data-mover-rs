@@ -512,7 +512,7 @@ indicatif = "0.18.4"
 libc = "0.2"
 md-5 = "0.10"
 moka = { version = "0.12.15" }
-nfs-rs = { git = "https://github.com/JayTsu-sh/nfs-rs", rev = "53e960d495416a220d029641e3884445df3f21b4" }
+nfs-rs = { git = "https://github.com/JayTsu-sh/nfs-rs", rev = "7af787d67edfa9a52cd96671fe7e17ea15cea781" }
 num-traits = "0.2.19"
 parking_lot = "0.12"
 path-clean = "1.0.1"
