@@ -1,6 +1,8 @@
 //! The listing contract's path arithmetic: a child's path is its directory's path as requested,
 //! a `/`, and its name.
 
+use std::{fmt, mem};
+
 use crate::model::{EntryKind, MAX_MODEL_FIELD_BYTES, ModelValueError, StoragePath};
 
 /// The full path of `name` in `directory`: the name itself at the root, otherwise the directory,
@@ -79,11 +81,15 @@ fn segments(value: &str) -> impl Iterator<Item = &str> {
 
 /// The name `path` has as a child of `directory`, when it is exactly one segment below it.
 pub(super) fn child_name<'a>(directory: &StoragePath, path: &'a StoragePath) -> Option<&'a str> {
+    child_segment(directory, path.as_str())
+}
+
+pub(super) fn child_segment<'a>(directory: &StoragePath, path: &'a str) -> Option<&'a str> {
     let parent = directory.as_str();
     let rest = if parent.is_empty() {
-        path.as_str()
+        path
     } else {
-        path.as_str().strip_prefix(parent)?.strip_prefix('/')?
+        path.strip_prefix(parent)?.strip_prefix('/')?
     };
     is_segment(rest).then_some(rest)
 }
@@ -100,4 +106,50 @@ pub(super) fn is_segment(name: &str) -> bool {
 pub(super) fn valid_object_suffix(name: &str, kind: EntryKind) -> bool {
     !name.ends_with('/')
         || (kind == EntryKind::File && name.strip_suffix('/').is_some_and(is_segment))
+}
+
+// A listing exposes just the leaf. A projected descriptor already owns a
+// validated path: keep it intact unless the caller actually changes parents.
+#[derive(Clone)]
+pub(super) enum ChildName {
+    Leaf(String),
+    Projected { path: StoragePath, start: usize },
+}
+
+impl ChildName {
+    pub(super) fn as_str(&self) -> &str {
+        match self {
+            Self::Leaf(name) => name,
+            Self::Projected { path, start } => &path.as_str()[*start..],
+        }
+    }
+
+    pub(super) fn take_path(&mut self, directory: &StoragePath) -> Result<StoragePath, String> {
+        match mem::replace(self, Self::Leaf(String::new())) {
+            Self::Leaf(name) => child_path_owned(directory, name),
+            Self::Projected { path, start } => {
+                let prefix = &path.as_str()[..start];
+                if prefix.strip_suffix('/').unwrap_or(prefix) == directory.as_str() {
+                    return Ok(path);
+                }
+                let mut leaf = path.into_string();
+                leaf.drain(..start);
+                child_path_owned(directory, leaf)
+            }
+        }
+    }
+}
+
+impl PartialEq for ChildName {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for ChildName {}
+
+impl fmt::Debug for ChildName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_str().fmt(f)
+    }
 }
