@@ -54,13 +54,13 @@ pub(super) fn child_path_owned(
 /// being renamed into this directory.
 #[must_use]
 pub fn respelled(directory: &StoragePath, child: StoragePath) -> StoragePath {
-    if child_name(directory, &child).is_some() {
-        return child;
-    }
-    let (parent, name) = child
-        .as_str()
-        .rsplit_once('/')
-        .unwrap_or(("", child.as_str()));
+    // An exact parent needs no normalization. The page validates the
+    // segment when accepting the descriptor, including malformed names.
+    let (parent, name) = match child.as_str().rsplit_once('/') {
+        Some((parent, _)) if !parent.is_empty() && parent == directory.as_str() => return child,
+        None if directory.as_str().is_empty() => return child,
+        split => split.unwrap_or(("", child.as_str())),
+    };
     if !is_segment(name) || !same_directory(parent, directory.as_str()) {
         return child;
     }
