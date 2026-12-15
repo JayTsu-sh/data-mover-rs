@@ -9,7 +9,7 @@ use super::{
     MAX_STALE_RETRIES, NFSFileHandle, NFSStorage, classify_role_error, invalidate_path_cache,
     is_retryable_with_invalidation,
 };
-use crate::model::{AclEncoding, AclMetadata, FailureClass, StoragePath, Transience};
+use crate::model::{AclEncoding, AclMetadata, EntryKind, FailureClass, StoragePath, Transience};
 use crate::storage::MetadataMutation;
 use crate::storage::backends::nfs::acl;
 use crate::storage::backends::nfs::metadata::{NfsMetadataInline, NfsMetadataProtocol};
@@ -86,6 +86,14 @@ pub(super) fn metadata_inline(
     }
 }
 
+fn bound_type(kind: EntryKind) -> Option<super::FType3> {
+    match kind {
+        EntryKind::Directory => Some(super::FType3::NF3DIR),
+        EntryKind::Symlink => Some(super::FType3::NF3LNK),
+        _ => None,
+    }
+}
+
 #[async_trait]
 impl NfsMetadataProtocol for NFSStorage {
     async fn stat(
@@ -100,16 +108,20 @@ impl NfsMetadataProtocol for NFSStorage {
         ))
     }
 
-    fn supports_bound_directory_metadata(&self) -> bool {
-        true
+    fn supports_bound_metadata(&self, kind: EntryKind) -> bool {
+        bound_type(kind).is_some()
     }
 
-    async fn resolve_bound_directory(
+    async fn resolve_bound_entry(
         &self,
+        kind: EntryKind,
         path: &StoragePath,
     ) -> Result<Bytes, NfsProtocolFailure> {
+        let expected = bound_type(kind).ok_or_else(|| {
+            NfsProtocolFailure::new(FailureClass::Unsupported, Transience::Permanent)
+        })?;
         let (handle, attrs) = self.role_lookup_with_attrs(path, true).await?;
-        if attrs.type_ != super::FType3::NF3DIR as u32 {
+        if attrs.type_ != expected as u32 {
             return Err(NfsProtocolFailure::new(
                 FailureClass::Conflict,
                 Transience::Permanent,
@@ -118,13 +130,14 @@ impl NfsMetadataProtocol for NFSStorage {
         Ok(handle)
     }
 
-    async fn apply_to_bound_directory(
+    async fn apply_to_bound_entry(
         &self,
+        kind: EntryKind,
         file_handle: &Bytes,
         mutation: MetadataMutation,
         cancel: &CancellationToken,
     ) -> Result<(), NfsProtocolFailure> {
-        self.apply_bound_directory_mutation(file_handle, mutation, cancel)
+        self.apply_bound_mutation(kind, file_handle, mutation, cancel)
             .await
     }
 
