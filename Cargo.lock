@@ -3018,7 +3018,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "nfs-rs"
 version = "0.13.2"
-source = "git+https://github.com/JayTsu-sh/nfs-rs?rev=7af787d67edfa9a52cd96671fe7e17ea15cea781#7af787d67edfa9a52cd96671fe7e17ea15cea781"
+source = "git+https://github.com/JayTsu-sh/nfs-rs?rev=e91f943427dc376e041a27600a63f0a41afa2741#e91f943427dc376e041a27600a63f0a41afa2741"
 dependencies = [
  "async-trait",
  "byteorder",
