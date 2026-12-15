@@ -155,10 +155,9 @@ fn descent_hint(namespace: &NfsNamespaceAdapter, handle: &[u8]) -> Option<Descen
 /// namespace (another export, another root) could name a directory outside this one's root, so
 /// it is ignored and the path resolved instead.
 fn hinted_handle(namespace: &NfsNamespaceAdapter, hint: &DescentHint) -> Option<Bytes> {
-    hint.as_bytes()
-        .strip_prefix(namespace.hint_tag.as_slice())
-        .filter(|handle| !handle.is_empty())
-        .map(Bytes::copy_from_slice)
+    let bytes = hint.as_bytes();
+    let handle = bytes.strip_prefix(namespace.hint_tag.as_slice())?;
+    (!handle.is_empty()).then(|| bytes.slice_ref(handle))
 }
 
 /// The handle to read with, and whether it came from the hint: the one in hand, or else the

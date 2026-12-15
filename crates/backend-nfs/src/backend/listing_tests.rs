@@ -684,3 +684,18 @@ async fn progress_refills_the_retries() -> Result {
 
 #[path = "listing_first_page_tests.rs"]
 mod first_page;
+
+#[test]
+fn validated_handle_shares_only_the_owned_hint_buffer() -> Result {
+    let fake = Arc::new(FakeNfs::new(REPLY).flat("d", 1));
+    let namespace = fake.namespace();
+    let original = fake.handle("d");
+    let hint = descent_hint(&namespace, &original).ok_or("a handle makes a hint")?;
+    let handle = hinted_handle(&namespace, &hint).ok_or("the namespace accepts its hint")?;
+    let start = hint.as_bytes().len() - original.len();
+    assert_eq!(handle.as_ptr(), hint.as_bytes()[start..].as_ptr());
+    assert_ne!(handle.as_ptr(), original.as_ptr());
+    drop(hint);
+    assert_eq!(handle, original);
+    Ok(())
+}
