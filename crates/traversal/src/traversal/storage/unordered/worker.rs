@@ -198,7 +198,7 @@ impl Worker {
         if settled.is_ok()
             && let Some(counts) = listing.statistics.as_mut()
         {
-            batch.push(counts.snapshot(&work.path, None, false));
+            batch.push(counts.snapshot(&work.path));
         }
         if !self.send(batch).await? {
             return Ok(false);
@@ -378,10 +378,7 @@ impl Worker {
         listing: Listing,
         failure: Option<StorageRoleFailure>,
     ) -> Result<Ended, TraversalTerminalFailure> {
-        let Listing {
-            listed,
-            mut statistics,
-        } = listing;
+        let Listing { listed, statistics } = listing;
         let mut last = Vec::new();
         let mut outcome = ListingOutcome::Complete;
         let mut vanished = false;
@@ -407,8 +404,8 @@ impl Worker {
                 Arrival::Page(_) | Arrival::End => return Err(TraversalTerminalFailure::Internal),
             }
         }
-        if let Some(counts) = statistics.as_mut() {
-            last.push(counts.snapshot(&work.path, Some(outcome), vanished));
+        if let Some(counts) = statistics {
+            last.push(counts.finish(&work.path, outcome, vanished));
         }
         Ok(if self.send(last).await? {
             Ended::Finished

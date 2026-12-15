@@ -109,12 +109,25 @@ impl DirectoryAccumulator {
         }
     }
 
-    pub(super) fn snapshot(
-        &mut self,
+    pub(super) fn snapshot(&mut self, path: &StoragePath) -> TraversalItem {
+        self.advance(path);
+        TraversalItem::DirectoryStatistics(Box::new(self.0.clone()))
+    }
+
+    /// 终态不再有后续修订，直接移交统计和路径。
+    pub(super) fn finish(
+        mut self,
         path: &StoragePath,
-        outcome: Option<ListingOutcome>,
+        outcome: ListingOutcome,
         vanished: bool,
     ) -> TraversalItem {
+        self.advance(path);
+        self.0.outcome = Some(outcome);
+        self.0.vanished_listing = vanished;
+        TraversalItem::DirectoryStatistics(Box::new(self.0))
+    }
+
+    fn advance(&mut self, path: &StoragePath) {
         if self.0.path != *path {
             self.0.path = path.clone();
         }
@@ -126,8 +139,5 @@ impl DirectoryAccumulator {
             .saturating_add(self.0.vanished);
         self.0.revision = self.0.revision.saturating_add(1);
         self.0.pass_start = self.0.revision == 1;
-        self.0.outcome = outcome;
-        self.0.vanished_listing = vanished;
-        TraversalItem::DirectoryStatistics(Box::new(self.0.clone()))
     }
 }

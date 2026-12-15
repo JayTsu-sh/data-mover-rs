@@ -342,7 +342,7 @@ impl Output {
                     .statistics
                     .get_or_insert_with(|| DirectoryAccumulator::new(path.clone()));
                 counts.page(statistics);
-                Tallied::One(counts.snapshot(&path, None, false))
+                Tallied::One(counts.snapshot(&path))
             }
             Settled::BlockEnd { path, facts } => {
                 let outcome = self.listing.unwrap_or(ListingOutcome::Complete);
@@ -350,7 +350,7 @@ impl Output {
                     self.statistics
                         .take()
                         .unwrap_or_else(|| DirectoryAccumulator::new(path.clone()))
-                        .snapshot(&path, Some(outcome), facts.vanished_listing)
+                        .finish(&path, outcome, facts.vanished_listing)
                 });
                 batch.push(self.close_block(path, facts));
                 snapshot.map_or(Tallied::Nothing, Tallied::One)
