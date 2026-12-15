@@ -165,6 +165,15 @@ impl Worker {
         page: ListingPage,
         listing: &mut Listing,
     ) -> Result<bool, TraversalTerminalFailure> {
+        // A plain empty page contributes nothing. Keep polling for the actual end
+        // (or failure), where even an empty directory gets its final statistics.
+        if listing.listed == 0
+            && page.is_empty()
+            && page.internal_hidden == 0
+            && self.shared.resume.is_none()
+        {
+            return self.send(Vec::new()).await;
+        }
         let Page {
             batch:
                 Batch {
