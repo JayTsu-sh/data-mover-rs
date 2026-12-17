@@ -206,23 +206,8 @@ fn hdfs_operation_error(
         HdfsError::RPCError(class, _) | HdfsError::FatalRPCError(class, _) => {
             hdfs_rpc_error(operation, relative_path, class)
         }
-        HdfsError::AlreadyExists(_)
-        | HdfsError::BlocksNotFound(_)
-        | HdfsError::DataTransferError(_)
-        | HdfsError::IsADirectoryError(_)
-        | HdfsError::UnsupportedFeature(_)
-        | HdfsError::UnsupportedErasureCodingPolicy(_)
-        | HdfsError::TrashNotEnabled
-        | HdfsError::ErasureCodingError(_)
-        | HdfsError::SASLError(_)
-        | HdfsError::GSSAPIError(_, _, _)
-        | HdfsError::NoSASLMechanism
-        | HdfsError::IOError(_)
-        | HdfsError::OperationFailed(_)
-        | HdfsError::InternalError(_)
-        | HdfsError::InvalidRPCResponse(_)
-        | HdfsError::UrlParseError(_)
-        | HdfsError::XmlParseError(_) => {
+        HdfsError::PermissionDenied(_) => StorageError::PermissionDenied(safe_path),
+        _ => {
             let (kind, diagnostic, retryable) = hdfs_structured_attributes(error);
             structured_hdfs_error(operation, relative_path, kind, None, diagnostic, retryable)
         }
@@ -272,17 +257,13 @@ fn hdfs_structured_attributes(
             false,
         ),
         HdfsError::IOError(error) => hdfs_io_attributes(error),
-        HdfsError::OperationFailed(_)
-        | HdfsError::InternalError(_)
-        | HdfsError::InvalidRPCResponse(_)
-        | HdfsError::UrlParseError(_)
-        | HdfsError::XmlParseError(_)
-        | HdfsError::InvalidPath(_)
-        | HdfsError::InvalidArgument(_)
-        | HdfsError::ChecksumError
-        | HdfsError::FileNotFound(_)
-        | HdfsError::RPCError(_, _)
-        | HdfsError::FatalRPCError(_, _) => (
+        HdfsError::LookupError(cause) => (
+            HdfsErrorKind::Connectivity,
+            "NameNode address lookup failed",
+            matches!(cause.kind(), dns_lookup::LookupErrorKind::Again),
+        ),
+        // HdfsError is non-exhaustive. Unknown variants carry no retry evidence.
+        _ => (
             crate::error::HdfsErrorKind::Internal,
             "internal upstream operation failed",
             false,

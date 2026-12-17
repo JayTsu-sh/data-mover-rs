@@ -13,15 +13,14 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCK_SOURCE = re.compile(
-    r"^git\+https://github\.com/kimahriman/hdfs-native"
-    r"\?rev=695fc47e9f88804e39bba1d30bf128e66da9b8d6"
-    r"#(695fc47e9f88804e39bba1d30bf128e66da9b8d6)$"
-)
 EXPECTED_DEPENDENCY = {
     "git": "https://github.com/kimahriman/hdfs-native",
-    "rev": "695fc47e9f88804e39bba1d30bf128e66da9b8d6",
+    "rev": "8c6e841af4d5c94c7e247c37bb665f574937d12a",
 }
+LOCK_SOURCE = re.compile(
+    re.escape(f"git+{EXPECTED_DEPENDENCY['git']}?rev={EXPECTED_DEPENDENCY['rev']}#")
+    + f"({EXPECTED_DEPENDENCY['rev']})"
+)
 
 
 def resolved_commit(lock_data: bytes) -> str:
@@ -33,6 +32,9 @@ def resolved_commit(lock_data: bytes) -> str:
     match = LOCK_SOURCE.fullmatch(source)
     if match is None:
         raise ValueError("unexpected hdfs-native lock source or resolved commit")
+    foundations = [p for p in lock["package"] if p["name"] == "hadoop-native"]
+    if len(foundations) != 1 or foundations[0].get("source") != source:
+        raise ValueError("hadoop-native must use the same verified revision as hdfs-native")
     return match.group(1)
 
 
@@ -43,7 +45,7 @@ def validate_manifest() -> None:
         dependency = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["dependencies"]["hdfs-native"]
     if dependency != EXPECTED_DEPENDENCY:
         raise ValueError(
-            "hdfs-native must pin the verified revision that provides durable FileWriter::hsync"
+            "hdfs-native must pin the verified commit from the official master branch"
         )
 
 
@@ -54,8 +56,8 @@ def validate_hsync() -> None:
     )
     package = next(p for p in json.loads(metadata.stdout)["packages"] if p["name"] == "hdfs-native")
     source = Path(package["manifest_path"]).parent / "src"
-    connection = (source / "hdfs" / "connection.rs").read_text()
-    writer = (source / "hdfs" / "block_writer.rs").read_text()
+    connection = (source / "datanode" / "connection.rs").read_text()
+    writer = (source / "datanode" / "writer.rs").read_text()
     file_writer = (source / "file.rs").read_text()
     client = (source / "client.rs").read_text()
     if "pub async fn hsync(&mut self)" not in file_writer:

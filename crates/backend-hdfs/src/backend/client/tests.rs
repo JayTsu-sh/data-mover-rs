@@ -308,6 +308,26 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn temporary_ha_lookup_failure_is_a_transient_session_failure() {
+        let cause = HdfsError::LookupError(dns_lookup::LookupError::new(libc::EAI_AGAIN));
+        let error = super::hdfs_build_error(&cause);
+        assert_eq!(super::hdfs_role_classify(&error),
+            (FailureClass::Connectivity, Transience::Transient, true));
+        assert!(matches!(error, StorageError::HdfsOperation(details) if details.operation == "build HDFS client"));
+    }
+
+    #[test]
+    fn namenode_permission_denied_preserves_only_relative_path() {
+        let error = super::hdfs_operation_error(
+            "get metadata",
+            Some(Path::new("restricted")),
+            &HdfsError::PermissionDenied("/private/root/restricted".to_string()),
+        );
+        assert!(matches!(error, StorageError::PermissionDenied(path) if path == "restricted"));
+    }
+
     #[test]
     fn rpc_classes_map_without_inspecting_messages() {
         for (class, expected) in [
