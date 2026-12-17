@@ -203,8 +203,19 @@ pub fn build_hdfs_client(
     } else {
         builder = builder.with_user(parsed.user());
     }
-    let client = builder.build().map_err(|error| {
-        StorageError::ConfigError(format!("failed to construct HDFS client: {error}"))
-    })?;
+    let client = builder.build().map_err(|error| hdfs_build_error(&error))?;
     Ok((client, parsed))
+}
+
+fn hdfs_build_error(error: &HdfsError) -> StorageError {
+    match error {
+        HdfsError::LookupError(_) | HdfsError::SASLError(_)
+        | HdfsError::GSSAPIError(..) | HdfsError::NoSASLMechanism => {
+            hdfs_operation_error("build HDFS client", None, error)
+        }
+        HdfsError::IOError(cause) if hdfs_io_attributes(cause).2 => {
+            hdfs_operation_error("build HDFS client", None, error)
+        }
+        _ => StorageError::ConfigError(format!("failed to construct HDFS client: {error}")),
+    }
 }
