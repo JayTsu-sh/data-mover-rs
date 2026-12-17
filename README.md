@@ -84,8 +84,15 @@ Unset, invalid, or zero values use the documented defaults.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `S3_CONNECT_TIMEOUT` | `10` | Connection establishment timeout in seconds |
-| `S3_OPERATION_TIMEOUT` | `30` | Timeout for the complete S3 operation in seconds |
-| `S3_READ_TIMEOUT` | `20` | Timeout for an individual socket read in seconds |
+| `S3_OPERATION_TIMEOUT` | `30` | Total seconds per operation. CompleteMultipartUpload defaults to 300 s. An explicit positive value applies to both |
+| `S3_READ_TIMEOUT` | `20` | Time to receive the initial response in seconds |
+
+Some gateways send HTTP 200 before merging the parts and remain silent until
+the final XML. Only CompleteMultipartUpload disables response stall detection.
+Its total deadline still applies. Upload protection, connection and initial
+response timeouts remain in force. A cancelled or timed-out completion can
+already have committed. Do not infer success from the status line or replay it
+blindly. Other operations retain their existing stall detection.
 
 ### Transfer concurrency
 

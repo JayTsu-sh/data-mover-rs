@@ -23,6 +23,9 @@ use tls::{build_skip_verify_http_client, untrusted_certificate, warn_unverified}
 use url_options::{S3BucketType, S3Compatibility, S3UrlOptions};
 
 mod architecture;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod complete_tests;
 mod copy_request;
 #[cfg(test)]
 mod credential_log_tests;
@@ -117,6 +120,7 @@ pub struct S3Storage {
     bucket_name: String,
     prefix: Option<String>,
     client: Client,
+    complete_timeout: Duration,
     single_attempt_client: OnceLock<Client>,
     http_client_capture: qos_client::HttpClientCapture,
     pub is_bucket_versioned: bool,
@@ -137,6 +141,7 @@ const S3_READ_TIMEOUT_ENV: &str = "S3_READ_TIMEOUT";
 const DEFAULT_S3_CONNECT_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_S3_OPERATION_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_S3_READ_TIMEOUT_SECS: u64 = 20;
+const DEFAULT_COMPLETE_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn parse_s3_timeout_secs(name: &str, value: Option<&str>, default: u64) -> u64 {
     let Some(value) = value else {
@@ -422,6 +427,11 @@ impl S3Storage {
             endpoint,
             bucket_name,
             prefix: prefix_option,
+            complete_timeout: Duration::from_secs(parse_s3_timeout_secs(
+                S3_OPERATION_TIMEOUT_ENV,
+                std::env::var(S3_OPERATION_TIMEOUT_ENV).ok().as_deref(),
+                DEFAULT_COMPLETE_TIMEOUT.as_secs(),
+            )),
             single_attempt_client: OnceLock::from(qos_client::single_attempt_client(
                 &client,
                 &http_client_capture,
@@ -491,6 +501,7 @@ mod tests {
             endpoint: "http://localhost:9000".to_string(),
             bucket_name: "test-bucket".to_string(),
             prefix: prefix.map(std::string::ToString::to_string),
+            complete_timeout: DEFAULT_COMPLETE_TIMEOUT,
             client,
             single_attempt_client: OnceLock::new(),
             http_client_capture: qos_client::HttpClientCapture::default(),

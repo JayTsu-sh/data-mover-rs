@@ -420,3 +420,31 @@ async fn the_default_threshold_is_where_direct_switches_to_multipart() -> TestRe
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn cancel_during_direct_complete_aborts_the_owned_upload() -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    let destination = destination(&protocol);
+    let cancel = CancellationToken::new();
+    let stage = destination
+        .prepare_direct(prepare_request(None)?, cancel.clone())
+        .await?;
+    let held = protocol.complete_failure.lock().await;
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(
+            destination.write(&stage, chunks(&Bytes::from_static(b"body"))),
+            async {
+                protocol.completing.notified().await;
+                cancel.cancel();
+            }
+        )
+    })
+    .await?;
+    assert!(
+        matches!(result, Err(StorageRoleFailure::Entry(e)) if e.class() == FailureClass::Cancelled)
+    );
+    drop(held);
+    assert!(no_artifacts(&protocol).await);
+    assert!(protocol.objects.lock().await.is_empty());
+    Ok(())
+}

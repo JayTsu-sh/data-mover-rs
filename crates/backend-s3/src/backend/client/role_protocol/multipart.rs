@@ -1,6 +1,10 @@
 //! Multipart requests of the role protocol (ADR-0006 C15a): parts carry `Content-MD5`, a
 //! completion reports what it wrote, and the uploads in progress on one key can be listed.
 
+use std::time::Duration;
+
+use aws_sdk_s3::config::timeout::TimeoutConfig;
+use aws_sdk_s3::config::{Builder, StalledStreamProtectionConfig};
 use aws_sdk_s3::operation::list_multipart_uploads::ListMultipartUploadsOutput;
 use aws_sdk_s3::types::CompletedMultipartUpload;
 
@@ -16,6 +20,28 @@ use crate::model::FailureClass;
 type UploadsMarker = (Option<String>, Option<String>);
 
 impl S3Storage {
+    // 网关可能先回 200，再静默合并分片。只放宽此请求的正文等待，最终结果仍由 SDK 解析。
+    fn complete_config(&self) -> Builder {
+        let client = self.client.config();
+        let timeout = client
+            .timeout_config()
+            .map(TimeoutConfig::to_builder)
+            .unwrap_or_else(TimeoutConfig::builder)
+            .operation_timeout(self.complete_timeout)
+            .build();
+        // SDK 运行时默认宽限期是 5 秒，直接使用 enabled() 构造器则会变成 20 秒。
+        let protection = client
+            .stalled_stream_protection()
+            .cloned()
+            .map(Into::into)
+            .unwrap_or_else(|| {
+                StalledStreamProtectionConfig::enabled().grace_period(Duration::from_secs(5))
+            });
+        Builder::default()
+            .timeout_config(timeout)
+            .stalled_stream_protection(protection.download_enabled(false).build())
+    }
+
     pub(super) async fn role_upload_part(
         &self,
         key: &str,
@@ -74,6 +100,8 @@ impl S3Storage {
             .key(self.build_full_key(key))
             .upload_id(upload_id)
             .multipart_upload(upload)
+            .customize()
+            .config_override(self.complete_config())
             .send()
             .await
             .map_err(|error| classify_sdk!(error, "S3 CompleteMultipartUpload request failed"))?;
@@ -149,6 +177,49 @@ mod tests {
 
     use super::*;
     use crate::model::Transience;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn complete_only_relaxes_response_stalls_and_total_duration() {
+        let mut storage = crate::backend::client::tests::make_test_storage(None);
+        let client = storage
+            .client
+            .config()
+            .to_builder()
+            .timeout_config(crate::backend::client::s3_timeout_config_from_values(
+                Some("9"),
+                Some("31"),
+                Some("17"),
+            ))
+            .stalled_stream_protection(
+                StalledStreamProtectionConfig::enabled()
+                    .grace_period(Duration::from_secs(7))
+                    .build(),
+            )
+            .build();
+        storage.client = aws_sdk_s3::Client::from_conf(client);
+        storage.complete_timeout = Duration::from_secs(91);
+        let config = storage.complete_config().build();
+        let timeouts = config.timeout_config().unwrap();
+        assert_eq!(timeouts.operation_timeout(), Some(Duration::from_secs(91)));
+        assert_eq!(timeouts.connect_timeout(), Some(Duration::from_secs(9)));
+        assert_eq!(timeouts.read_timeout(), Some(Duration::from_secs(17)));
+        let protection = config.stalled_stream_protection().unwrap();
+        assert!(protection.upload_enabled());
+        assert!(!protection.download_enabled());
+        assert_eq!(protection.grace_period(), Duration::from_secs(7));
+        let original = storage.client.config();
+        assert!(
+            original
+                .stalled_stream_protection()
+                .unwrap()
+                .download_enabled()
+        );
+        assert_eq!(
+            original.timeout_config().unwrap().operation_timeout(),
+            Some(Duration::from_secs(31))
+        );
+    }
 
     /// A part list the upload does not hold, or out of order, is a permanent `Conflict` of the
     /// entry; a part below the minimum size a permanent `Corruption` — whatever the status.
