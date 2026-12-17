@@ -30,7 +30,9 @@ use url::{Url, form_urlencoded};
 use crate::model::{BackendIdentity, BackendKind};
 
 mod nfs_encoding;
+mod path_limits;
 pub use nfs_encoding::{NfsPathEncoding, PATH_COMPONENT_ENCODING};
+pub use path_limits::{PathLimits, PathLimitsError};
 
 /// Bytes escaped in every path segment.
 const SEGMENT: &AsciiSet = &CONTROLS.add(b' ').add(b'%').add(b'?').add(b'#');
@@ -69,12 +71,8 @@ pub fn nfs(url: &str) -> Derived {
     let rest = url
         .strip_prefix("nfs://")
         .ok_or(EndpointError("an NFS URL must start with nfs://"))?;
-    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let (path, query) = path.split_once('?').unwrap_or((path, ""));
-    let (export, prefix) = path.split_once(':').unwrap_or((path, ""));
+    let (authority, export, prefix, query) = split_nfs_root(rest);
     let (host, mut port) = host_and_port(authority)?;
-    // With `#` in the export, nfs-rs reads the rest — query included — as a URL fragment.
-    let query = if export.contains('#') { "" } else { query };
     let encoding = NfsPathEncoding::from_query(query)?;
     let nfsport = form_urlencoded::parse(query.as_bytes()).find(|(key, _)| key == "nfsport");
     if let Some((_, value)) = nfsport {
@@ -91,6 +89,15 @@ pub fn nfs(url: &str) -> Derived {
         segments.push(encode(&encoding.encode(name)?));
     }
     derive(BackendKind::Nfs, "nfs", &host, port, &segments)
+}
+
+fn split_nfs_root(rest: &str) -> (&str, &str, &str, &str) {
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let (export, prefix) = path.split_once(':').unwrap_or((path, ""));
+    // With `#` in the export, nfs-rs reads the rest — query included — as a URL fragment.
+    let query = if export.contains('#') { "" } else { query };
+    (authority, export, prefix, query)
 }
 
 /// The server-side names of an NFS export after URL path decoding.
