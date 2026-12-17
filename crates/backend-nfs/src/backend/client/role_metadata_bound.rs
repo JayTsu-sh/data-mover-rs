@@ -1,4 +1,4 @@
-//! 已核验目录句柄上的元数据修改。所有 RPC 均以同一个 FH 为目标。
+//! 已核验目录或软链接句柄上的元数据修改。所有 RPC 均以同一个 FH 为目标。
 use std::future::Future;
 
 use bytes::Bytes;
@@ -8,7 +8,8 @@ use tokio_util::sync::CancellationToken;
 use super::{NFSStorage, i64_to_time, role_metadata::invalid_acl};
 use crate::model::acl::equivalent_native;
 use crate::model::{
-    AclEncoding, AclMetadata, ExtendedAttribute, FailureClass, StorageTimestamp, Transience,
+    AclEncoding, AclMetadata, EntryKind, ExtendedAttribute, FailureClass, StorageTimestamp,
+    Transience,
 };
 use crate::storage::MetadataMutation;
 use crate::storage::backends::nfs::acl;
@@ -16,21 +17,32 @@ use crate::storage::backends::nfs::protocol::{classify_error, classify_mutation_
 use crate::storage::backends::nfs::source::NfsProtocolFailure;
 
 impl NFSStorage {
-    pub(super) async fn apply_bound_directory_mutation(
+    pub(super) async fn apply_bound_mutation(
         &self,
+        kind: EntryKind,
         handle: &Bytes,
         mutation: MetadataMutation,
         cancel: &CancellationToken,
     ) -> Result<(), NfsProtocolFailure> {
         check_cancel(cancel, Transience::Transient)?;
         // 已核验的句柄失效时直接返回错误，避免 SETATTR 的普通按路径重新查找。
+        let directory = kind == EntryKind::Directory;
         match mutation {
+            MetadataMutation::NumericOwnership(value)
+                if !directory && (value.uid == u32::MAX || value.gid == u32::MAX) =>
+            {
+                Err(NfsProtocolFailure::new(
+                    FailureClass::InvalidInput,
+                    Transience::Permanent,
+                ))
+            }
             MetadataMutation::NumericOwnership(value) => self
                 .mount
                 .setattr(
                     handle.clone(),
                     None,
-                    Some(value.mode),
+                    // NumericOwnership 同时携带 mode，软链接只写属主和属组。
+                    directory.then_some(value.mode),
                     Some(value.uid),
                     Some(value.gid),
                     None,
@@ -39,7 +51,7 @@ impl NFSStorage {
                 )
                 .await
                 .map_err(classify_mutation_error),
-            MetadataMutation::Mode(mode) => self
+            MetadataMutation::Mode(mode) if directory => self
                 .mount
                 .setattr(
                     handle.clone(),
@@ -67,8 +79,10 @@ impl NFSStorage {
                 )
                 .await
                 .map_err(classify_mutation_error),
-            MetadataMutation::Acl(value) => self.apply_bound_acl(handle, &value, cancel).await,
-            MetadataMutation::Xattrs(values) if self.supports_xattr() => {
+            MetadataMutation::Acl(value) if directory => {
+                self.apply_bound_acl(handle, &value, cancel).await
+            }
+            MetadataMutation::Xattrs(values) if directory && self.supports_xattr() => {
                 apply_bound_xattrs(&values, cancel, |name, value| {
                     self.mount.setxattr(handle.clone(), name, value)
                 })

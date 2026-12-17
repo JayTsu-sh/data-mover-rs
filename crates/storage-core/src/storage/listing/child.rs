@@ -1,10 +1,10 @@
 //! One child of a listed directory ([`ListedChild`]): a [`SourceDescriptor`] with its full path
-//! replaced by its name, the path being the listing contract's [`child_path`].
+//! replaced by its name, the path being the listing contract's [`super::child_path`].
 
 use bytes::Bytes;
 
 use super::DescentHint;
-use super::names::{child_path, is_segment, valid_object_suffix};
+use super::names::{ChildName, is_segment, valid_object_suffix};
 use crate::model::{
     EntryKind, ModelValueError, RenameEvidence, SourceIdentity, SourceVersion, StoragePath,
     TimestampMetadata,
@@ -17,7 +17,7 @@ use crate::storage::{InlineOwnership, ListingFacts, SourceDescriptor};
 /// path is the directory's and a `/`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ListedChild {
-    pub(super) name: String,
+    pub(super) name: ChildName,
     /// File, directory, symlink or special; a CIFS reparse point is a file.
     pub kind: EntryKind,
     /// A file's size; `None` where a size means nothing (a directory, an S3 prefix).
@@ -58,7 +58,7 @@ impl ListedChild {
             ));
         }
         Ok(Self {
-            name,
+            name: ChildName::Leaf(name),
             kind,
             size,
             source_identity,
@@ -81,7 +81,7 @@ impl ListedChild {
     #[must_use]
     pub fn directory_object(size: Option<u64>, source_identity: SourceIdentity) -> Self {
         Self {
-            name: String::new(),
+            name: ChildName::Leaf(String::new()),
             kind: EntryKind::File,
             size,
             source_identity,
@@ -98,10 +98,10 @@ impl ListedChild {
         }
     }
 
-    /// `descriptor` with its path replaced by `name`.
-    pub(super) fn from_descriptor(name: String, descriptor: SourceDescriptor) -> Self {
+    /// Expose the validated suffix while preserving the original path allocation.
+    pub(super) fn from_descriptor(name_len: usize, descriptor: SourceDescriptor) -> Self {
         let SourceDescriptor {
-            path: _,
+            path,
             kind,
             size,
             source_identity,
@@ -116,7 +116,10 @@ impl ListedChild {
             listing,
         } = descriptor;
         Self {
-            name,
+            name: ChildName::Projected {
+                start: path.as_str().len() - name_len,
+                path,
+            },
             kind,
             size,
             source_identity,
@@ -136,7 +139,7 @@ impl ListedChild {
     /// Whether this child is the listed directory's own object (the empty name).
     #[must_use]
     pub fn is_directory_object(&self) -> bool {
-        self.name.is_empty()
+        self.name().is_empty()
     }
 
     /// The same child carrying `hint` for the listing of it, when it is a directory a traversal
@@ -156,7 +159,7 @@ impl ListedChild {
     /// The child's name: the last segment of its path; empty for the directory's own object.
     #[must_use]
     pub fn name(&self) -> &str {
-        &self.name
+        self.name.as_str()
     }
 
     /// Timestamps the listing already returned, if any.
@@ -172,16 +175,16 @@ impl ListedChild {
         self.inline_mode
     }
 
-    /// The descriptor of this child of `directory`, its path being [`child_path`].
+    /// The descriptor of this child of `directory`, its path being [`super::child_path`].
     ///
     /// # Errors
     /// Returns an error when the joined path exceeds the storage path limit, or for a directory
     /// object of the storage root, which has no path of its own.
     pub fn into_descriptor(
-        self,
+        mut self,
         directory: &StoragePath,
     ) -> Result<SourceDescriptor, ModelValueError> {
-        if !valid_object_suffix(&self.name, self.kind) {
+        if !valid_object_suffix(self.name(), self.kind) {
             return Err(ModelValueError::new(
                 "listed_child_name",
                 "a trailing slash is only valid on one file key segment",
@@ -193,7 +196,12 @@ impl ListedChild {
                 "the storage root has no own object",
             ));
         }
-        let path = child_path(directory, &self.name)?;
+        let Ok(path) = self.name.take_path(directory) else {
+            return Err(ModelValueError::new(
+                "storage_path",
+                "exceeds model field limit",
+            ));
+        };
         Ok(self.at(path))
     }
 

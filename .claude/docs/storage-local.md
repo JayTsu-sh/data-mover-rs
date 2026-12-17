@@ -116,6 +116,7 @@ Unix Local 为已有 metadata 中包含可表示创建时间的条目提供独�
 
 - `symlink_metadata` 不跟随 symlink，`metadata` 跟随。
 - role traversal 暴露 `EntryKind::Symlink`。
+- Linux 本地 `Metadata::apply_bound_entry` 对已有链接使用 `O_PATH | O_NOFOLLOW` 句柄，核对类型和身份后用 `AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW` 写时间或数字属主，权限位只能为 0777。内核或文件系统拒绝时保留错误，禁止按原路径重试。其他平台不声明此能力。
 
 ### `block_size` (可选)
 

@@ -373,7 +373,7 @@ impl<'a> Preparation<'a> {
             .node
             .statistics
             .as_mut()
-            .map(|counts| counts.snapshot(&self.node.work.path, None, false));
+            .map(|counts| counts.snapshot(&self.node.work.path));
         let mut items = VecDeque::with_capacity(self.items.len());
         let mut below = Vec::with_capacity(self.prepared.below.len());
         let fixed = items

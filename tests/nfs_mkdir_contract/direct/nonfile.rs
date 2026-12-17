@@ -5,11 +5,12 @@ use super::fault::control;
 use tokio::time::{Instant, sleep, timeout};
 
 use data_mover::model::{
-    EntryKind, FailureClass, StoragePath, StorageTimestamp, SymlinkTarget, SymlinkTargetEncoding,
-    TimePrecision, TimestampMetadata,
+    EntryKind, FailureClass, OwnershipMode, StoragePath, StorageTimestamp, SymlinkTarget,
+    SymlinkTargetEncoding, TimePrecision, TimestampMetadata,
 };
 use data_mover::storage::{
-    CreateSymlinkRequest, MetadataMutation, Storage, StorageRoleFailure, create_directory_all,
+    CreateSymlinkRequest, MetadataMutation, PrincipalIdentity, Storage, StorageRoleFailure,
+    create_directory_all,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -247,6 +248,159 @@ async fn nonfile_fault(directory: bool, mode: &'static str) -> Result {
                 .as_bytes(),
             b"../opaque/missing"
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an owned LAB_NFS_DIRECT_URL with numeric chown permission"]
+async fn real_nfs_bound_symlink_preserves_referent_and_refuses_replacement() -> Result {
+    let target = connect(&env::var("LAB_NFS_DIRECT_URL")?).await?;
+    let ns = target.namespace()?;
+    let metadata = target.metadata()?;
+    let root = format!("bound-{}", uuid::Uuid::new_v4());
+    let referent = path(&format!("{root}/referent"))?;
+    create_directory_all(&target, &referent).await?;
+    let original = ns.stat(&referent, true).await?;
+    for raw in ["referent", "../missing", "/missing-absolute"] {
+        verify_bound_link(&target, &root, raw).await?;
+    }
+    let current = ns.stat(&referent, true).await?;
+    assert_eq!(
+        current.source_identity.identity_key(),
+        original.source_identity.identity_key()
+    );
+    assert_eq!(current.inline_timestamps(), original.inline_timestamps());
+    assert_eq!(
+        metadata.permissions(&current).await?,
+        metadata.permissions(&original).await?
+    );
+    ns.delete(&referent).await?;
+    ns.delete(&path(&root)?).await?;
+    Ok(())
+}
+
+async fn verify_bound_link(target: &Storage, root: &str, raw: &str) -> Result {
+    let ns = target.namespace()?;
+    let metadata = target.metadata()?;
+    let name = format!("{root}/link");
+    link(target, &name, raw).await?;
+    let p = path(&name)?;
+    let before = ns.stat(&p, true).await?;
+    let key = before.source_identity.identity_key();
+    verify_refusals(target, &p).await?;
+    let modified = Some(StorageTimestamp::new(
+        1_710_000_000_000_000_000,
+        TimePrecision::Nanoseconds,
+    )?);
+    let mutations = vec![
+        MetadataMutation::NumericOwnership(OwnershipMode {
+            uid: 1451,
+            gid: 1452,
+            mode: 0o601,
+        }),
+        MetadataMutation::Timestamps(TimestampMetadata {
+            accessed: None,
+            modified,
+            created: None,
+        }),
+    ];
+    let result = metadata
+        .apply_bound_entry(
+            EntryKind::Symlink,
+            &p,
+            key,
+            mutations.clone(),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(result.is_ok(), "{result:?}");
+    let after = ns.stat(&p, true).await?;
+    assert_eq!(after.source_identity.identity_key(), key);
+    assert_eq!(ns.read_link(&p).await?.as_bytes(), raw.as_bytes());
+    assert_eq!(after.inline_timestamps().and_then(|t| t.modified), modified);
+    let attrs = metadata.permissions(&after).await?;
+    assert_eq!(attrs.owner, Some(PrincipalIdentity::Numeric(1451)));
+    assert_eq!(attrs.group, Some(PrincipalIdentity::Numeric(1452)));
+    assert_eq!(attrs.mode, metadata.permissions(&before).await?.mode);
+    verify_replacement(target, root, raw, mutations).await
+}
+
+async fn verify_replacement(
+    target: &Storage,
+    root: &str,
+    raw: &str,
+    mutations: Vec<MetadataMutation>,
+) -> Result {
+    let ns = target.namespace()?;
+    let metadata = target.metadata()?;
+    let name = format!("{root}/link");
+    let p = path(&name)?;
+    let key = ns.stat(&p, true).await?.source_identity.identity_key();
+    let held = path(&format!("{root}/held"))?;
+    ns.rename(&p, &held).await?;
+    link(target, &name, raw).await?;
+    let replaced = ns.stat(&p, true).await?;
+    let failure = metadata
+        .apply_bound_entry(
+            EntryKind::Symlink,
+            &p,
+            key,
+            mutations,
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .ok_or("accepted a replacement link")?;
+    assert!(
+        matches!(failure.error, Some(StorageRoleFailure::Entry(e)) if e.class() == FailureClass::Conflict)
+    );
+    let current = ns.stat(&p, true).await?;
+    assert_eq!(current.inline_timestamps(), replaced.inline_timestamps());
+    assert_eq!(
+        metadata.permissions(&current).await?,
+        metadata.permissions(&replaced).await?
+    );
+    ns.delete(&p).await?;
+    ns.delete(&held).await?;
+    Ok(())
+}
+
+async fn verify_refusals(target: &Storage, p: &StoragePath) -> Result {
+    let metadata = target.metadata()?;
+    let key = target
+        .namespace()?
+        .stat(p, true)
+        .await?
+        .source_identity
+        .identity_key();
+    for (kind, mutation, class) in [
+        (
+            EntryKind::Directory,
+            MetadataMutation::Mode(0o601),
+            FailureClass::Conflict,
+        ),
+        (
+            EntryKind::Symlink,
+            MetadataMutation::Mode(0o601),
+            FailureClass::Unsupported,
+        ),
+        (
+            EntryKind::Symlink,
+            MetadataMutation::NumericOwnership(OwnershipMode {
+                uid: u32::MAX,
+                gid: 1452,
+                mode: 0o777,
+            }),
+            FailureClass::InvalidInput,
+        ),
+    ] {
+        let refusal = metadata
+            .apply_bound_entry(kind, p, key, vec![mutation], CancellationToken::new())
+            .await
+            .err()
+            .ok_or("invalid link write accepted")?;
+        assert!(matches!(refusal.error, Some(StorageRoleFailure::Entry(e)) if e.class() == class));
     }
     Ok(())
 }

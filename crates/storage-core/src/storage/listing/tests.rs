@@ -524,3 +524,21 @@ async fn a_finished_producers_end_is_there_with_its_last_page() {
         "a producer that panicked read as a finished listing"
     );
 }
+
+#[test]
+fn descriptor_round_trip_borrows_the_leaf_and_moves_the_original_path() {
+    let parent = path("a/目录");
+    let original = descriptor("a/目录/文件");
+    let address = original.path.as_str().as_ptr();
+    let leaf = address.wrapping_add("a/目录/".len());
+    let mut page = ListingPage::default();
+    page.push_descriptor(&parent, original, None);
+    assert_eq!(names(&page), ["文件"]);
+    assert_eq!(page.children[0].name().as_ptr(), leaf);
+    let (moved, failures) = page.clone().into_descriptors(&path("elsewhere"));
+    assert!(failures.is_empty());
+    assert_eq!(moved[0].path, path("elsewhere/文件"));
+    let (same, failures) = page.into_descriptors(&parent);
+    assert!(failures.is_empty());
+    assert_eq!(same[0].path.as_str().as_ptr(), address);
+}

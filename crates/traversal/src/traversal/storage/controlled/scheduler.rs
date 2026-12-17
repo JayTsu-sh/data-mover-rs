@@ -315,11 +315,11 @@ impl Runner {
                 .node
                 .as_mut()
                 .ok_or(TraversalTerminalFailure::Internal)?;
-            let mut statistics = node
+            let statistics = node
                 .statistics
                 .take()
                 .ok_or(TraversalTerminalFailure::Internal)?;
-            let value = statistics.snapshot(&node.work.path, Some(ListingOutcome::Complete), false);
+            let value = statistics.finish(&node.work.path, ListingOutcome::Complete, false);
             live.stage = Stage::FinalStatistics;
             self.send_item(super::Held { value, charge }, Target::FinalStatistics(key));
         } else {

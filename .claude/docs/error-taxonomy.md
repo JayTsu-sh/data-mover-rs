@@ -157,7 +157,7 @@ nfs-rs 错误产出 `FailureClass` + `Transience`，并记下服务端状态名�
 | `OperationOutcome` DoNotRetry | `Protocol` | Permanent |
 | `Unsupported` | `Unsupported` | Permanent |
 | NOENT 类（`is_not_found`） | `NotFound` | Permanent |
-| `NFS3ERR_ACCES` / `NFS3ERR_PERM` / `NFS4ERR_ACCESS` / `NFS4ERR_PERM`；`NFS3ERR_ROFS` / `NFS4ERR_ROFS`（只读文件系统 / 导出，例如 ONTAP `.snapshot`；分类里没有"只读"类，拒绝与 `ACCES` 一样永久；ROFS 此前是 `Protocol` / Unknown） | `PermissionDenied` | Permanent |
+| `MNT3ERR_PERM` / `MNT3ERR_ACCES` / `NFS3ERR_ACCES` / `NFS3ERR_PERM` / `NFS4ERR_ACCESS` / `NFS4ERR_PERM`；`NFS3ERR_ROFS` / `NFS4ERR_ROFS`（只读文件系统 / 导出，例如 ONTAP `.snapshot`；分类里没有"只读"类，拒绝与 `ACCES` 一样永久；ROFS 此前是 `Protocol` / Unknown） | `PermissionDenied` | Permanent |
 | `NFS3ERR_NOSPC` / `NFS4ERR_NOSPC`；`NFS3ERR_DQUOT` / `NFS4ERR_DQUOT`（配额） | `Capacity` | Permanent |
 | `NOTEMPTY` / `EXIST` / `ISDIR` / `NOTDIR`（v3 / v4 同名；rename 要替换的目录非空、名字已在、目录与文件位置不符。MKDIR / CREATE 的 `EXIST` 在分类前各自处理，见下） | `Conflict` | Permanent |
 | `NFS4ERR_FILE_OPEN`（别的客户端开着这个文件，同 CIFS `STATUS_SHARING_VIOLATION`） | `Conflict` | Transient |

@@ -266,13 +266,34 @@ pub(super) fn descriptor_from_facts(
     Ok(descriptor)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+struct SmbDiagnostic {
+    message: String,
+    source: SmbError,
+}
+
+fn smb_message(operation: Operation, error: &SmbError) -> String {
+    // The facade's display carries the status or transport reason and never credentials.
+    format!("CIFS {operation:?} failed: {error}").replace('\0', "\\0")
+}
+
+pub(super) fn classify_namespace(path: &StoragePath, error: SmbError) -> StorageRoleFailure {
+    let operation = Operation::Namespace;
+    let (class, transience) = smb_error_class(&error, operation);
+    let diagnostic = SmbDiagnostic {
+        message: smb_message(operation, &error),
+        source: error,
+    };
+    classified_failure(path, operation, class, transience, diagnostic)
+}
+
 pub(super) fn classify(
     path: &StoragePath,
     operation: Operation,
     error: &smb_domain::Error,
 ) -> StorageRoleFailure {
-    // The facade's display carries the status or transport reason and never credentials.
-    let diagnostic = format!("CIFS {operation:?} failed: {error}").replace('\0', "\\0");
+    let diagnostic = smb_message(operation, error);
     let (class, transience) = smb_error_class(error, operation);
     classified_failure(path, operation, class, transience, diagnostic)
 }

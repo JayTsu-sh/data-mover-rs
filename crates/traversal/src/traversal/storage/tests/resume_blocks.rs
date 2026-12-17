@@ -228,3 +228,37 @@ async fn periodic_checkpoints_come_between_blocks() {
         }
     }
 }
+
+/// 两个子目录可以同批就绪。即使游标已经走到末尾，首个子目录的确认点也必须指向下一个目录。
+#[tokio::test]
+async fn due_checkpoint_precedes_the_next_directory_entries() {
+    for statistics in [false, true] {
+        let setup = setup(Tree::generate(2, 1, 1, 16), false);
+        let make = || request(TraversalOrder::Blocks, 16).directory_statistics(statistics);
+        let (items, outcome) = run(&setup.source, make().resumable(every_chance()), None).await;
+        assert!(matches!(outcome, Ok(TraversalOutcome::Completed(_))));
+        assert_eq!(listed(&items), ["", "d0", "d1"]);
+        let end = items
+            .iter()
+            .position(|item| {
+                matches!(item,
+                    TraversalItem::DirectoryListed(dir) if dir.path.as_str() == "d0"
+                )
+            })
+            .unwrap_or_else(|| panic!("missing d0"));
+        if statistics {
+            assert!(
+                matches!(&items[end + 1], TraversalItem::DirectoryStatistics(stats)
+                if stats.outcome.is_some())
+            );
+        }
+        let Some(TraversalItem::Checkpoint(saved)) = items.get(end + 1 + usize::from(statistics))
+        else {
+            panic!("missed checkpoint after d0");
+        };
+        let (rest, outcome) = run(&setup.source, make().resume_from((**saved).clone()), None).await;
+        assert!(matches!(outcome, Ok(TraversalOutcome::Completed(_))));
+        assert_eq!(listed(&rest), ["d1"]);
+        assert_eq!(entry_paths(&rest), ["d1/f0"]);
+    }
+}

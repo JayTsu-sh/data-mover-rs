@@ -41,7 +41,9 @@ pub async fn connect_backend(
         config.transfer_concurrency,
     )
     .await
-    .map_err(|error| crate::storage::BackendConnectError::new(BackendKind::Nfs, error))
+    .map_err(|error| {
+        crate::storage::BackendConnectError::from_roles(BackendKind::Nfs, error.as_ref())
+    })
 }
 
 fn connect<P>(

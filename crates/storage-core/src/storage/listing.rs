@@ -51,7 +51,6 @@
 
 use std::fmt;
 use std::future::Future;
-use std::mem;
 use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
@@ -72,7 +71,7 @@ pub use failure::{ChildFailure, is_vanished};
 pub use hint::DescentHint;
 pub use names::child_path;
 pub use names::respelled;
-use names::{child_name, child_path_owned, valid_object_suffix};
+use names::{child_name, child_segment, valid_object_suffix};
 
 use crate::model::{
     BackendSessionFailure, EntryKind, EntryOperationFailure, FailureClass, Operation, StoragePath,
@@ -209,7 +208,7 @@ impl ListingPage {
             return;
         }
         self.children
-            .push(ListedChild::from_descriptor(String::new(), descriptor));
+            .push(ListedChild::from_descriptor(0, descriptor));
     }
 
     /// A content object named `<child>/`, classified in its parent's traversal listing rather
@@ -220,12 +219,11 @@ impl ListingPage {
             .path
             .as_str()
             .strip_suffix('/')
-            .and_then(|path| StoragePath::new(path).ok())
-            .and_then(|path| child_name(directory, &path).map(str::to_owned))
+            .and_then(|path| child_segment(directory, path))
             .filter(|_| descriptor.kind == EntryKind::File);
         if let Some(name) = valid {
             self.children
-                .push(ListedChild::from_descriptor(format!("{name}/"), descriptor));
+                .push(ListedChild::from_descriptor(name.len() + 1, descriptor));
         } else {
             self.failures.push(ChildFailure::from_failure(
                 directory,
@@ -245,7 +243,7 @@ impl ListingPage {
     pub fn push_descriptor(
         &mut self,
         directory: &StoragePath,
-        mut descriptor: SourceDescriptor,
+        descriptor: SourceDescriptor,
         hint: Option<DescentHint>,
     ) {
         let Some(name_len) = child_name(directory, &descriptor.path).map(str::len) else {
@@ -263,10 +261,7 @@ impl ListingPage {
             });
             return;
         };
-        // The name is the path's tail: keep the path's own allocation for it rather than copy.
-        let mut name = mem::replace(&mut descriptor.path, StoragePath::root()).into_string();
-        name.drain(..name.len() - name_len);
-        let mut child = ListedChild::from_descriptor(name, descriptor);
+        let mut child = ListedChild::from_descriptor(name_len, descriptor);
         child.descent_hint = hint;
         self.children.push(child);
     }
@@ -308,7 +303,7 @@ impl ListingPage {
                 failures.push(failure);
                 continue;
             }
-            match child_path_owned(directory, mem::take(&mut child.name)) {
+            match child.name.take_path(directory) {
                 Ok(path) => children.push(keep(child.at(path), hint)),
                 Err(name) => failures.push(too_long(directory, &name)),
             }
@@ -708,7 +703,7 @@ fn too_long(directory: &StoragePath, name: &str) -> EntryOperationFailure {
 /// Why an empty-named child cannot be handed over: at the storage root its path would be the root
 /// itself, and a directory object is always a file (P7 F5). `None` for any other child.
 fn misplaced_object(directory: &StoragePath, child: &ListedChild) -> Option<EntryOperationFailure> {
-    if !valid_object_suffix(&child.name, child.kind) {
+    if !valid_object_suffix(child.name(), child.kind) {
         return Some(listing_failure(
             directory,
             FailureClass::Protocol,

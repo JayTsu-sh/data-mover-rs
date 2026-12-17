@@ -230,6 +230,8 @@ async fn best_effort_does_not_demote_backend_session_failure() -> io::Result<()>
 #[cfg(unix)]
 #[tokio::test]
 async fn required_xattrs_capture_empty_and_nonempty_values() -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
     let root = TestRoot::new()?;
     let file = root.0.join("file");
     std::fs::write(&file, b"value")?;
@@ -248,11 +250,24 @@ async fn required_xattrs_capture_empty_and_nonempty_values() -> io::Result<()> {
         .value()
         .ok_or_else(|| io::Error::other("xattrs were not observed"))?;
 
-    assert_eq!(attributes.len(), 2);
-    assert_eq!(attributes[0].name(), b"user.empty");
-    assert_eq!(attributes[0].value(), b"");
-    assert_eq!(attributes[1].name(), b"user.value");
-    assert_eq!(attributes[1].value(), b"metadata");
+    // 系统可在新文件上预置安全标签，逐项核对实际属性和两个已知测试值。
+    let mut expected = xattr::list(&file)?.collect::<Vec<_>>();
+    expected.sort();
+    assert_eq!(attributes.len(), expected.len());
+    for (attribute, name) in attributes.iter().zip(&expected) {
+        assert_eq!(attribute.name(), name.as_bytes());
+        assert_eq!(xattr::get(&file, name)?.as_deref(), Some(attribute.value()));
+    }
+    for (name, value) in [
+        (b"user.empty", b"".as_slice()),
+        (b"user.value", b"metadata".as_slice()),
+    ] {
+        assert!(
+            attributes
+                .iter()
+                .any(|item| item.name() == name && item.value() == value)
+        );
+    }
     let snapshot = observed.encode_snapshot();
     std::fs::remove_file(file)?;
     let rebuilt =

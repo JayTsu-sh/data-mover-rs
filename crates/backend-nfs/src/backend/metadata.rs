@@ -41,26 +41,28 @@ pub struct NfsMetadataInline {
 pub trait NfsMetadataProtocol: Send + Sync {
     async fn stat(&self, path: &StoragePath) -> Result<NfsMetadataInline, NfsProtocolFailure>;
 
-    fn supports_bound_directory_metadata(&self) -> bool {
+    fn supports_bound_metadata(&self, _kind: EntryKind) -> bool {
         false
     }
 
-    /// Resolves the current name through the configured root and returns only a directory FH.
-    async fn resolve_bound_directory(
+    /// Resolves the current name through the configured root and checks the requested type without following the final link.
+    async fn resolve_bound_entry(
         &self,
+        _kind: EntryKind,
         _path: &StoragePath,
     ) -> Result<Bytes, NfsProtocolFailure> {
-        Err(bound_directory_unsupported())
+        Err(bound_entry_unsupported())
     }
 
     /// Applies one mutation to the resolved FH. A retry must not look it up by name.
-    async fn apply_to_bound_directory(
+    async fn apply_to_bound_entry(
         &self,
+        _kind: EntryKind,
         _file_handle: &Bytes,
         _mutation: MetadataMutation,
         _cancel: &CancellationToken,
     ) -> Result<(), NfsProtocolFailure> {
-        Err(bound_directory_unsupported())
+        Err(bound_entry_unsupported())
     }
     fn supports_acl(&self) -> bool;
     fn acl_encoding(&self) -> Option<AclEncoding> {
@@ -134,8 +136,9 @@ impl NfsMetadataAdapter {
         Self { protocol, identity }
     }
 
-    async fn resolve_expected_directory(
+    async fn resolve_expected_entry(
         &self,
+        kind: EntryKind,
         path: &StoragePath,
         expected: EntryIdentityKey,
         cancel: &CancellationToken,
@@ -146,7 +149,7 @@ impl NfsMetadataAdapter {
             () = cancel.cancelled() => Err(NfsProtocolFailure::new(
                 FailureClass::Cancelled, Transience::Transient,
             )),
-            result = self.protocol.resolve_bound_directory(path) => result,
+            result = self.protocol.resolve_bound_entry(kind, path) => result,
         }
         .map_err(failure)?;
         let identity = SourceIdentity::new(
@@ -545,20 +548,28 @@ impl Metadata for NfsMetadataAdapter {
         self.observe_entry(path, plan, entry).await
     }
 
-    fn supports_bound_directory_metadata(&self) -> bool {
-        self.protocol.supports_bound_directory_metadata()
+    fn supports_bound_metadata(&self, kind: EntryKind) -> bool {
+        self.protocol.supports_bound_metadata(kind)
     }
 
-    async fn apply_bound_directory(
+    async fn apply_bound_entry(
         &self,
+        kind: EntryKind,
         path: &StoragePath,
         expected: EntryIdentityKey,
         mutations: Vec<MetadataMutation>,
         cancel: CancellationToken,
     ) -> Result<(), MetadataBatchFailure> {
         let total = mutations.len();
+        if !self.supports_bound_metadata(kind) {
+            return Err(MetadataBatchFailure::whole_batch(
+                total,
+                0,
+                (!cancel.is_cancelled()).then(|| unsupported(path)),
+            ));
+        }
         let file_handle = self
-            .resolve_expected_directory(path, expected, &cancel)
+            .resolve_expected_entry(kind, path, expected, &cancel)
             .await
             .map_err(|error| MetadataBatchFailure::whole_batch(total, 0, Some(error)))?;
         for (index, mutation) in mutations.into_iter().enumerate() {
@@ -574,14 +585,14 @@ impl Metadata for NfsMetadataAdapter {
                 biased;
                 () = cancel.cancelled() => Err(NfsProtocolFailure::new(
                     FailureClass::Cancelled, Transience::Unknown,
-                ).with_status("NFS directory metadata cancelled in flight; write result is unconfirmed")),
-                result = self.protocol.apply_to_bound_directory(&file_handle, mutation, &cancel) => result,
+                ).with_status("NFS bound metadata cancelled in flight; write result is unconfirmed")),
+                result = self.protocol.apply_to_bound_entry(kind, &file_handle, mutation, &cancel) => result,
             };
             if let Err(error) = result {
                 return Err(MetadataBatchFailure {
                     failed_index: index,
                     completed: index,
-                    write_unconfirmed: false,
+                    write_unconfirmed: error.transience == Transience::Unknown,
                     error: Some(super::source::role_failure(
                         path,
                         Operation::Metadata,
@@ -649,7 +660,7 @@ impl Metadata for NfsMetadataAdapter {
     }
 }
 
-fn bound_directory_unsupported() -> NfsProtocolFailure {
+fn bound_entry_unsupported() -> NfsProtocolFailure {
     NfsProtocolFailure::new(FailureClass::Unsupported, Transience::Permanent)
 }
 

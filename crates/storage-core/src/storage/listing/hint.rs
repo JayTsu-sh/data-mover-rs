@@ -32,9 +32,9 @@ impl DescentHint {
         Self(Bytes::copy_from_slice(bytes))
     }
 
-    /// The hint's bytes, for the backend that made it.
+    /// The backend may slice these independently owned bytes after checking the hint.
     #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
+    pub fn as_bytes(&self) -> &Bytes {
         &self.0
     }
 }

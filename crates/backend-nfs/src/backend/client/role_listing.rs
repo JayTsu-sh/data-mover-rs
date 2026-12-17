@@ -10,7 +10,7 @@
 
 use std::ffi::OsStr;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -357,7 +357,7 @@ pub(super) async fn drain_readdirplus<S>(
 where
     S: Stream<Item = nfs_rs::Result<nfs_rs::ReaddirplusEntry>> + Unpin + Send,
 {
-    let native = PathBuf::from(directory.as_str());
+    let native = Path::new(directory.as_str());
     let owners_are_strings = owners_are_strings(version);
     loop {
         if pages.stopping() {
@@ -381,7 +381,7 @@ where
             {
                 Examined::Child => listed_child(
                     directory,
-                    &native,
+                    native,
                     name,
                     entry.attr,
                     entry.handle,

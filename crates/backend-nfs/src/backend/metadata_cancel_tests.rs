@@ -13,6 +13,7 @@ use crate::model::{BackendIdentity, BackendKind, Operation};
 #[derive(Default)]
 struct PendingProtocol {
     entered: Notify,
+    stall_times: bool,
     dropped: AtomicUsize,
     lookups: AtomicUsize,
     bound_writes: Mutex<Vec<(Bytes, MetadataMutation)>>,
@@ -37,20 +38,29 @@ impl NfsMetadataProtocol for PendingProtocol {
     async fn stat(&self, _: &StoragePath) -> Result<NfsMetadataInline, NfsProtocolFailure> {
         panic!("取消写入不能增加 stat")
     }
-    fn supports_bound_directory_metadata(&self) -> bool {
-        true
+    fn supports_bound_metadata(&self, kind: EntryKind) -> bool {
+        matches!(kind, EntryKind::Directory | EntryKind::Symlink)
     }
-    async fn resolve_bound_directory(&self, _: &StoragePath) -> Result<Bytes, NfsProtocolFailure> {
-        self.lookups.fetch_add(1, Ordering::SeqCst);
-        Ok(Bytes::from_static(b"current-directory"))
-    }
-    async fn apply_to_bound_directory(
+    async fn resolve_bound_entry(
         &self,
+        kind: EntryKind,
+        _: &StoragePath,
+    ) -> Result<Bytes, NfsProtocolFailure> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        Ok(if kind == EntryKind::Symlink {
+            Bytes::from_static(b"current-link")
+        } else {
+            Bytes::from_static(b"current-directory")
+        })
+    }
+    async fn apply_to_bound_entry(
+        &self,
+        _kind: EntryKind,
         handle: &Bytes,
         mutation: MetadataMutation,
         _: &CancellationToken,
     ) -> Result<(), NfsProtocolFailure> {
-        let stalling = matches!(mutation, MetadataMutation::Mode(0));
+        let stalling = matches!(mutation, MetadataMutation::Timestamps(_)) && self.stall_times;
         self.bound_writes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -197,7 +207,8 @@ async fn bound_directory_uses_one_fresh_resolution_and_all_writes_use_its_handle
         }),
     ];
     let result = adapter
-        .apply_bound_directory(
+        .apply_bound_entry(
+            EntryKind::Directory,
             &path,
             expected.identity_key(),
             mutations.clone(),
@@ -233,7 +244,13 @@ async fn bound_directory_rejects_replacement_before_writing_including_empty_batc
     let cancel = CancellationToken::new();
     cancel.cancel();
     let failure = adapter
-        .apply_bound_directory(&path, expected.identity_key(), Vec::new(), cancel)
+        .apply_bound_entry(
+            EntryKind::Directory,
+            &path,
+            expected.identity_key(),
+            Vec::new(),
+            cancel,
+        )
         .await
         .err()
         .ok_or("expected cancelled binding")?;
@@ -246,7 +263,8 @@ async fn bound_directory_rejects_replacement_before_writing_including_empty_batc
     for mutations in [vec![], vec![MetadataMutation::Mode(0o755)]] {
         let count = mutations.len();
         let result = adapter
-            .apply_bound_directory(
+            .apply_bound_entry(
+                EntryKind::Directory,
                 &path,
                 expected.identity_key(),
                 mutations,
@@ -273,55 +291,121 @@ async fn bound_directory_rejects_replacement_before_writing_including_empty_batc
 }
 
 #[tokio::test]
-async fn bound_directory_cancellation_reports_unknown_current_write_and_confirmed_prefix()
+async fn bound_entry_cancellation_reports_unknown_current_write_and_confirmed_prefix()
 -> Result<(), Box<dyn std::error::Error>> {
-    let protocol = Arc::new(PendingProtocol::default());
-    let backend = BackendIdentity::new(BackendKind::Nfs, "bound-cancel")?;
-    let adapter = NfsMetadataAdapter::new(protocol.clone(), backend.clone());
-    let path = StoragePath::new("dir")?;
-    let expected = SourceIdentity::new(
-        backend,
-        IdentityStrength::StableWithinBackend,
-        b"current-directory",
-    )?;
-    let cancel = CancellationToken::new();
-    let request = adapter.apply_bound_directory(
-        &path,
-        expected.identity_key(),
-        vec![
-            MetadataMutation::Mode(0o755),
-            MetadataMutation::Mode(0),
-            MetadataMutation::Mode(0o700),
-        ],
-        cancel.clone(),
-    );
-    tokio::pin!(request);
-    tokio::select! {
-        result = &mut request => panic!("请求未等待协议: {result:?}"),
-        () = protocol.entered.notified() => {}
-    }
-    cancel.cancel();
-    let failure = timeout(Duration::from_millis(200), &mut request)
-        .await?
-        .err()
-        .ok_or("expected cancelled write")?;
-    assert_eq!(failure.completed, 1);
-    assert_eq!(failure.failed_index, 1);
-    assert!(
-        matches!(&failure.error, Some(StorageRoleFailure::Entry(error))
+    for (kind, handle) in [
+        (EntryKind::Symlink, b"current-link".as_slice()),
+        (EntryKind::Directory, b"current-directory".as_slice()),
+    ] {
+        let protocol = Arc::new(PendingProtocol {
+            stall_times: true,
+            ..Default::default()
+        });
+        let backend = BackendIdentity::new(BackendKind::Nfs, "bound-cancel")?;
+        let adapter = NfsMetadataAdapter::new(protocol.clone(), backend.clone());
+        let path = StoragePath::new("dir")?;
+        let expected = SourceIdentity::new(backend, IdentityStrength::StableWithinBackend, handle)?;
+        let cancel = CancellationToken::new();
+        let owner = MetadataMutation::NumericOwnership(OwnershipMode {
+            uid: 1,
+            gid: 2,
+            mode: 0o755,
+        });
+        let request = adapter.apply_bound_entry(
+            kind,
+            &path,
+            expected.identity_key(),
+            vec![
+                owner.clone(),
+                MetadataMutation::Timestamps(TimestampMetadata {
+                    accessed: None,
+                    modified: Some(timestamp(1).ok_or("time")?),
+                    created: None,
+                }),
+                owner,
+            ],
+            cancel.clone(),
+        );
+        tokio::pin!(request);
+        tokio::select! {
+            result = &mut request => panic!("请求未等待协议: {result:?}"),
+            () = protocol.entered.notified() => {}
+        }
+        cancel.cancel();
+        let failure = timeout(Duration::from_millis(200), &mut request)
+            .await?
+            .err()
+            .ok_or("expected cancelled write")?;
+        assert_eq!(failure.completed, 1);
+        assert!(failure.write_unconfirmed);
+        assert_eq!(failure.failed_index, 1);
+        assert!(
+            matches!(&failure.error, Some(StorageRoleFailure::Entry(error))
         if error.class() == FailureClass::Cancelled && error.transience() == Transience::Unknown
             && error.diagnostic().contains("unconfirmed")),
-        "{failure:?}"
-    );
-    assert_eq!(protocol.lookups.load(Ordering::SeqCst), 1);
-    assert_eq!(protocol.dropped.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        protocol
-            .bound_writes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len(),
-        2
-    );
+            "{failure:?}"
+        );
+        assert_eq!(protocol.lookups.load(Ordering::SeqCst), 1);
+        assert_eq!(protocol.dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            protocol
+                .bound_writes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            2
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bound_symlink_checks_identity_and_never_reopens_by_name()
+-> Result<(), Box<dyn std::error::Error>> {
+    let protocol = Arc::new(PendingProtocol::default());
+    let backend = BackendIdentity::new(BackendKind::Nfs, "bound-link")?;
+    let adapter = NfsMetadataAdapter::new(protocol.clone(), backend.clone());
+    assert!(adapter.supports_bound_metadata(EntryKind::Symlink));
+    assert!(!adapter.supports_bound_metadata(EntryKind::File));
+    let path = StoragePath::new("parent/link")?;
+    let identity =
+        |fh: &[u8]| SourceIdentity::new(backend.clone(), IdentityStrength::StableWithinBackend, fh);
+    let mutation = MetadataMutation::Timestamps(TimestampMetadata {
+        accessed: None,
+        modified: Some(timestamp(1).ok_or("time")?),
+        created: None,
+    });
+    for mutations in [vec![], vec![mutation.clone()]] {
+        let failure = adapter
+            .apply_bound_entry(
+                EntryKind::Symlink,
+                &path,
+                identity(b"replaced-link")?.identity_key(),
+                mutations,
+                CancellationToken::new(),
+            )
+            .await
+            .err()
+            .ok_or("expected conflict")?;
+        assert!(
+            matches!(failure.error, Some(StorageRoleFailure::Entry(e)) if e.class() == FailureClass::Conflict)
+        );
+    }
+    let result = adapter
+        .apply_bound_entry(
+            EntryKind::Symlink,
+            &path,
+            identity(b"current-link")?.identity_key(),
+            vec![mutation.clone()],
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(protocol.lookups.load(Ordering::SeqCst), 3);
+    let writes = protocol
+        .bound_writes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(&*writes, &[(Bytes::from_static(b"current-link"), mutation)]);
     Ok(())
 }

@@ -136,6 +136,13 @@ impl Resume {
         self.periodic.is_some()
     }
 
+    /// 仅预判是否需要在块尾暂停。交付成功后才由 `claim_due` 推进下次截止时间。
+    pub(super) fn is_due(&self) -> bool {
+        self.periodic.as_ref().is_some_and(|periodic| {
+            periodic.clock.now_ms() >= periodic.due_ms.load(Ordering::Acquire)
+        })
+    }
+
     /// Whether a checkpoint is due now, claiming it: `true` for exactly one caller per period.
     pub(super) fn claim_due(&self) -> bool {
         let Some(periodic) = &self.periodic else {

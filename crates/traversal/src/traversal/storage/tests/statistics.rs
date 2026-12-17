@@ -337,3 +337,37 @@ async fn directory_statistics_opt_in_preserves_raw_totals_and_default_stream() {
     assert_eq!(after.filtered, 2);
     assert_eq!(after.internal_hidden, 6);
 }
+
+struct EmptyPage(u32);
+
+#[async_trait]
+impl Namespace for EmptyPage {
+    fn list(&self, request: ListRequest) -> ListingStream {
+        ListingStream::from_pages(
+            request.path,
+            [Ok(ListingPage::new(Vec::new(), Vec::new(), self.0))],
+        )
+    }
+}
+
+#[tokio::test]
+async fn unordered_empty_page_only_needs_terminal_statistics() {
+    for hidden in [0, 1] {
+        let source =
+            StorageTraversalSource::with_roles(Arc::new(EmptyPage(hidden)), Arc::new(FakeMetadata));
+        let items = collect(
+            &source,
+            request(CancellationToken::new())
+                .order(TraversalOrder::Unordered)
+                .directory_statistics(true),
+        )
+        .await;
+        let stats = snapshots(&items);
+        assert_eq!(stats.len(), if hidden == 0 { 1 } else { 2 });
+        assert!(stats[0].pass_start);
+        assert_eq!(stats[0].revision, 1);
+        let last = stats.last().unwrap();
+        assert_eq!(last.outcome, Some(ListingOutcome::Complete));
+        assert_eq!(last.scanned.total(), 0);
+    }
+}
