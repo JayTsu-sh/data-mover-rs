@@ -22,6 +22,7 @@ pub mod discovery;
 pub mod durability;
 #[doc(hidden)]
 pub mod endpoint;
+pub use endpoint::{PathLimits, PathLimitsError};
 mod factory;
 mod handle;
 pub mod listing;
