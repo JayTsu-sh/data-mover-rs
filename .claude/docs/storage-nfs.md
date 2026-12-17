@@ -414,3 +414,13 @@ LDAP/NIS 的 SVM 会让普通用户都走名字形式，拷过去就全是 nobod
 ### 根目录观察与持久性
 
 现有 Namespace::stat 接受空 StoragePath 所表示的绑定根；persist_observed 仅对根目录放开路径准入，并保留当前身份、ctime／mtime、属性和前后 fresh 前缀复核。根文件、根删除和根创建仍被拒绝，不新增公开函数或类型。真实 v3／v4.1 根元数据回归覆盖 mode 的闪断、持续断连、静默超时、取消、丢确认，以及 owner／time 取消和 v4.1 ACL 写入／读回取消，共 16 例。显式恢复后由服务端独立核验子文件及请求属性，取消返回小于 1 秒；未据此声称整个迁移已有统一 3 秒预算。
+
+## 已有软链接的绑定写入
+
+NFSv3、v4.0 和 v4.1 通过现有 `Metadata::apply_bound_entry` 支持目录与软链接。
+写入前从绑定根重新查找名称，核验类型和 FH 身份。软链接只允许时间与数字属主、属组，
+`NumericOwnership` 携带的 mode 不发送，单独的 mode、ACL、xattr 和创建时间均拒绝。
+所有修改使用同一个 FH，失效时不按名称重新绑定。权限、身份映射及时间精度受服务端约束。
+在途取消或结果未知会保留已确认前缀并标记 `write_unconfirmed`，调用方须复核原名、原值和属性。
+独占测试导出可用 `LAB_NFS_DIRECT_URL` 运行 `nfs_mkdir_contract` 中的
+`real_nfs_bound_symlink_preserves_referent_and_refuses_replacement`，需要数字 chown 权限。

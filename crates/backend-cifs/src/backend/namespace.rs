@@ -7,8 +7,8 @@ use futures::stream::BoxStream;
 use super::listing::{produce, read_whole};
 use super::metadata::{CifsInlineMetadata, timestamp};
 use super::source::{
-    CifsSourceFacts, classify, descriptor_from_facts, entry_failure, is_directory_not_empty,
-    is_not_found, smb_attributes_to_mode,
+    CifsSourceFacts, classify, classify_namespace, descriptor_from_facts, entry_failure,
+    is_directory_not_empty, is_not_found, smb_attributes_to_mode,
 };
 use crate::model::{
     BackendIdentity, EntryKind, FailureClass, Operation, StoragePath, SymlinkTarget,
@@ -148,14 +148,15 @@ impl CifsNamespace {
             Ok(()) => return Ok(()),
             Err(error) => error,
         };
-        let refused = classify(path, Operation::Namespace, &error);
-        if !is_directory_not_empty(&error) {
+        let not_empty = is_directory_not_empty(&error);
+        let refused = classify_namespace(path, error);
+        if !not_empty {
             return Err(refused);
         }
-        let blame = |error: &smb_domain::Error| classify(path, Operation::Namespace, error);
+        let blame = |error| classify_namespace(path, error);
         let children = read_whole(self.protocol.as_ref(), path)
             .await
-            .map_err(|error| blame(&error))?;
+            .map_err(blame)?;
         if !children.iter().all(|listed| {
             listed.as_ref().is_ok_and(|(child, inline)| {
                 is_artifact_path(child.as_str()) && !inline.reparse_point
@@ -166,20 +167,17 @@ impl CifsNamespace {
         let Some(removals) = self
             .artifact_removals(children.into_iter().flatten().collect())
             .await
-            .map_err(|error| blame(&error))?
+            .map_err(blame)?
         else {
             return Err(refused);
         };
         for artifact in removals {
             match self.protocol.remove(&artifact).await {
-                Err(error) if !is_not_found(&error) => return Err(blame(&error)),
+                Err(error) if !is_not_found(&error) => return Err(blame(error)),
                 _ => {}
             }
         }
-        self.protocol
-            .remove(path)
-            .await
-            .map_err(|error| blame(&error))
+        self.protocol.remove(path).await.map_err(blame)
     }
 
     /// Every artifact to remove, children before their directory; `None` when a reparse point
@@ -276,7 +274,7 @@ impl Namespace for CifsNamespace {
         self.protocol
             .create_directory(path)
             .await
-            .map_err(|error| classify(path, Operation::Namespace, &error))
+            .map_err(|error| classify_namespace(path, error))
     }
 
     async fn delete(&self, path: &StoragePath) -> Result<(), StorageRoleFailure> {
@@ -289,7 +287,7 @@ impl Namespace for CifsNamespace {
         self.protocol
             .rename_entry(from, to)
             .await
-            .map_err(|error| classify(from, Operation::Namespace, &error))
+            .map_err(|error| classify_namespace(from, error))
     }
 
     /// Name semantics stay unknown until the volume's `FILE_CASE_SENSITIVE_SEARCH` attribute is

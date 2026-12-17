@@ -5,7 +5,7 @@ use std::fmt;
 use tokio_util::sync::CancellationToken;
 
 use crate::model::{
-    AclEncoding, EntryIdentityKey, FailureClass, MappedOwnership, MetadataObservations,
+    AclEncoding, EntryIdentityKey, EntryKind, FailureClass, MappedOwnership, MetadataObservations,
     OwnershipMode, SourceVersion, StoragePath, TimePrecision, Transience,
 };
 use crate::storage::{
@@ -667,7 +667,7 @@ impl BatchApplicationTarget<'_> {
                 expected,
             } => {
                 target
-                    .apply_bound_directory(path, *expected, mutations, cancel)
+                    .apply_bound_entry(EntryKind::Directory, path, *expected, mutations, cancel)
                     .await
             }
         }

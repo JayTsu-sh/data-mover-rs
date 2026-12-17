@@ -66,7 +66,7 @@ pub(super) async fn create(
 }
 
 #[cfg(unix)]
-fn timestamp(
+pub(in crate::backend) fn timestamp(
     value: Option<crate::model::StorageTimestamp>,
 ) -> std::io::Result<rustix::fs::Timespec> {
     match value {

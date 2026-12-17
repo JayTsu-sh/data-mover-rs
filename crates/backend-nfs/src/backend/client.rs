@@ -22,7 +22,7 @@ use tracing::{debug, error, info, trace, warn};
 use url::form_urlencoded;
 
 use crate::error::StorageError;
-use crate::model::{AclEncoding, FailureClass, Transience};
+use crate::model::{AclEncoding, BackendSessionFailure, FailureClass, Operation, Transience};
 use crate::storage::backends::nfs::common::{
     NfsFactsError, NfsFactsProvider, NfsFailureCode, NfsInstanceFacts, NfsRetryAction,
     NfsRetryPolicy,
@@ -32,7 +32,7 @@ use crate::storage::backends::nfs::namespace::{
 };
 use crate::storage::backends::nfs::protocol::{classify_error, classify_mutation_error};
 use crate::storage::backends::nfs::source::{
-    NfsProtocolFailure, NfsReadCursor, NfsSourceObservation, NfsSourceProtocol,
+    NfsProtocolFailure, NfsReadCursor, NfsSourceObservation, NfsSourceProtocol, diagnostic,
 };
 use crate::storage::backends::nfs::staged::{NfsStageFile, NfsStagedProtocol};
 use crate::storage::endpoint::{NfsPathEncoding, PATH_COMPONENT_ENCODING, decode_nfs_prefix};
@@ -222,14 +222,6 @@ fn get_or_assign_server_id(nfs_url: &str) -> u64 {
 /// NFS STALE handle 重试上限。并发 mkdir/create 时 file handle 可能短暂失效，
 /// 单次重试不足以覆盖高并发场景，故允许最多 3 次重试。
 const MAX_STALE_RETRIES: u8 = 3;
-
-/// mount 阶段针对 portmapper 端口冲突的总尝试次数（含首次）。
-/// Windows 上 nfs-rs 绑定特权端口（<1024）失败后，端口进入 `TIME_WAIT`（默认 240 秒）。
-/// nfs-rs 内部已有 200 次端口重试；此处为极端端口耗尽场景的外层兜底。
-const MAX_MOUNT_PORT_ATTEMPTS: u32 = 3;
-
-/// mount 内层重试的初始等待时间（毫秒），指数退避：1s、2s
-const MOUNT_PORT_RETRY_INITIAL_MS: u64 = 1000;
 
 /// `检测"目标不存在"错误（NFS3ERR_NOENT` / `NFS4ERR_NOENT` / `MNT3ERR_NOENT` / Io `NotFound`）。
 ///
@@ -1485,60 +1477,22 @@ impl NFSStorage {
         url: &str,
         block_size: Option<u64>,
         concurrency: Option<TransferConcurrency>,
-    ) -> Result<(Self, String)> {
+    ) -> std::result::Result<(Self, String), Box<dyn Error + Send + Sync>> {
         let (nfs_url, root_dir, path_encoding) = Self::parse_nfs_url(url)?;
-        info!(
-            "Mounting NFS at: {:?} with root dir: {:?}",
-            nfs_url, root_dir
-        );
-
-        // portmapper 端口冲突重试：Windows 上 nfs-rs 绑定特权端口 (<1024) 时，
-        // 先前失败的连接会使端口进入 TIME_WAIT，导致后续 WSAEADDRINUSE (os error 10048)。
-        // NfsError::Rpc 包装 portmapper 返回的字符串消息；
-        // 等待后重试让 OS 有机会分配不同的可用端口。
-        let mount = {
-            let mut last_err: Option<nfs_rs::NfsError> = None;
-            let mut result = None;
-            for attempt in 0..MAX_MOUNT_PORT_ATTEMPTS {
-                match nfs_rs::parse_url_and_mount(&nfs_url).await {
-                    Ok(m) => {
-                        result = Some(m);
-                        break;
-                    }
-                    Err(e) => {
-                        let is_portmapper_conflict =
-                            matches!(&e, NfsError::Rpc(msg) if msg.contains("portmapper"));
-                        if is_portmapper_conflict && attempt + 1 < MAX_MOUNT_PORT_ATTEMPTS {
-                            let delay_ms = MOUNT_PORT_RETRY_INITIAL_MS * (1u64 << attempt);
-                            warn!(
-                                "NFS portmapper 端口冲突 (attempt {}/{}), {}ms 后重试: {}",
-                                attempt + 1,
-                                MAX_MOUNT_PORT_ATTEMPTS,
-                                delay_ms,
-                                e
-                            );
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                            last_err = Some(e);
-                        } else {
-                            // 非端口冲突错误（或最后一次重试）：直接失败
-                            let msg = format!("Failed to mount NFS at {nfs_url}: {e}");
-                            error!("{msg}");
-                            return Err(StorageError::OperationError(msg));
-                        }
-                    }
-                }
-            }
-            if let Some(m) = result {
-                m
-            } else {
-                let msg = format!(
-                    "Failed to mount NFS at {nfs_url} after {MAX_MOUNT_PORT_ATTEMPTS} retries: {}",
-                    last_err.map_or_else(|| "unknown error".to_string(), |e| e.to_string())
-                );
-                error!("{msg}");
-                return Err(StorageError::OperationError(msg));
-            }
-        };
+        // nfs-rs already tries alternate privileged ports on bind collisions.
+        // Keep the original failure for the caller's connection recovery policy.
+        let mount = nfs_rs::parse_url_and_mount(&nfs_url)
+            .await
+            .map_err(|error| {
+                let failure = classify_error(error);
+                BackendSessionFailure::new(
+                    Operation::Connect,
+                    failure.class,
+                    failure.transience,
+                    diagnostic(format_args!("NFS mount failed"), &failure),
+                )
+                .unwrap_or_else(|_| unreachable!("bounded, NUL-free mount diagnostic"))
+            })?;
 
         let mount_fh = mount.getfh().await;
         let rsize = u64::from(mount.get_max_read_size());
@@ -2129,7 +2083,7 @@ pub async fn create_nfs_role_storage(
     block_size: Option<u64>,
     ensure_dir: bool,
     concurrency: Option<TransferConcurrency>,
-) -> Result<crate::storage::Storage> {
+) -> std::result::Result<crate::storage::Storage, Box<dyn Error + Send + Sync>> {
     // The canonical endpoint (ADR-0006), derived before mounting so a bad URL fails fast.
     let identity = crate::storage::endpoint::nfs(url)
         .map_err(|error| StorageError::UrlParseError(error.to_string()))?;
@@ -2137,7 +2091,7 @@ pub async fn create_nfs_role_storage(
     let storage = storage.attach_root(root_dir, ensure_dir).await?;
     let path_encoding = storage.path_encoding;
     crate::storage::backends::nfs::connect(Arc::new(storage), identity, path_encoding)
-        .map_err(|error| StorageError::ConfigError(error.to_string()))
+        .map_err(|error| StorageError::ConfigError(error.to_string()).into())
 }
 
 impl Drop for NFSStorage {

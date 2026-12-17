@@ -6,8 +6,8 @@ use tokio_util::sync::CancellationToken;
 use super::version::version_unsupported;
 use super::{MetadataBatchFailure, StorageRoleFailure};
 use crate::model::{
-    AclMetadata, EntryIdentityKey, EntryOperationFailure, ExtendedAttribute, FailureClass,
-    MappedOwnership, MetadataCapabilities, MetadataFamily, MetadataObservation,
+    AclMetadata, EntryIdentityKey, EntryKind, EntryOperationFailure, ExtendedAttribute,
+    FailureClass, MappedOwnership, MetadataCapabilities, MetadataFamily, MetadataObservation,
     MetadataObservations, ObjectTag, ObservationMode, ObservationPlan, ObservationSupport,
     Operation, OwnershipMode, SourceIdentity, SourceVersion, StoragePath, TimestampMetadata,
     Transience,
@@ -156,21 +156,23 @@ pub trait Metadata: Send + Sync {
         cancel: CancellationToken,
     ) -> Result<(), StorageRoleFailure>;
 
-    /// Whether the backend can verify stable directory identity and hold that object while writing.
+    /// Whether the backend can verify stable entry identity for this kind and hold that object while writing.
     /// This describes the identity guarantee; individual metadata families can still be refused.
-    fn supports_bound_directory_metadata(&self) -> bool {
+    fn supports_bound_metadata(&self, _kind: EntryKind) -> bool {
         false
     }
 
-    /// Applies mutations in order to the current directory identified by `expected`.
+    /// Applies mutations in order to the current entry identified by `kind` and `expected`.
+    /// Symlink mutations must operate on the link itself, never its referent.
     ///
     /// Resolve the current name, check stable identity, and apply every mutation through the
     /// verified object reference. An empty batch still verifies identity. A mismatch is a
     /// whole-batch Conflict before any writes. An unavailable guarantee is a whole-batch
     /// Unsupported. A retry must preserve the binding and must not replay an uncertain write.
     /// The caller verifies the current name separately after application.
-    async fn apply_bound_directory(
+    async fn apply_bound_entry(
         &self,
+        _kind: EntryKind,
         path: &StoragePath,
         _expected: EntryIdentityKey,
         mutations: Vec<MetadataMutation>,
@@ -185,7 +187,7 @@ pub trait Metadata: Send + Sync {
                     Operation::Metadata,
                     FailureClass::Unsupported,
                     Transience::Permanent,
-                    "identity-bound directory metadata is unsupported",
+                    "identity-bound entry metadata is unsupported",
                 )
                 .unwrap_or_else(|_| unreachable!("static metadata diagnostic")),
             ))

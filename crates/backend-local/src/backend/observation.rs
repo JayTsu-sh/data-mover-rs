@@ -32,7 +32,7 @@ use crate::storage::{
 };
 
 #[cfg(unix)]
-mod bound_directory;
+mod bound_entry;
 
 #[path = "observation_capabilities.rs"]
 mod capabilities;
@@ -517,19 +517,27 @@ impl MetadataRole for LocalObservationAdapter {
     }
 
     #[cfg(unix)]
-    fn supports_bound_directory_metadata(&self) -> bool {
-        true
+    fn supports_bound_metadata(&self, kind: EntryKind) -> bool {
+        kind == EntryKind::Directory || (cfg!(target_os = "linux") && kind == EntryKind::Symlink)
     }
 
     #[cfg(unix)]
-    async fn apply_bound_directory(
+    async fn apply_bound_entry(
         &self,
+        kind: EntryKind,
         path: &StoragePath,
         expected: EntryIdentityKey,
         mutations: Vec<MetadataMutation>,
         cancel: CancellationToken,
     ) -> Result<(), MetadataBatchFailure> {
-        bound_directory::apply(self, path, expected, mutations, cancel).await
+        if !self.supports_bound_metadata(kind) {
+            return Err(MetadataBatchFailure::whole_batch(
+                mutations.len(),
+                0,
+                (!cancel.is_cancelled()).then(|| metadata_failure(path, FailureClass::Unsupported)),
+            ));
+        }
+        bound_entry::apply(self, kind, path, expected, mutations, cancel).await
     }
 }
 

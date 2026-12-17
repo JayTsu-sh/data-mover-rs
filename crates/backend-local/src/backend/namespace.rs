@@ -25,6 +25,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use blake3::Hasher;
+#[cfg(target_os = "linux")]
+use cap_std::fs::File as CapFile;
 use cap_std::fs::{Dir, Metadata};
 use cap_std::io_lifetimes::AsFilelike as _;
 #[cfg(unix)]
@@ -608,6 +610,26 @@ fn root_binding_failure(
     io_failure(path, operation, error)
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn open_metadata_link(
+    root: &Dir,
+    path: &StoragePath,
+) -> Result<CapFile, StorageRoleFailure> {
+    let relative = checked(path, Operation::Metadata, false)?;
+    in_parent(root, &relative, |parent, leaf| {
+        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        Ok(CapFile::from_std(
+            openat(parent, leaf, flags, Mode::empty())?.into(),
+        ))
+    })
+    .map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+            entry_failure(path, Operation::Metadata, FailureClass::Conflict)
+        }
+        _ => io_failure(path, Operation::Metadata, &error),
+    })
+}
+
 /// Opens the directory object for descriptor-based metadata writes without following links.
 #[cfg(unix)]
 pub(super) fn open_metadata_directory(
@@ -859,6 +881,8 @@ mod listing;
 #[cfg(test)]
 mod streaming_tests;
 mod symlink;
+#[cfg(target_os = "linux")]
+pub(super) use symlink::timestamp as link_timestamp;
 #[cfg(test)]
 mod tests;
 

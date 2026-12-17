@@ -280,24 +280,32 @@ impl Output {
         Ok(())
     }
 
-    /// Emits every settled slot that is next in sequence, as one batch.
+    /// 只在需要交付完整块时截断批次。返回值表示还有已就绪的后缀要继续发送。
     pub(super) async fn flush(
         &mut self,
         runtime: &Runtime<'_>,
-    ) -> Result<(), TraversalTerminalFailure> {
+        pause_between_blocks: impl Fn() -> bool,
+    ) -> Result<bool, TraversalTerminalFailure> {
         if self.cut {
-            return Ok(());
+            return Ok(false);
         }
         let mut batch = Vec::with_capacity(self.ready.len());
         while let Some(settled) = self.ready.pop_front() {
+            let closes = matches!(settled, Settled::BlockEnd { .. });
             let items = self.release(settled, runtime, &mut batch);
             // Counted as passed as it joins the batch, so the ready queue keeps starting at
             // `next` even when cancellation wins the send and ends the flush.
             self.next += 1;
             items.push_into(&mut batch);
+            // 目录结束统计与 DirectoryListed 必须在同一侧，不能在二者之间暂停。
+            if closes && !self.ready.is_empty() && pause_between_blocks() {
+                // 后缀仍在就绪队列里，避免每个在途前缀都占用整个窗口的容量。
+                batch.shrink_to_fit();
+                break;
+            }
         }
         let Some(last) = batch.last() else {
-            return Ok(());
+            return Ok(false);
         };
         let closes = matches!(last, TraversalItem::DirectoryListed(_))
             || matches!(last, TraversalItem::DirectoryStatistics(stats) if stats.outcome.is_some());
@@ -307,7 +315,7 @@ impl Output {
             self.delivered = self.next;
             self.between_blocks = closes;
         }
-        Ok(())
+        Ok(!self.cut && !self.ready.is_empty())
     }
 
     fn release(
@@ -334,7 +342,7 @@ impl Output {
                     .statistics
                     .get_or_insert_with(|| DirectoryAccumulator::new(path.clone()));
                 counts.page(statistics);
-                Tallied::One(counts.snapshot(&path, None, false))
+                Tallied::One(counts.snapshot(&path))
             }
             Settled::BlockEnd { path, facts } => {
                 let outcome = self.listing.unwrap_or(ListingOutcome::Complete);
@@ -342,7 +350,7 @@ impl Output {
                     self.statistics
                         .take()
                         .unwrap_or_else(|| DirectoryAccumulator::new(path.clone()))
-                        .snapshot(&path, Some(outcome), facts.vanished_listing)
+                        .finish(&path, outcome, facts.vanished_listing)
                 });
                 batch.push(self.close_block(path, facts));
                 snapshot.map_or(Tallied::Nothing, Tallied::One)

@@ -1,4 +1,4 @@
-//! Applies metadata through the verified directory handle.
+//! Applies metadata through the verified entry handle.
 use std::{io, sync::Arc};
 
 use tokio_util::sync::CancellationToken;
@@ -8,11 +8,15 @@ use super::{
     LocalObservationAdapter, classify_io, local_session_failure, metadata_failure,
     metadata_failure_with_transience, source_identity,
 };
-use crate::model::{EntryIdentityKey, FailureClass, Operation, StoragePath, Transience};
+use crate::model::{EntryIdentityKey, EntryKind, FailureClass, Operation, StoragePath, Transience};
 use crate::storage::{MetadataBatchFailure, MetadataMutation, StorageRoleFailure};
+
+#[cfg(target_os = "linux")]
+mod bound_link;
 
 pub(super) async fn apply(
     adapter: &LocalObservationAdapter,
+    kind: EntryKind,
     path: &StoragePath,
     expected: EntryIdentityKey,
     mutations: Vec<MetadataMutation>,
@@ -31,6 +35,18 @@ pub(super) async fn apply(
         if cancel.is_cancelled() {
             return Err(whole(None));
         }
+        #[cfg(target_os = "linux")]
+        if kind == EntryKind::Symlink {
+            return bound_link::apply(
+                &root,
+                &identity,
+                &destination,
+                expected,
+                &mutations,
+                &cancel,
+            );
+        }
+        debug_assert_eq!(kind, EntryKind::Directory);
         let directory =
             open_metadata_directory(&root, &destination, root_anchor.as_deref(), &cancel)
                 .map_err(|error| whole(Some(error)))?;

@@ -63,7 +63,11 @@ fn classify_failure(error: &NfsError) -> NfsProtocolFailure {
         value if value.is_not_found() => (FailureClass::NotFound, Transience::Permanent),
         // A read-only export refuses every mutation the same way whatever the entry's mode: the
         // taxonomy has no read-only class, and the refusal is as permanent as `ACCES`.
-        nfs_rs::NfsError::Nfs3(
+        // RFC 1813 §5.2.1 defines separate MOUNT statuses.
+        NfsError::Mount(
+            nfs_rs::Nfs3MountErrorCode::MNT3ERR_PERM | nfs_rs::Nfs3MountErrorCode::MNT3ERR_ACCES,
+        )
+        | nfs_rs::NfsError::Nfs3(
             nfs_rs::Nfs3ErrorCode::NFS3ERR_ACCES
             | nfs_rs::Nfs3ErrorCode::NFS3ERR_PERM
             | nfs_rs::Nfs3ErrorCode::NFS3ERR_ROFS,
@@ -179,6 +183,7 @@ fn refused_by_state(error: &nfs_rs::NfsError) -> Option<(FailureClass, Transienc
 /// puts around it. Transport and client-side failures have none.
 fn with_server_status(failure: NfsProtocolFailure, error: &nfs_rs::NfsError) -> NfsProtocolFailure {
     match error {
+        NfsError::Mount(code) => failure.with_status(code),
         nfs_rs::NfsError::Nfs3(code) => failure.with_status(code),
         nfs_rs::NfsError::Nfs4(code) => failure.with_status(code),
         nfs_rs::NfsError::OperationOutcome(outcome) => with_server_status(failure, &outcome.source),
@@ -197,6 +202,24 @@ mod tests {
 
     use super::super::source::role_failure;
     use super::*;
+
+    #[test]
+    fn mount_refusal_is_permanent_and_keeps_the_server_status() {
+        use nfs_rs::Nfs3MountErrorCode::{MNT3ERR_ACCES, MNT3ERR_PERM};
+
+        for (code, name) in [
+            (MNT3ERR_PERM, "MNT3ERR_PERM"),
+            (MNT3ERR_ACCES, "MNT3ERR_ACCES"),
+        ] {
+            let failure = classify_error(NfsError::Mount(code));
+            assert_eq!(failure.class, FailureClass::PermissionDenied);
+            assert_eq!(failure.transience, Transience::Permanent);
+            assert!(
+                matches!(failure.cause.as_deref(), Some(NfsError::Mount(original)) if format!("{original:?}") == name)
+            );
+            assert!(failure.status.as_deref().is_some_and(|s| s.contains(name)));
+        }
+    }
 
     #[test]
     fn retry_guidance_is_not_network_evidence_for_malformed_replies() {
