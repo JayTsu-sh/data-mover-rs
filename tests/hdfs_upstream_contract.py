@@ -15,11 +15,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_DEPENDENCY = {
     "git": "https://github.com/kimahriman/hdfs-native",
-    "branch": "master",
+    "rev": "8c6e841af4d5c94c7e247c37bb665f574937d12a",
 }
 LOCK_SOURCE = re.compile(
-    re.escape(f"git+{EXPECTED_DEPENDENCY['git']}?branch={EXPECTED_DEPENDENCY['branch']}#")
-    + r"([0-9a-f]{40})"
+    re.escape(f"git+{EXPECTED_DEPENDENCY['git']}?rev={EXPECTED_DEPENDENCY['rev']}#")
+    + f"({EXPECTED_DEPENDENCY['rev']})"
 )
 
 
@@ -32,6 +32,9 @@ def resolved_commit(lock_data: bytes) -> str:
     match = LOCK_SOURCE.fullmatch(source)
     if match is None:
         raise ValueError("unexpected hdfs-native lock source or resolved commit")
+    foundations = [p for p in lock["package"] if p["name"] == "hadoop-native"]
+    if len(foundations) != 1 or foundations[0].get("source") != source:
+        raise ValueError("hadoop-native must use the same verified revision as hdfs-native")
     return match.group(1)
 
 
@@ -42,7 +45,7 @@ def validate_manifest() -> None:
         dependency = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["dependencies"]["hdfs-native"]
     if dependency != EXPECTED_DEPENDENCY:
         raise ValueError(
-            "hdfs-native must track the official master branch with a locked commit"
+            "hdfs-native must pin the verified commit from the official master branch"
         )
 
 

@@ -2313,7 +2313,7 @@ dependencies = [
 [[package]]
 name = "hadoop-native"
 version = "0.2.0"
-source = "git+https://github.com/kimahriman/hdfs-native?branch=master#8c6e841af4d5c94c7e247c37bb665f574937d12a"
+source = "git+https://github.com/kimahriman/hdfs-native?rev=8c6e841af4d5c94c7e247c37bb665f574937d12a#8c6e841af4d5c94c7e247c37bb665f574937d12a"
 dependencies = [
  "base64 0.23.1",
  "bumpalo",
@@ -2366,7 +2366,7 @@ checksum = "4f467dd6dccf739c208452f8014c75c18bb8301b050ad1cfb27153803edb0f51"
 [[package]]
 name = "hdfs-native"
 version = "0.16.0"
-source = "git+https://github.com/kimahriman/hdfs-native?branch=master#8c6e841af4d5c94c7e247c37bb665f574937d12a"
+source = "git+https://github.com/kimahriman/hdfs-native?rev=8c6e841af4d5c94c7e247c37bb665f574937d12a#8c6e841af4d5c94c7e247c37bb665f574937d12a"
 dependencies = [
  "aes",
  "base64 0.23.1",
