@@ -141,7 +141,7 @@ const S3_READ_TIMEOUT_ENV: &str = "S3_READ_TIMEOUT";
 const DEFAULT_S3_CONNECT_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_S3_OPERATION_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_S3_READ_TIMEOUT_SECS: u64 = 20;
-const DEFAULT_COMPLETE_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_COMPLETE_TIMEOUT: Duration = Duration::from_mins(5);
 
 fn parse_s3_timeout_secs(name: &str, value: Option<&str>, default: u64) -> u64 {
     let Some(value) = value else {

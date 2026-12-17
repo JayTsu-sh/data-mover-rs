@@ -25,18 +25,14 @@ impl S3Storage {
         let client = self.client.config();
         let timeout = client
             .timeout_config()
-            .map(TimeoutConfig::to_builder)
-            .unwrap_or_else(TimeoutConfig::builder)
+            .map_or_else(TimeoutConfig::builder, TimeoutConfig::to_builder)
             .operation_timeout(self.complete_timeout)
             .build();
         // SDK 运行时默认宽限期是 5 秒，直接使用 enabled() 构造器则会变成 20 秒。
-        let protection = client
-            .stalled_stream_protection()
-            .cloned()
-            .map(Into::into)
-            .unwrap_or_else(|| {
-                StalledStreamProtectionConfig::enabled().grace_period(Duration::from_secs(5))
-            });
+        let protection = client.stalled_stream_protection().cloned().map_or_else(
+            || StalledStreamProtectionConfig::enabled().grace_period(Duration::from_secs(5)),
+            Into::into,
+        );
         Builder::default()
             .timeout_config(timeout)
             .stalled_stream_protection(protection.download_enabled(false).build())
