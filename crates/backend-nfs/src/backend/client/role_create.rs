@@ -27,11 +27,11 @@ use bytes::Bytes;
 use nfs_rs::NfsError;
 
 use super::{
-    FType3, LookupFailure, MAX_STALE_RETRIES, NFSFileHandle, NFSStorage, backoff_server_busy,
-    classify_role_error, invalidate_path_cache, is_retryable_with_invalidation, is_server_busy,
+    FType3, LookupFailure, MAX_STALE_RETRIES, NFSStorage, backoff_server_busy, classify_role_error,
+    invalidate_path_cache, is_retryable_with_invalidation, is_server_busy,
 };
 use crate::model::{FailureClass, StoragePath, Transience};
-use crate::storage::backends::nfs::protocol::classify_error;
+use crate::storage::backends::nfs::protocol::{classify_error, classify_mutation_error};
 use crate::storage::backends::nfs::source::NfsProtocolFailure;
 
 impl NFSStorage {
@@ -67,7 +67,7 @@ impl NFSStorage {
         &self,
         path: &Path,
         mode: Option<u32>,
-    ) -> Result<Option<NFSFileHandle>, NfsProtocolFailure> {
+    ) -> Result<Option<nfs_rs::OpenFile>, NfsProtocolFailure> {
         let components = Self::collect_components(path).map_err(classify_role_error)?;
         let Some((name, parents)) = components.split_last() else {
             return Err(NfsProtocolFailure::new(
@@ -84,8 +84,7 @@ impl NFSStorage {
             name,
             mode,
         };
-        let created = create_exclusive(&calls).await?;
-        Ok(created.map(|handle| NFSFileHandle::new(handle, path.to_path_buf())))
+        create_exclusive(&calls).await
     }
 }
 
@@ -229,14 +228,16 @@ trait FileCalls: Sync {
     /// The parent directory's handle, through the handle cache.
     async fn parent(&self) -> Result<Bytes, NfsProtocolFailure>;
     /// Exclusive CREATE of the file's name; the new file's handle.
-    async fn create(&self, parent: Bytes) -> Result<Bytes, NfsError>;
+    async fn create(&self, parent: Bytes) -> Result<nfs_rs::OpenFile, NfsError>;
     /// Refreshes the root handle and forgets the cached handles along the file's path.
     async fn forget(&self) -> Result<(), NfsProtocolFailure>;
     /// Waits before asking a busy server again.
     async fn back_off(&self, attempt: u8);
 }
 
-async fn create_exclusive(calls: &dyn FileCalls) -> Result<Option<Bytes>, NfsProtocolFailure> {
+async fn create_exclusive(
+    calls: &dyn FileCalls,
+) -> Result<Option<nfs_rs::OpenFile>, NfsProtocolFailure> {
     calls.create_parents().await?;
     let mut attempt = 0;
     let mut forgotten = false;
@@ -265,7 +266,7 @@ async fn create_exclusive(calls: &dyn FileCalls) -> Result<Option<Bytes>, NfsPro
                 forgotten = true;
             }
             Err(error) if retry_left && is_server_busy(&error) => calls.back_off(attempt).await,
-            Err(error) => return Err(classify_error(error)),
+            Err(error) => return Err(classify_mutation_error(error)),
         }
         attempt += 1;
     }
@@ -295,13 +296,13 @@ impl FileCalls for MountFile<'_> {
         Ok(self.storage.role_lookup_fh(&self.parent).await?.fh)
     }
 
-    async fn create(&self, parent: Bytes) -> Result<Bytes, NfsError> {
+    async fn create(&self, parent: Bytes) -> Result<nfs_rs::OpenFile, NfsError> {
         let object = self
             .storage
             .mount
-            .create(parent, &self.storage.encode_name(self.name)?, self.mode)
+            .create_new(parent, &self.storage.encode_name(self.name)?, self.mode)
             .await?;
-        Ok(object.fh)
+        Ok(object)
     }
 
     async fn forget(&self) -> Result<(), NfsProtocolFailure> {

@@ -691,6 +691,9 @@ impl NfsNamespaceProtocol for NFSStorage {
 }
 
 struct NfsRoleStageFile {
+    // NFSv4.0 can have multiple OPEN owners for one handle. Move the exact
+    // owner into the winning close task, including when Drop wins.
+    created: std::sync::Mutex<Option<nfs_rs::OpenFile>>,
     storage: NFSStorage,
     handle: NFSFileHandle,
     // 关闭也持有写锁，并在释放锁前保留首次关闭的结果，供并发和后续调用读取。
@@ -747,6 +750,7 @@ impl NfsRoleStageFile {
         Self {
             storage,
             handle,
+            created: std::sync::Mutex::default(),
             deferred_gate: Arc::default(),
             deferred_writes: tokio::sync::Mutex::new(Vec::new()),
             closed: std::sync::atomic::AtomicBool::new(false),
@@ -847,21 +851,29 @@ impl NfsRoleStageFile {
         };
         // 标记和交接之间没有挂起点。交接前取消由 Drop 收尾，交接后由唯一的关闭任务收尾。
         self.closed.store(true, Ordering::SeqCst);
+        let created = self.take_created();
         if self.storage.version() == NFSVersion::NFSv3 {
             // NFSv3 无 OPEN 状态，SDK CLOSE 不会等待 RPC。
-            let result = checkpoint.and(self.storage.role_close(&self.handle).await);
+            let result = checkpoint.and(self.storage.role_close(&self.handle, created).await);
             *gate = Some(result.clone());
             return result;
         }
         let storage = self.storage.clone();
         let handle = self.handle.clone();
         tokio::spawn(async move {
-            let result = checkpoint.and(storage.role_close(&handle).await);
+            let result = checkpoint.and(storage.role_close(&handle, created).await);
             *gate = Some(result.clone());
             result
         })
         .await
         .unwrap_or_else(|_| Self::unknown_close())
+    }
+
+    fn take_created(&self) -> Option<nfs_rs::OpenFile> {
+        self.created
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     fn unknown_close() -> NfsStageCloseResult {
@@ -909,11 +921,12 @@ impl Drop for NfsRoleStageFile {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        let created = self.take_created();
         let handle = self.handle.clone();
         let storage = self.storage.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let _ = storage.close(&handle).await;
+                let _ = storage.role_close(&handle, created).await;
             });
         }
     }
@@ -1056,17 +1069,17 @@ impl NfsStagedProtocol for NFSStorage {
     ) -> std::result::Result<(Box<dyn NfsStageFile>, Bytes), NfsProtocolFailure> {
         let native = Path::new(path.as_str());
         // Data and checkpoint creation select their own mode before writing any bytes.
-        let Some(handle) = self.role_create_file_exclusive(native, Some(mode)).await? else {
+        let Some(opened) = self.role_create_file_exclusive(native, Some(mode)).await? else {
             return Err(NfsProtocolFailure::new(
                 crate::model::FailureClass::Conflict,
                 crate::model::Transience::Permanent,
             ));
         };
-        let identity = handle.inner.fh.clone();
-        Ok((
-            Box::new(NfsRoleStageFile::new(self.clone(), handle)),
-            identity,
-        ))
+        let identity = opened.object.fh.clone();
+        let handle = NFSFileHandle::new(identity.clone(), native.to_path_buf());
+        let mut file = NfsRoleStageFile::new(self.clone(), handle);
+        file.created = std::sync::Mutex::new(Some(opened));
+        Ok((Box::new(file), identity))
     }
 
     async fn open_read(
@@ -1371,11 +1384,13 @@ impl NFSStorage {
     async fn role_close(
         &self,
         file: &NFSFileHandle,
+        created: Option<nfs_rs::OpenFile>,
     ) -> std::result::Result<(), NfsProtocolFailure> {
-        self.mount
-            .close(file.inner.fh.clone())
-            .await
-            .map_err(crate::storage::backends::nfs::protocol::classify_error)
+        match created {
+            Some(opened) => self.mount.close_stateful(opened).await,
+            None => self.mount.close(file.inner.fh.clone()).await,
+        }
+        .map_err(crate::storage::backends::nfs::protocol::classify_error)
     }
 
     pub fn instance_facts(&self) -> Result<NfsInstanceFacts> {
