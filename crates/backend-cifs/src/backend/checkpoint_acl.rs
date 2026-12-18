@@ -9,9 +9,12 @@
 
 use super::{
     at_destination,
-    metadata::{CifsMetadataProtocol, CifsMetadataWriter, MetadataWriteFailure},
+    metadata::{CifsMetadataProtocol, CifsMetadataWriter},
 };
-use super::{source::classify, staged::CifsStagedDestination};
+use super::{
+    source::classify,
+    staged::{CifsStagedDestination, StageMetadataFailure},
+};
 use crate::model::{Operation, StoragePath};
 use crate::storage::artifacts::ArtifactKind;
 use crate::storage::{MetadataMutation, PreparedStage, StorageRoleFailure};
@@ -39,20 +42,21 @@ pub(super) async fn before_payload_acl(
     metadata: &dyn CifsMetadataWriter,
     mutation: &MetadataMutation,
     cancel: tokio_util::sync::CancellationToken,
-) -> Result<(), MetadataWriteFailure> {
+) -> Result<(), StageMetadataFailure> {
     let _guard = stage.checkpoint_guard().await;
     at_destination::before_publication(adapter, stage)
         .await
-        .map_err(MetadataWriteFailure::Refused)?;
+        .map_err(StageMetadataFailure::CheckpointFence)?;
     let pointer = at_destination::artifact_path(
         stage.final_destination().path(),
         ArtifactKind::Pointer,
         false,
     )
-    .map_err(MetadataWriteFailure::Refused)?;
+    .map_err(StageMetadataFailure::CheckpointFence)?;
     metadata
         .apply_checked(&pointer, mutation.clone(), cancel)
-        .await
+        .await?;
+    Ok(())
 }
 
 pub(super) async fn refresh(
