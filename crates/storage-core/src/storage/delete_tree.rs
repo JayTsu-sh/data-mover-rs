@@ -14,7 +14,7 @@
 //! - A failed directory read keeps that directory's children. S3 opts into bounded page-by-page
 //!   deletion instead: earlier page deletions remain successful if a later listing page fails.
 //! - Cancellation stops new work but awaits the deletes already in flight, so no backend handle
-//!   is abandoned mid-operation.
+//!   is abandoned mid-operation. Independent session and runtime failures take precedence.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
@@ -194,23 +194,24 @@ async fn run(
         },
     };
     let result = driver.run().await;
-    let terminal = if driver.request.cancel.is_cancelled() || driver.cancelled {
-        Ok(DeleteTreeOutcome::Cancelled)
-    } else {
-        result.map(|()| DeleteTreeOutcome::Completed(driver.completion))
-    };
+    // An error during listing or directory dispatch can leave sibling deletes
+    // in flight. Wait for them even on failure, preserving the first error.
+    let drained = driver.drain().await;
+    let terminal = result.and(drained).map(|()| {
+        if driver.request.cancel.is_cancelled() || driver.cancelled {
+            DeleteTreeOutcome::Cancelled
+        } else {
+            DeleteTreeOutcome::Completed(driver.completion)
+        }
+    });
     drop(driver.items);
     let _ = completion.send(terminal);
 }
 
 impl Driver {
     async fn run(&mut self) -> Result<(), DeleteTreeTerminalFailure> {
-        let listing = self.list_and_delete_entries().await;
-        // Always drain in-flight deletes, even after cancellation or a listing failure, so no
-        // backend operation is abandoned between open and close.
-        let drained = self.drain().await;
-        listing?;
-        drained?;
+        self.list_and_delete_entries().await?;
+        self.drain().await?;
         if self.request.cancel.is_cancelled() || self.cancelled {
             return Ok(());
         }
@@ -307,13 +308,21 @@ impl Driver {
         }
     }
 
+    async fn wait_for_delete_slot(&mut self) -> Result<bool, DeleteTreeTerminalFailure> {
+        while self.tasks.len() >= self.request.max_inflight_operations.get() {
+            self.settle_one().await?;
+        }
+        // Settling can observe backend cancellation or block on progress delivery.
+        Ok(!self.request.cancel.is_cancelled() && !self.cancelled)
+    }
+
     async fn spawn_delete(
         &mut self,
         path: StoragePath,
         kind: EntryKind,
     ) -> Result<(), DeleteTreeTerminalFailure> {
-        while self.tasks.len() >= self.request.max_inflight_operations.get() {
-            self.settle_one().await?;
+        if !self.wait_for_delete_slot().await? {
+            return Ok(());
         }
         let namespace = Arc::clone(&self.namespace);
         self.tasks.spawn(async move {
@@ -327,10 +336,7 @@ impl Driver {
         &mut self,
         entries: Vec<(StoragePath, EntryKind)>,
     ) -> Result<(), DeleteTreeTerminalFailure> {
-        while self.tasks.len() >= self.request.max_inflight_operations.get() {
-            self.settle_one().await?;
-        }
-        if self.request.cancel.is_cancelled() || self.cancelled {
+        if !self.wait_for_delete_slot().await? {
             return Ok(());
         }
         let namespace = Arc::clone(&self.namespace);
@@ -491,7 +497,12 @@ impl Driver {
         tokio::select! {
             biased;
             () = self.request.cancel.cancelled() => Ok(()),
-            result = self.items.send(item) => result.map_err(|_| DeleteTreeTerminalFailure::Internal),
+            // next_item can close the receiver between polling cancellation and sending.
+            result = self.items.send(item) => match result {
+                Ok(()) => Ok(()),
+                Err(_) if self.request.cancel.is_cancelled() => Ok(()),
+                Err(_) => Err(DeleteTreeTerminalFailure::Internal),
+            },
         }
     }
 }
