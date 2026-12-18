@@ -320,3 +320,38 @@ async fn blocks_are_contiguous_and_descended_by_name_for_a_caller_outside_the_cr
     assert_eq!(runs[0], runs[1]);
     Ok(())
 }
+
+#[tokio::test]
+async fn delete_tree_cancellation_under_backpressure_keeps_the_next_directory() -> Result {
+    let temp = tempfile::tempdir()?;
+    let tree = temp.path().join("tree");
+    for child in ["a", "b", "c"] {
+        std::fs::create_dir_all(tree.join(child))?;
+    }
+    let storage = connect(temp.path()).await?;
+    let cancel = CancellationToken::new();
+    let mut session = delete_tree(
+        &storage,
+        DeleteTreeRequest {
+            root: path("tree")?,
+            delete_root: true,
+            max_inflight_operations: nonzero(1)?,
+            max_buffered_items: nonzero(1)?,
+            cancel: cancel.clone(),
+        },
+    )?;
+    // The first completion fills the buffer. The second cannot be delivered
+    // until we read progress or cancel, so the third sibling must stay put.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while tree.read_dir()?.count() > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        std::io::Result::Ok(())
+    })
+    .await??;
+    cancel.cancel();
+    assert!(session.next_item().await.is_none());
+    assert_eq!(session.finish().await?, DeleteTreeOutcome::Cancelled);
+    assert_eq!(tree.read_dir()?.count(), 1);
+    Ok(())
+}

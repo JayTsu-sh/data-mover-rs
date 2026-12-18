@@ -12,8 +12,8 @@ use crate::storage::{ListingPage, ListingStream, SourceDescriptor};
 struct MemoryTree {
     entries: Mutex<BTreeMap<String, EntryKind>>,
     deletes: Mutex<Vec<String>>,
-    /// Paths whose Delete fails with the given class.
-    failing: BTreeMap<String, FailureClass>,
+    /// Failures returned by Delete.
+    failing: BTreeMap<String, StorageRoleFailure>,
     /// Paths that vanish before Delete (server answers `NotFound`).
     vanished: Vec<String>,
     list_failure: Option<String>,
@@ -142,15 +142,17 @@ impl Namespace for MemoryTree {
     }
 
     async fn delete(&self, path: &StoragePath) -> Result<(), StorageRoleFailure> {
-        if let Some(token) = &self.block_deletes {
+        if let Some(token) = &self.block_deletes
+            && !self.failing.contains_key(path.as_str())
+        {
             token.cancelled().await;
         }
         self.deletes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(path.as_str().to_owned());
-        if let Some(class) = self.failing.get(path.as_str()) {
-            return Err(failure(path, *class));
+        if let Some(error) = self.failing.get(path.as_str()) {
+            return Err(error.clone());
         }
         let mut entries = self
             .entries
@@ -271,9 +273,10 @@ async fn keeps_the_root_when_not_requested_and_never_deletes_the_backend_root() 
 #[tokio::test]
 async fn a_failed_entry_keeps_its_ancestors_and_reports_each_once() {
     let mut namespace = tree();
+    let path = StoragePath::new("top/sub/deep/c.bin").unwrap_or_else(|error| panic!("{error}"));
     namespace.failing.insert(
-        "top/sub/deep/c.bin".to_owned(),
-        FailureClass::PermissionDenied,
+        path.as_str().to_owned(),
+        failure(&path, FailureClass::PermissionDenied),
     );
     let namespace = Arc::new(namespace);
     let (items, outcome) = collect(delete_tree_with_namespace(
@@ -488,4 +491,66 @@ async fn midway_listing_failure_preserves_children_unless_paged_deletion_was_ena
         assert!(namespace.remaining().contains(&"top".to_owned()));
         assert!(!namespace.deletes().contains(&"top".to_owned()));
     }
+}
+
+#[tokio::test]
+async fn cancelled_delete_does_not_mask_an_inflight_session_failure() {
+    let mut namespace = MemoryTree::new(&[
+        ("top", EntryKind::Directory),
+        ("top/a", EntryKind::File),
+        ("top/b", EntryKind::File),
+    ]);
+    let path = StoragePath::new("top/a").unwrap_or_else(|error| panic!("{error}"));
+    namespace
+        .failing
+        .insert("top/a".into(), failure(&path, FailureClass::Cancelled));
+    let error = delete_session_failure();
+    namespace
+        .failing
+        .insert("top/b".into(), StorageRoleFailure::Session(error.clone()));
+    let (items, outcome) = collect(delete_tree_with_namespace(
+        Arc::new(namespace),
+        request("top", true),
+    ))
+    .await;
+    assert!(items.is_empty());
+    assert_eq!(outcome, Err(DeleteTreeTerminalFailure::Session(error)));
+}
+
+fn delete_session_failure() -> BackendSessionFailure {
+    BackendSessionFailure::new(
+        Operation::Namespace,
+        FailureClass::Connectivity,
+        Transience::Transient,
+        "connection lost during delete",
+    )
+    .unwrap_or_else(|error| panic!("{error}"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn directory_session_failure_awaits_inflight_sibling_and_stops_dispatch() {
+    let mut namespace = MemoryTree::new(&[
+        ("top", EntryKind::Directory),
+        ("top/a", EntryKind::Directory),
+        ("top/b", EntryKind::Directory),
+        ("top/c", EntryKind::Directory),
+    ]);
+    let error = delete_session_failure();
+    namespace
+        .failing
+        .insert("top/a".into(), StorageRoleFailure::Session(error.clone()));
+    let gate = CancellationToken::new();
+    namespace.block_deletes = Some(gate.clone());
+    let namespace = Arc::new(namespace);
+    let session = delete_tree_with_namespace(
+        Arc::clone(&namespace) as Arc<dyn Namespace>,
+        request("top", true),
+    );
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        gate.cancel();
+    });
+    let (_, outcome) = collect(session).await;
+    assert_eq!(outcome, Err(DeleteTreeTerminalFailure::Session(error)));
+    assert_eq!(namespace.remaining(), ["top", "top/a", "top/c"]);
 }
