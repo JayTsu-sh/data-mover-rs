@@ -289,9 +289,14 @@ impl FileCalls for File {
         next(&self.parent).map(|()| Bytes::from_static(b"parent"))
     }
 
-    async fn create(&self, _parent: Bytes) -> Result<Bytes, NfsError> {
+    async fn create(&self, _parent: Bytes) -> Result<nfs_rs::OpenFile, NfsError> {
         record(&self.calls, "create".to_owned());
-        next(&self.create).map(|()| Bytes::from_static(b"file"))
+        next(&self.create).map(|()| {
+            nfs_rs::OpenFile::from_object(nfs_rs::ObjRes {
+                fh: Bytes::from_static(b"file"),
+                attr: None,
+            })
+        })
     }
 
     async fn forget(&self) -> Result<(), NfsProtocolFailure> {
