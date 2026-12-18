@@ -822,3 +822,32 @@ fn only_a_last_part_that_ends_at_the_source_size_may_be_short() {
 
 #[path = "versioning_tests.rs"]
 mod versioning;
+
+#[tokio::test]
+async fn cancel_during_complete_reports_unknown_publication() -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    let data = payload(PART + 1);
+    let (destination, stage) = written_stage(&protocol, &data).await?;
+    let cancel = CancellationToken::new();
+    let held = protocol.complete_failure.lock().await;
+    let request = PublishRequest {
+        expected_size: data.len() as u64,
+        expected_blake3: None,
+        cancel: cancel.clone(),
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(destination.publish(&stage, request), async {
+            protocol.completing.notified().await;
+            cancel.cancel();
+        })
+    })
+    .await?;
+    let failure = result.err().ok_or("cancelled completion published")?;
+    assert!(failure.final_destination_changed);
+    assert_eq!(class(&failure.error), Some(FailureClass::Cancelled));
+    drop(held);
+    destination.discard(stage).await?;
+    assert!(uploads(&protocol).await?.is_empty());
+    assert!(pointer(&protocol).await.is_none());
+    Ok(())
+}

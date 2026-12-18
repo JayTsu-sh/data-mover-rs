@@ -33,6 +33,7 @@ const DIRECT_MARKER: &str = "\u{1}direct";
 
 /// A multipart `Direct` write to the final key.
 pub(super) struct DirectUpload {
+    cancel: CancellationToken,
     part_size: usize,
     /// The source's size, when known: a different byte count is never completed, since a
     /// `Direct` completion replaces the final object irreversibly.
@@ -150,7 +151,7 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
         } else if let Some(size) = self.streamed_size(&path, request.source.size) {
             self.prepare_streaming(request, size, true).await?
         } else {
-            self.direct_upload_stage(request)?
+            self.direct_upload_stage(request, cancel)?
         };
         stage.set_direct(true);
         stage.set_durable_publication(false);
@@ -161,6 +162,7 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
     fn direct_upload_stage(
         &self,
         request: PrepareRequest,
+        cancel: &CancellationToken,
     ) -> Result<PreparedStage, StorageRoleFailure> {
         let path = request.final_destination.path();
         limits::refuse_multipart(self.protocol.bucket_capabilities(), path)?;
@@ -177,6 +179,7 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
         )
         .disable_recovery();
         stage.set_backend_state(Some(Arc::new(DirectUpload {
+            cancel: cancel.clone(),
             part_size,
             expected_size,
             state: Mutex::new(DirectState::default()),
@@ -284,9 +287,15 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
                 "the S3 Direct input differs from the source's size",
             ));
         }
-        let facts = self
-            .complete_direct(path, upload, upload_id, &sent, size)
-            .await?;
+        // write 没有单独的取消参数。取消后沿用失败清理，未确认的写入不能授权删除目标。
+        if upload.cancel.is_cancelled() {
+            return Err(cancelled(path, Operation::Write));
+        }
+        let facts = tokio::select! {
+            biased;
+            result = self.complete_direct(path, upload, upload_id, &sent, size) => result?,
+            () = upload.cancel.cancelled() => return Err(cancelled(path, Operation::Write)),
+        };
         let mut upload_state = upload.lock();
         upload_state.open = None;
         upload_state.written = Some((size, facts));

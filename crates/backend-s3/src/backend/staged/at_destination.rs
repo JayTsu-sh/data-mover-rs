@@ -571,9 +571,15 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
         let Fence::Ours { pointer } = self.fence(upload).await.map_err(unchanged)? else {
             return Err(unchanged(taken_over(path, Operation::Publish)));
         };
-        let facts = self
-            .complete_final_upload(path, upload, &parts, md5_etags, request.expected_size)
-            .await?;
+        // fence 也可能等待网络。发送前取消可确认未变，发送后取消则不能排除已提交。
+        if request.cancel.is_cancelled() {
+            return Err(unchanged(cancelled(path, Operation::Publish)));
+        }
+        let facts = tokio::select! {
+            biased;
+            result = self.complete_final_upload(path, upload, &parts, md5_etags, request.expected_size) => result?,
+            () = request.cancel.cancelled() => return Err(changed(cancelled(path, Operation::Publish))),
+        };
         upload.lock().published = Some(facts.clone());
         self.finish_published(path, upload, tags, pointer && !stage.checkpoint_enabled())
             .await?;

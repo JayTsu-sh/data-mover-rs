@@ -260,7 +260,12 @@ MinIO 2023 不支持条件创建，对新 key 也回 404 NoSuchKey → 映射成
 - `S3Protocol::upload_part` 每段带 `Content-MD5`（不符 → `BadDigest`，条目 `Corruption` / Transient）；
   `complete_multipart` 返回 `S3WriteFacts`（对象 `ETag` + 规范化后的 versionId）；`list_uploads(key)` 只返回
   **恰好这个 key** 上进行中的 upload id（按前缀列再过滤 `Key == key`：MinIO 只按精确 key 列，AWS / Ceph /
-  StorageGRID 按前缀列）。实现在 `src/storage/backends/s3/client/role_protocol/multipart.rs`。
+  StorageGRID 按前缀列）。实现在 `crates/backend-s3/src/backend/client/role_protocol/multipart.rs`。
+  网关可能先回 HTTP 200，合并分片期间不发正文。仅 Complete 关闭下载停滞保护，默认总时限 300 秒，
+  普通请求仍为 30 秒。显式正整数 `S3_OPERATION_TIMEOUT` 同时覆盖两者。连接、首字节超时与上传保护不变。
+  SDK 解析最终 XML，200 内嵌错误仍按失败处理，不自动重发。Direct 在 write、暂存模式在 publish
+  等待 Complete 时可取消，取消不能证明未提交。未确认的写入不授予删除最终对象的权限。
+  慢合并会延长请求、分片清单和并发槽位的占用，未增加并发或整文件缓冲。
 - `composite_etag(part_etags)`（`protocol.rs`）：`"<各段二进制 MD5 拼接后的 MD5>-<段数>"`；任一段 `ETag`
   不是带引号的 32 位 hex MD5（SSE-KMS 等）→ `None`，不做检查。
 - `InvalidPart` / `InvalidPartOrder` → 条目 `Conflict` / Permanent；`EntityTooSmall` → 条目 `Corruption` / Permanent。

@@ -102,6 +102,7 @@ mod tests {
             bucket_name: "bucket".into(),
             prefix: None,
             client: aws_sdk_s3::Client::from_conf(config),
+            complete_timeout: crate::backend::client::DEFAULT_COMPLETE_TIMEOUT,
             single_attempt_client: std::sync::OnceLock::new(),
             http_client_capture: crate::backend::client::qos_client::HttpClientCapture::default(),
             is_bucket_versioned: false,
