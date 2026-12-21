@@ -16,14 +16,16 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     DEFAULT_TRANSFER_CONCURRENCY, NFSFileHandle, NFSStorage, NfsRoleStageFile, NfsStageFile,
-    StorageConfig,
+    NfsStagedProtocol, StorageConfig,
 };
-use crate::model::FailureClass;
+use crate::model::{FailureClass, StoragePath, Transience};
 use crate::storage::endpoint::NfsPathEncoding;
 
 #[derive(Debug, Default)]
 struct CloseObserver {
     calls: AtomicUsize,
+    creates: AtomicUsize,
+    stateful: AtomicUsize,
     started: CancellationToken,
     release: CancellationToken,
     finished: CancellationToken,
@@ -56,6 +58,28 @@ macro_rules! close_mount {
 
             async fn umount(&self) -> NfsResult<()> {
                 Ok(())
+            }
+
+            async fn create_new(&self, parent: Bytes, name: &[u8], mode: Option<u32>) -> NfsResult<nfs_rs::OpenFile> {
+                assert_eq!(parent.as_ref(), b"root");
+                assert_eq!(mode,Some(0o600));
+                self.0.creates.fetch_add(1,Ordering::Relaxed);
+                match name {
+                    b"collision" => Err(NfsError::Nfs4(Nfs4ErrorCode::NFS4ERR_EXIST)),
+                    b"lost" => Err(NfsError::OperationOutcome(Box::new(nfs_rs::OperationOutcomeError::new(
+                        nfs_rs::OperationOutcome::Uncertain,
+                        nfs_rs::OperationClass::ReplaySensitive,
+                        nfs_rs::RecoveryAction::VerifyThenResume,
+                        nfs_rs::RequestContext { operation: "create_guarded".into(), protocol: self.version(),request_id:None },
+                        NfsError::Io(std::io::ErrorKind::ConnectionReset.into()),
+                    )))),
+                    _ => Ok(nfs_rs::OpenFile::from_object(ObjRes {fh:Bytes::from_static(b"file"),attr:None})),
+                }
+            }
+
+            async fn close_stateful(&self, file: nfs_rs::OpenFile) -> NfsResult<()> {
+                self.0.stateful.fetch_add(1,Ordering::Relaxed);
+                self.close(file.object.fh).await
             }
 
             async fn close(&self, fh: Bytes) -> NfsResult<()> {
@@ -112,7 +136,7 @@ close_mount! {
     async fn exports(&self) -> NfsResult<Vec<ExportEntry>>;
 }
 
-fn staged_file(refuse: bool) -> (NfsRoleStageFile, Arc<CloseObserver>) {
+fn stage_storage(refuse: bool) -> (NFSStorage, Arc<CloseObserver>) {
     let observer = Arc::new(CloseObserver {
         refuse,
         ..CloseObserver::default()
@@ -132,6 +156,11 @@ fn staged_file(refuse: bool) -> (NfsRoleStageFile, Arc<CloseObserver>) {
         server_id: 0,
         cache_root_fh: Bytes::new(),
     };
+    (storage, observer)
+}
+
+fn staged_file(refuse: bool) -> (NfsRoleStageFile, Arc<CloseObserver>) {
+    let (storage, observer) = stage_storage(refuse);
     let handle = NFSFileHandle::new(Bytes::from_static(b"file"), PathBuf::from("file"));
     (NfsRoleStageFile::new(storage, handle), observer)
 }
@@ -212,4 +241,36 @@ async fn concurrent_stage_close_waits_for_the_original_sdk_outcome() {
     }
     drop(file);
     assert_eq!(observer.calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn staged_creation_requires_fresh_ownership_before_close()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (storage, observer) = stage_storage(false);
+    observer.release.cancel();
+    for (name, class, transience) in [
+        ("collision", FailureClass::Conflict, Transience::Permanent),
+        ("lost", FailureClass::Connectivity, Transience::Unknown),
+    ] {
+        let failure = storage
+            .create_empty_open(&StoragePath::new(name)?, 0o600)
+            .await
+            .err()
+            .ok_or("unexpected stage ownership")?;
+        assert_eq!((failure.class, failure.transience), (class, transience));
+    }
+    assert_eq!(observer.calls.load(Ordering::Relaxed), 0);
+    let (stage, _) = storage
+        .create_empty_open(&StoragePath::new("new")?, 0o600)
+        .await
+        .map_err(|_| "new stage refused")?;
+    stage
+        .close_uncommitted()
+        .await
+        .map_err(|_| "close refused")?;
+    drop(stage);
+    assert_eq!(observer.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(observer.stateful.load(Ordering::Relaxed), 1);
+    assert_eq!(observer.creates.load(Ordering::Relaxed), 3);
+    Ok(())
 }
