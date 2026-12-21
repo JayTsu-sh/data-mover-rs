@@ -170,6 +170,7 @@ async fn decide_pending(
         }
     };
     let hint = deferred
+        .as_ref()
         .and_then(|deferred| deferred.ticket)
         .and_then(|ticket| pending.iter().position(|(known, _)| *known == ticket))
         .map(|at| pending.swap_remove(at).1);
@@ -199,7 +200,7 @@ async fn decide_pending(
             return Ok(None);
         }
     }
-    let resolved = match resolve(shared, result, deferred) {
+    let resolved = match resolve(shared, result, deferred.as_ref()) {
         Ok(resolved) => resolved,
         Err(error) => {
             observations.extend(error.observations);

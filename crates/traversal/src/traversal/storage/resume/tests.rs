@@ -13,6 +13,7 @@ fn work(path: &str, child_depth: usize) -> DirectoryWork {
         child_depth,
         filter_children: false,
         hint: None,
+        origin: None,
     }
 }
 

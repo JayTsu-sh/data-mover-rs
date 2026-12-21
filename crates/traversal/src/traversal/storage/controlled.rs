@@ -16,6 +16,10 @@ use crate::model::{BackendIdentity, EntryKind, EntrySnapshot, FailureClass};
 use crate::storage::{ListRequest, ListingStream, StorageRoleFailure};
 use crate::traversal::channel::{self, ItemSender};
 use crate::traversal::consumer::ConsumerState;
+use crate::traversal::recovery::{
+    controlled_connection::Connection,
+    controlled_listing::{ControlledListing, DirectoryOrigin},
+};
 use crate::traversal::{
     BlockCounts, Resumable, ScanTotals, TraversalCompletion, TraversalConfigurationError,
     TraversalOrder, TraversalOutcome, TraversalRequest, TraversalSession, TraversalTerminalFailure,
@@ -23,9 +27,11 @@ use crate::traversal::{
 
 mod admission;
 mod arena;
+pub(super) mod diagnostics;
 mod io;
 mod page;
 mod publish;
+pub(super) mod read;
 pub(super) mod resources;
 mod scheduler;
 #[cfg(test)]
@@ -46,6 +52,14 @@ type Acknowledged = (Key, Phase, Result<bool, oneshot::error::RecvError>);
 pub(super) fn start(
     source: &StorageTraversalSource,
     request: TraversalRequest,
+) -> TraversalSession {
+    start_recovering(source, request, None)
+}
+
+pub(super) fn start_recovering(
+    source: &StorageTraversalSource,
+    request: TraversalRequest,
+    recovery: Option<Connection>,
 ) -> TraversalSession {
     let refusal = if request.order != TraversalOrder::Unordered {
         Some(TraversalConfigurationError::ConsumerOrderUnsupported)
@@ -71,15 +85,16 @@ pub(super) fn start(
     let (sender, receiver) = channel::channel(source.probe.output_capacity());
     let (completion, result) = oneshot::channel();
     let (session, consumer) = TraversalSession::controlled(receiver, result, &request, 1);
-    let shared = Arc::new(Shared::new(
+    let mut shared = Shared::new(
         source.namespace.clone(),
         source.metadata.clone(),
         request,
         requirements,
         None,
         source.probe.clone(),
-    ));
-    let mut runner = Runner::new(shared, consumer, sender, source.identity.clone());
+    );
+    shared.controlled_recovery = recovery;
+    let mut runner = Runner::new(Arc::new(shared), consumer, sender, source.identity.clone());
     tokio::spawn(async move {
         let terminal = runner.run().await;
         let _ = completion.send(terminal);
@@ -88,14 +103,15 @@ pub(super) fn start(
 }
 
 /// `PolicyBoundary` closes only the selected request range, never physical EOF.
-enum Boundary {
+enum ListingState {
     Listing(ListingStream),
+    Recovering(Box<ControlledListing>),
     PolicyBoundary,
 }
 
 struct Node {
     work: DirectoryWork,
-    boundary: Boundary,
+    boundary: ListingState,
     original: Option<EntrySnapshot>,
     final_credit: Option<Charge>,
     next_page_credit: usize,
@@ -165,9 +181,29 @@ impl Runner {
     }
 
     async fn run(&mut self) -> Terminal {
-        let result = self.walk().await;
+        let result = match self.walk().await {
+            Err(TraversalTerminalFailure::ConsumerSource(error))
+                if self.consumer.stopped.is_cancelled()
+                    && error.class() == FailureClass::Cancelled =>
+            {
+                Ok(())
+            }
+            Err(TraversalTerminalFailure::Session(error))
+                if self.consumer.stopped.is_cancelled()
+                    && error.class() == FailureClass::Cancelled =>
+            {
+                Ok(())
+            }
+            other => other,
+        };
         if let Err(error) = &result {
             self.consumer.record_failure(error.clone());
+        }
+        if let Some(connection) = &self.shared.controlled_recovery {
+            // Publish only after preserving the typed terminal cause in the session.
+            if let Some(reason) = connection.publish_terminal() {
+                self.consumer.record_failure(source_failure(reason));
+            }
         }
         if result.is_err() || self.consumer.stopped.is_cancelled() {
             // Seal the registered facts before dropping outer page/output futures. Their native
@@ -192,10 +228,21 @@ impl Runner {
         let namespace = self.shared.namespace.clone();
         let path = self.shared.request.root.clone();
         let (sender, receiver) = oneshot::channel();
+        let connection = self.shared.controlled_recovery.clone();
+        let stopped = self.consumer.stopped.clone();
         tokio::spawn(async move {
-            let _ = sender.send(namespace.stat(&path, false).await);
+            let result = match connection {
+                Some(connection) => read::root_stat(&connection, &path, &stopped)
+                    .await
+                    .map(|(descriptor, generation)| (descriptor, Some(generation))),
+                None => namespace
+                    .stat(&path, false)
+                    .await
+                    .map(|descriptor| (descriptor, None)),
+            };
+            let _ = sender.send(result);
         });
-        let descriptor = tokio::select! {
+        let (descriptor, generation) = tokio::select! {
             biased;
             ()=self.consumer.stopped.cancelled()=>return Ok(()),
             result=receiver=>result.map_err(|_|TraversalTerminalFailure::Internal)?,
@@ -206,17 +253,26 @@ impl Runner {
                 super::entry_failure(&descriptor.path, FailureClass::Unsupported),
             )));
         }
-        let node = self.node(root_work(&self.shared.request), None, None)?;
+        let mut work = root_work(&self.shared.request);
+        work.origin = generation
+            .map(|generation| DirectoryOrigin::new(generation, &descriptor.source_identity));
+        let node = self.node(work, None, None)?;
         let key = self.nodes.insert(None, node, Stage::Open)?;
         self.nodes.queue(key, false);
         Ok(())
     }
 
-    fn node_bytes(work: &DirectoryWork, original: Option<&EntrySnapshot>) -> usize {
+    fn node_bytes(&self, work: &DirectoryWork, original: Option<&EntrySnapshot>) -> usize {
+        let listing = if self.shared.controlled_recovery.is_some() {
+            std::mem::size_of::<ControlledListing>()
+        } else {
+            0
+        };
         arena::storage_bytes()
             .saturating_add(resources::work_bytes(work))
             .saturating_add(work.path.as_str().len().saturating_mul(2))
             .saturating_add(original.map_or(0, |raw| raw.as_bytes().len()))
+            .saturating_add(listing)
     }
 
     fn node(
@@ -225,7 +281,7 @@ impl Runner {
         original: Option<EntrySnapshot>,
         prior: Option<Charge>,
     ) -> Result<Node, TraversalTerminalFailure> {
-        let bytes = Self::node_bytes(&work, original.as_ref());
+        let bytes = self.node_bytes(&work, original.as_ref());
         let mut charge = match prior {
             Some(charge) => charge,
             None => self.resources.reserve(0)?,
@@ -243,7 +299,7 @@ impl Runner {
             next_page_credit: std::mem::size_of::<crate::storage::ListingPage>(),
             statistics,
             charge,
-            boundary: Boundary::PolicyBoundary,
+            boundary: ListingState::PolicyBoundary,
             page: Prepared::default(),
             counts: BlockCounts::default(),
         })
@@ -267,16 +323,29 @@ impl Runner {
             .node
             .as_mut()
             .ok_or(TraversalTerminalFailure::Internal)?;
-        node.boundary = Boundary::Listing(
-            self.shared.namespace.list_for_traversal(
-                ListRequest::new(node.work.path.clone(), self.consumer.stopped.child_token())
-                    .with_descent_hint(node.work.hint.clone())
-                    .with_page_hint(self.page_hint),
+        let request = ListRequest::new(node.work.path.clone(), self.consumer.stopped.child_token())
+            .with_descent_hint(node.work.hint.clone())
+            .with_page_hint(self.page_hint);
+        let diagnostics = self
+            .shared
+            .request
+            .root_object_diagnostics_at(node.work.child_depth);
+        node.boundary = match &self.shared.controlled_recovery {
+            Some(connection) => ListingState::Recovering(Box::new(ControlledListing::new(
+                connection.clone(),
+                request,
+                diagnostics,
+                node.work
+                    .origin
+                    .clone()
+                    .ok_or(TraversalTerminalFailure::Internal)?,
+            ))),
+            None => ListingState::Listing(
                 self.shared
-                    .request
-                    .root_object_diagnostics_at(node.work.child_depth),
+                    .namespace
+                    .list_for_traversal(request, diagnostics),
             ),
-        );
+        };
         self.listings += 1;
         live.stage = Stage::Ready;
         self.nodes.queue(key, false);
@@ -304,7 +373,7 @@ impl Runner {
     }
 }
 
-fn source_failure(failure: StorageRoleFailure) -> TraversalTerminalFailure {
+pub(super) fn source_failure(failure: StorageRoleFailure) -> TraversalTerminalFailure {
     match failure {
         StorageRoleFailure::Entry(failure) => {
             TraversalTerminalFailure::ConsumerSource(Box::new(failure))
