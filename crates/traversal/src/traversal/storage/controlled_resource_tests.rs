@@ -361,7 +361,7 @@ async fn oversized_inline_and_async_observations_fail_typed_before_consumer_work
             .observation_plan
             .with_acl(ObservationMode::BestEffort);
         let (items, terminal) = acknowledge(source.traverse(request)).await;
-        assert!(items.is_empty());
+        assert_eq!(items, [] as [crate::traversal::events::TraversalItem; 0]);
         assert!(
             matches!(terminal, Err(TraversalTerminalFailure::ConsumerCompletionBudgetExceeded { limit: 8192, required }) if required > 8192),
             "{terminal:?}"

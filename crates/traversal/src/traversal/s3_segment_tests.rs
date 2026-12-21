@@ -375,7 +375,7 @@ async fn a_checkpoint_does_not_resume_across_a_versioning_change() -> TestResult
     protocol.answer_at_connect(S3VersioningAtConnect::Never);
     let (resumed, outcome) =
         run(&source(&protocol, 3)?, resumable().resume_from(last), None).await?;
-    assert!(resumed.is_empty());
+    assert_eq!(resumed, [] as [crate::traversal::events::TraversalItem; 0]);
     assert!(
         matches!(
             outcome,

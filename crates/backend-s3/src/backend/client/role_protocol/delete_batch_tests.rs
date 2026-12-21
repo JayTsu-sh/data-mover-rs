@@ -322,7 +322,7 @@ async fn default_protocol_uses_exact_selectors_and_stops_after_first_failure() {
         protocol.version_deletes(),
         vec![("key".into(), "null".into())]
     );
-    assert!(protocol.plain_deletes_of_final_keys().is_empty());
+    assert_eq!(protocol.plain_deletes_of_final_keys(), [] as [String; 0]);
 }
 
 #[tokio::test]
@@ -341,8 +341,8 @@ async fn default_protocol_validates_whole_nas_request_before_any_mutation() {
             ..
         })
     )));
-    assert!(protocol.plain_deletes_of_final_keys().is_empty());
-    assert!(protocol.version_deletes().is_empty());
+    assert_eq!(protocol.plain_deletes_of_final_keys(), [] as [String; 0]);
+    assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
 }
 
 #[test]
@@ -383,7 +383,7 @@ async fn default_mixed_key_batch_stops_before_versions_after_current_failure() {
     assert!(
         matches!(&results[1], Err(S3ProtocolFailure::Entry {diagnostic, ..}) if diagnostic.contains("not submitted"))
     );
-    assert!(protocol.version_deletes().is_empty());
+    assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
 }
 
 #[test]

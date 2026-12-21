@@ -619,7 +619,10 @@ mod tests {
         cancel.cancel();
         assert_eq!(waiting.await, Err(SourceQosCancelled));
         assert_eq!(budget.stats(), SourceQosStats::default());
-        assert!(group.take_admission_trace().await.is_empty());
+        assert_eq!(
+            group.take_admission_trace().await,
+            [] as [(tokio::time::Instant, u64); 0]
+        );
         tokio::time::advance(Duration::from_millis(2)).await;
         let started = tokio::time::Instant::now();
         assert_eq!(budget.admit_read(1, &CancellationToken::new()).await, Ok(1));

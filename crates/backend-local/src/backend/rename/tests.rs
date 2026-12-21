@@ -61,7 +61,7 @@ async fn rename_evidence_agrees_across_list_stat_observe_and_read_describe() -> 
     let (entries, failures) = listed(&namespace, &StoragePath::root())
         .await
         .map_err(|error| format!("{error:?}"))?;
-    assert!(failures.is_empty());
+    assert_eq!(failures, [] as [data_mover_model::EntryOperationFailure; 0]);
     assert_eq!(entries.len(), 1);
     let stat = namespace
         .stat(&path("file"), false)

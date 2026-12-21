@@ -69,7 +69,7 @@ async fn hash_only_pointer_does_not_promote_confirmed_writes() -> TestResult {
     stage.confirmed_write(8, 4);
     destination.persist_hash_checkpoint(&stage).await?;
     let saved = checkpoint(&protocol)?;
-    assert!(saved.ranges.is_empty());
+    assert_eq!(saved.ranges, [] as [std::ops::Range<u64>; 0]);
     assert_eq!(saved.prefix(), 0);
     assert_eq!(saved.phase, CheckpointPhase::Receiving);
     assert!(destination.release_hash_checkpoint(&stage).await.is_err());
@@ -191,7 +191,7 @@ async fn published_hash_pointer_is_retained_until_fenced_idempotent_release() ->
         );
         destination.release_hash_checkpoint(&stage).await?;
         destination.release_hash_checkpoint(&stage).await?;
-        assert!(artifacts_left(&protocol).is_empty());
+        assert_eq!(artifacts_left(&protocol), [] as [String; 0]);
         assert_eq!(file(&protocol, "dir/final.bin"), Some(b"abcdef".to_vec()));
     }
     Ok(())

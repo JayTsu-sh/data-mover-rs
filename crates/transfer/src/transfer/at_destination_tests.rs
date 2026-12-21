@@ -764,7 +764,7 @@ async fn an_after_publish_transfer_cancelled_before_publication_keeps_its_stage(
     assert!(!failure.final_destination_changed());
     assert!(failure.has_unpublished_stage());
     assert!(!destination.calls().contains(&"publish"));
-    assert!(final_bytes(&destination)?.is_empty());
+    assert_eq!(final_bytes(&destination)?, [] as [u8; 0]);
     failure.discard_stage().await?;
     Ok(())
 }

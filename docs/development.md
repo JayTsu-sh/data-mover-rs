@@ -43,7 +43,7 @@ AI 工作流程、首版格式策略及外部环境异常约束统一见 [AGENTS
 
 ## 验证
 
-- 工具链、MSRV、edition 与 lint 取当前构建配置；检查命令以 Makefile 和 [.github/workflows/ci.yml](../.github/workflows/ci.yml) 为准。
+- 工具链、MSRV、edition 与 lint 取当前构建配置；检查命令以 Makefile 和 [.github/workflows/ci.yml](../.github/workflows/ci.yml) 为准。 `make clippy` 和 `make clippy-strict` 固定使用 Rust 1.100.1 的 Clippy，构建与测试仍按 Rust 1.95 的 MSRV 验证。
 - 故障预算、错误分类与边界可用确定性测试或受控服务验证；实际 backend 行为仍须提供适用的真实环境证据，不能用 mock 成功替代链路验收。按 AGENTS.md 区分未测、跳过和不支持。
 - 修改角色／能力时核对对应行为测试，修改架构守卫时执行其自测；性能、取消、恢复与不确定写入的验证按改动范围执行。
 - 测试日志、凭据和机器配置留在仓库外或原有忽略范围。规范在 AGENTS.md 和本页维护，避免另建 AI 专属工作流或重复规则副本。

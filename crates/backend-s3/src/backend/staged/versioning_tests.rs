@@ -56,7 +56,10 @@ async fn a_lost_pointer_reply_still_deletes_the_pointer_by_version() -> TestResu
     assert_eq!(written.len(), 1);
     destination.write(&stage, chunks(&data)).await?;
     let evidence = publish_and_verify(&destination, &stage, &data).await?;
-    assert!(listed(&protocol, &pointer_key()).await?.is_empty());
+    assert_eq!(
+        listed(&protocol, &pointer_key()).await?,
+        [] as [(String, bool); 0]
+    );
     assert_eq!(
         protocol.version_deletes(),
         [(pointer_key(), written[0].0.clone())]
@@ -77,9 +80,9 @@ async fn a_discard_deletes_the_pointer_by_version() -> TestResult {
     let stage = destination.prepare_at_destination(request).await?;
     destination.write(&stage, chunks(&data)).await?;
     destination.discard(stage).await?;
-    assert!(protocol.keys_with_versions().is_empty());
-    assert!(uploads(&protocol).await?.is_empty());
-    assert!(protocol.plain_deletes_of_final_keys().is_empty());
+    assert_eq!(protocol.keys_with_versions(), [] as [String; 0]);
+    assert_eq!(uploads(&protocol).await?, [] as [String; 0]);
+    assert_eq!(protocol.plain_deletes_of_final_keys(), [] as [String; 0]);
     Ok(())
 }
 
@@ -141,7 +144,10 @@ async fn a_resume_deletes_the_pointer_version_it_replaced() -> TestResult {
     assert_ne!(taken[0].0, killed[0].0);
     destination.write(&stage, chunks(&data[2 * PART..])).await?;
     publish_and_verify(&destination, &stage, &data).await?;
-    assert!(listed(&protocol, &pointer_key()).await?.is_empty());
+    assert_eq!(
+        listed(&protocol, &pointer_key()).await?,
+        [] as [(String, bool); 0]
+    );
     assert_eq!(listed(&protocol, FINAL).await?.len(), 1);
     Ok(())
 }
@@ -200,7 +206,10 @@ async fn a_duplicated_pointer_version_does_not_come_back() -> TestResult {
     assert_eq!(listed(&protocol, &pointer_key()).await?.len(), 2);
     destination.write(&stage, chunks(&data)).await?;
     publish_and_verify(&destination, &stage, &data).await?;
-    assert!(listed(&protocol, &pointer_key()).await?.is_empty());
+    assert_eq!(
+        listed(&protocol, &pointer_key()).await?,
+        [] as [(String, bool); 0]
+    );
     for size in [3 * PART, MIB] {
         *protocol.put_stored_twice.lock().await = true;
         put_pointer(&protocol, [9; 32], record("gone")?).await?;
@@ -247,7 +256,10 @@ async fn a_resume_over_a_duplicated_pointer_leaves_none() -> TestResult {
         pointer(&protocol).await.is_none(),
         "a stale pointer came back"
     );
-    assert!(listed(&protocol, &pointer_key()).await?.is_empty());
+    assert_eq!(
+        listed(&protocol, &pointer_key()).await?,
+        [] as [(String, bool); 0]
+    );
     Ok(())
 }
 
@@ -304,7 +316,7 @@ async fn a_locked_pointer_is_hidden_behind_a_delete_marker() -> TestResult {
         .collect();
     // Discovery hid the leftover, prepare wrote ours over the marker, publication hid ours.
     assert_eq!(kept, [true, false, true, false]);
-    assert!(protocol.plain_deletes_of_final_keys().is_empty());
+    assert_eq!(protocol.plain_deletes_of_final_keys(), [] as [String; 0]);
     Ok(())
 }
 
@@ -332,7 +344,7 @@ async fn a_pointer_held_against_markers_does_not_fail_publication() -> TestResul
         ours,
         "held, no marker"
     );
-    assert!(uploads(&protocol).await?.is_empty());
+    assert_eq!(uploads(&protocol).await?, [] as [String; 0]);
 
     let stage = destination.prepare_at_destination(request()?).await?;
     assert_eq!(
@@ -348,8 +360,8 @@ async fn a_pointer_held_against_markers_does_not_fail_publication() -> TestResul
     assert_eq!(evidence.version, Some(finals[0].0.clone()));
     // Ours went by version; the held leftover is current again, and nothing else is there.
     assert_eq!(listed(&protocol, &pointer_key()).await?, ours);
-    assert!(uploads(&protocol).await?.is_empty());
-    assert!(protocol.plain_deletes_of_final_keys().is_empty());
+    assert_eq!(uploads(&protocol).await?, [] as [String; 0]);
+    assert_eq!(protocol.plain_deletes_of_final_keys(), [] as [String; 0]);
     Ok(())
 }
 
@@ -417,9 +429,9 @@ async fn a_held_leftover_pointer_fences_as_no_pointer() -> TestResult {
     );
     destination.write(&stage, chunks(&data)).await?;
     destination.discard(stage).await?;
-    assert!(uploads(&protocol).await?.is_empty());
+    assert_eq!(uploads(&protocol).await?, [] as [String; 0]);
     assert_eq!(listed(&protocol, FINAL).await?.len(), 1);
-    assert!(protocol.plain_deletes_of_final_keys().is_empty());
+    assert_eq!(protocol.plain_deletes_of_final_keys(), [] as [String; 0]);
     Ok(())
 }
 
@@ -494,7 +506,7 @@ async fn the_fake_records_plain_deletes_of_final_keys() -> TestResult {
         .delete_object(&pointer_key())
         .await
         .map_err(|failure| format!("{failure:?}"))?;
-    assert!(protocol.plain_deletes_of_final_keys().is_empty());
+    assert_eq!(protocol.plain_deletes_of_final_keys(), [] as [String; 0]);
     protocol
         .delete_object(FINAL)
         .await

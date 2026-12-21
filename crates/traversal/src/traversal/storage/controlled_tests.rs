@@ -320,7 +320,7 @@ async fn snapshot_exhaustion_is_typed_and_single_stream_slot_is_reused_after_eof
         .await
         .assert_value("controlled traversal fixture");
         if raw_budget {
-            assert!(items.is_empty());
+            assert_eq!(items, [] as [crate::traversal::events::TraversalItem; 0]);
             assert!(
                 matches!(outcome, Err(TraversalTerminalFailure::ConsumerCompletionBudgetExceeded { limit, required }) if limit == budget && required > limit)
             );
@@ -401,7 +401,7 @@ async fn already_cancelled_request_does_not_stat_root() {
     request.cancel.cancel();
 
     let (items, outcome) = acknowledge(source.traverse(request)).await;
-    assert!(items.is_empty());
+    assert_eq!(items, [] as [crate::traversal::events::TraversalItem; 0]);
     assert_eq!(outcome, Ok(TraversalOutcome::Cancelled));
     assert!(
         tokio::time::timeout(Duration::from_millis(10), namespace.stat_called.cancelled())
@@ -647,7 +647,7 @@ async fn hidden_topology_is_charged_even_without_raw_or_consumer_events() {
         .observation_plan
         .with_acl(ObservationMode::BestEffort);
     let (items, outcome) = acknowledge(source.traverse(request)).await;
-    assert!(items.is_empty());
+    assert_eq!(items, [] as [crate::traversal::events::TraversalItem; 0]);
     assert!(matches!(
         outcome,
         Err(TraversalTerminalFailure::ConsumerCompletionBudgetExceeded { .. })
@@ -656,7 +656,7 @@ async fn hidden_topology_is_charged_even_without_raw_or_consumer_events() {
         namespace.calls.lock().len() <= 2,
         "page/work payloads may exhaust the same budget before the next hidden node"
     );
-    assert!(metadata.probe_orders().0.is_empty());
+    assert_eq!(metadata.probe_orders().0, [] as [String; 0]);
     assert_eq!(
         std::fs::read(root.path().join("a/b/c/file")).assert_value("controlled traversal fixture"),
         b"retained"
@@ -712,12 +712,12 @@ async fn consumer_file_root_is_explicitly_unsupported_and_never_an_empty_success
         .observation_plan
         .with_acl(ObservationMode::BestEffort);
     let (items, outcome) = acknowledge(source.traverse(request)).await;
-    assert!(items.is_empty());
+    assert_eq!(items, [] as [crate::traversal::events::TraversalItem; 0]);
     assert!(
         matches!(outcome, Err(TraversalTerminalFailure::ConsumerSource(failure))
         if failure.path().as_str() == "file" && failure.class() == FailureClass::Unsupported)
     );
-    assert!(metadata.probe_orders().0.is_empty());
+    assert_eq!(metadata.probe_orders().0, [] as [String; 0]);
     assert_eq!(
         std::fs::read(root.path().join("file")).assert_value("controlled traversal fixture"),
         b"single file retained"

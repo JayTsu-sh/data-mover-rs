@@ -266,7 +266,7 @@ async fn keeps_the_root_when_not_requested_and_never_deletes_the_backend_root() 
     ))
     .await;
     assert!(matches!(outcome, Ok(DeleteTreeOutcome::Completed(_))));
-    assert!(namespace.remaining().is_empty());
+    assert_eq!(namespace.remaining(), [] as [String; 0]);
     assert!(!namespace.deletes().iter().any(String::is_empty));
 }
 
@@ -513,7 +513,10 @@ async fn cancelled_delete_does_not_mask_an_inflight_session_failure() {
         request("top", true),
     ))
     .await;
-    assert!(items.is_empty());
+    assert_eq!(
+        items,
+        [] as [crate::storage::delete_tree::DeleteTreeItem; 0]
+    );
     assert_eq!(outcome, Err(DeleteTreeTerminalFailure::Session(error)));
 }
 

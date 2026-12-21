@@ -52,6 +52,9 @@ jobs:
       - run: tests/lab/prepare-run.sh "$RUN_ID"
       - run: flock --wait 10800 /tmp/terrasync-lab-tests.lock cargo test --workspace --no-fail-fast
       - run: cargo build --examples
+      - name: Install Clippy toolchain (1.100.1)
+        run: rustup toolchain install 1.100.1 --profile minimal --component clippy
+
       - name: cargo clippy (all targets, deny warnings)
         run: python3 .claude/skills/quality-clippy/scripts/run.py
       - name: Rolling hdfs-native contract and real HDFS lab

@@ -136,7 +136,10 @@ async fn persisting_source_intent_does_not_promote_confirmed_writes() -> TestRes
     adapter.persist_hash_checkpoint(&stage).await?;
     let pointer = pointer(&protocol).await?;
     assert_eq!(pointer.durable_prefix, Some(0));
-    assert!(checkpoint(&pointer)?.ranges.is_empty());
+    assert_eq!(
+        checkpoint(&pointer)?.ranges,
+        [] as [std::ops::Range<u64>; 0]
+    );
     assert_eq!(*protocol.part_uploads.lock().await, 0);
     assert!(adapter.release_hash_checkpoint(&stage).await.is_err());
     adapter.discard(stage).await?;
@@ -665,7 +668,7 @@ async fn a_held_v2_root_keeps_typed_pending_cleanup_after_publication() -> TestR
         assert_eq!(pointer(&protocol).await?, held);
     }
     assert_eq!(protocol.objects.lock().await.get(KEY), Some(&data));
-    assert!(protocol.plain_deletes_of_final_keys().is_empty());
+    assert_eq!(protocol.plain_deletes_of_final_keys(), [] as [String; 0]);
     Ok(())
 }
 

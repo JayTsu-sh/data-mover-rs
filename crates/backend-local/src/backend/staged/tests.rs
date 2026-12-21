@@ -1205,7 +1205,7 @@ async fn positioned_sparse_completion_crosses_multiple_intervals_once() -> io::R
         send_positioned_then_wait_for_next_poll(&sender, &mut polled, 16, 4).await?;
         send_positioned_then_wait_for_next_poll(&sender, &mut polled, 4, 8).await?;
         assert!(!stage.recovery_enabled());
-        assert!(observed_checkpoint_prefixes(&adapter).is_empty());
+        assert_eq!(observed_checkpoint_prefixes(&adapter), [] as [u64; 0]);
         // Filling 0..4 joins 4..12. The sparse 16..20 suffix is still ineligible.
         send_positioned_then_wait_for_next_poll(&sender, &mut polled, 0, 4).await?;
         wait_for_durable_prefix(&adapter, &stage, 12).await?;

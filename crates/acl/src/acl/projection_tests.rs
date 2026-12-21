@@ -220,7 +220,10 @@ fn native_projection_is_exact_and_malformed_observations_remain_errors() {
     .unwrap();
     let result = project_acl(&native, AclEncoding::NfsV4, OWNER).unwrap();
     assert_eq!(result.candidate, Some(native));
-    assert!(result.issues.is_empty());
+    assert_eq!(
+        result.issues,
+        [] as [crate::acl::projection::AclCopyIssue; 0]
+    );
     let malformed = AclMetadata::new(AclEncoding::NfsV4, vec![1, 0]).unwrap();
     assert!(project_acl(&malformed, AclEncoding::NfsV4, OWNER).is_err());
     assert!(project_acl(&malformed, AclEncoding::Posix, OWNER).is_err());
@@ -241,7 +244,7 @@ fn explicit_fallback_acls_deny_data_for_owner_named_and_other_principals() {
         "DELETE_CHILD applies only to directories"
     );
     assert_eq!(posix.access.len(), 3);
-    assert!(posix.default.is_empty());
+    assert_eq!(posix.default, [] as [crate::acl::codec::PosixEntry; 0]);
     for uid in [OWNER.uid, 42421, 50000] {
         for member in [false, true] {
             for permissions in 1..8 {
@@ -398,11 +401,11 @@ fn posix_masked_permissions_are_reported_on_direct_and_default_projection_paths(
         let effective = encode_posix(&access_only).unwrap();
         assert!(super::super::compare_acl(&effective, candidate, OWNER, OWNER, true).unwrap());
         assert_masked_issues(&projected, &posix);
-        assert!(
+        assert_eq!(
             project_acl(&source, AclEncoding::Posix, OWNER)
                 .unwrap()
-                .issues
-                .is_empty()
+                .issues,
+            [] as [crate::acl::projection::AclCopyIssue; 0]
         );
         assert!(
             project_acl(candidate, AclEncoding::Posix, OWNER)

@@ -510,7 +510,7 @@ async fn nightly_lab_lists_exactly_one_directory() -> TestResult {
         let mut names = Vec::new();
         while let Some(page) = stream.next().await {
             let page = page?;
-            assert!(page.failures.is_empty());
+            assert_eq!(page.failures, [] as [data_mover::storage::ChildFailure; 0]);
             assert!(page.children.len() <= 1);
             names.extend(page.children.iter().map(|child| child.name().to_owned()));
         }
@@ -737,7 +737,7 @@ async fn nightly_lab_cross_protocol_copy_and_integrity() -> TestResult {
         cancel: CancellationToken::new(),
     })
     .await?;
-    assert!(!report.differences().is_empty());
+    assert_ne!(report.differences(), []);
     second_raw.cleanup().await?;
     raw.cleanup().await
 }

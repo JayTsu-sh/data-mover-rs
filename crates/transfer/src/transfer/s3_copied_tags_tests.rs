@@ -399,12 +399,12 @@ async fn an_empty_source_tag_set_clears_old_destination_tags() -> Result {
         .await
         .map_err(|e| format!("{e:?}"))?;
     transfer(request(&protocol, TransferPolicy::Checkpointed, false)?).await?;
-    assert!(
+    assert_eq!(
         protocol
             .get_tags("file", None)
             .await
-            .map_err(|e| format!("{e:?}"))?
-            .is_empty()
+            .map_err(|e| format!("{e:?}"))?,
+        [] as [data_mover_model::ObjectTag; 0]
     );
     Ok(())
 }

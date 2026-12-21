@@ -56,7 +56,7 @@ clippy:
 	python3 .claude/skills/quality-clippy/scripts/run.py
 
 clippy-strict:
-	cargo clippy --workspace --all-targets -- -D warnings
+	cargo +1.100.1 clippy --workspace --all-targets -- -D warnings
 
 test:
 	cargo test --workspace --no-fail-fast

@@ -67,7 +67,7 @@ async fn missing_stage_recovers_both_publication_phases_and_verifies_final() -> 
             .map_err(|failure| failure.error)?;
         assert_eq!(checkpoint(&protocol)?.phase, CheckpointPhase::Published);
         second.release_hash_checkpoint(&stage).await?;
-        assert!(artifacts_left(&protocol).is_empty());
+        assert_eq!(artifacts_left(&protocol), [] as [String; 0]);
         assert_eq!(file(&protocol, "dir/final.bin"), Some(b"abcdef".to_vec()));
     }
     Ok(())

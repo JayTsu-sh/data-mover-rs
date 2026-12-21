@@ -71,7 +71,7 @@ async fn exact_marker_error_and_success_responses_preserve_non_data_facts() -> T
         assert_eq!(facts.version_id.as_deref(), Some("marker-1"));
         assert!(facts.last_modified.is_some());
         assert_eq!(facts.size, 0);
-        assert!(facts.etag.is_empty());
+        assert_eq!(facts.etag, "");
     }
     Ok(())
 }

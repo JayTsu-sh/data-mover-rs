@@ -793,7 +793,13 @@ fn copied_mode_never_synthesizes_numeric_ownership() {
             ownership != OwnershipTarget::NotApplicable
         );
         if ownership == OwnershipTarget::NotApplicable {
-            assert!(plan.mutations.is_empty());
+            assert_eq!(
+                plan.mutations,
+                [] as [(
+                    data_mover_model::MetadataFamily,
+                    data_mover_storage_core::storage::MetadataMutation
+                ); 0]
+            );
             assert_eq!(
                 plan.loss_report().losses(),
                 &[(

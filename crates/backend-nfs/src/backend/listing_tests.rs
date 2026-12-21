@@ -229,7 +229,10 @@ async fn relooking_up_is_bounded_and_other_failures_are_not_retried() -> Result 
     always.times = usize::MAX;
     fake.fault(always);
     let (pages, failure) = drain(listing(&fake, "d", CancellationToken::new())?).await;
-    assert!(pages.is_empty());
+    assert_eq!(
+        pages,
+        [] as [data_mover_storage_core::storage::ListingPage; 0]
+    );
     assert!(failure.is_some());
     assert_eq!(FakeNfs::count(&fake.forgets), usize::from(MAX_RELOOKUPS));
 
@@ -241,7 +244,10 @@ async fn relooking_up_is_bounded_and_other_failures_are_not_retried() -> Result 
         FailureClass::PermissionDenied,
     ));
     let (pages, failure) = drain(listing(&refused, "d", CancellationToken::new())?).await;
-    assert!(pages.is_empty());
+    assert_eq!(
+        pages,
+        [] as [data_mover_storage_core::storage::ListingPage; 0]
+    );
     assert!(matches!(
         failure,
         Some(StorageRoleFailure::Entry(ref failure)) if failure.class() == FailureClass::PermissionDenied
@@ -389,7 +395,10 @@ async fn cancelling_during_a_backoff_ends_the_listing_with_a_cancelled_signal() 
         cancel.cancel();
     };
     let ((pages, failure), ()) = tokio::join!(drain(stream), cancelling);
-    assert!(pages.is_empty());
+    assert_eq!(
+        pages,
+        [] as [data_mover_storage_core::storage::ListingPage; 0]
+    );
     assert!(matches!(
         failure,
         Some(StorageRoleFailure::Entry(ref failure)) if failure.class() == FailureClass::Cancelled

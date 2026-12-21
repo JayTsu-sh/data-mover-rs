@@ -231,17 +231,17 @@ async fn fixed_windows_select_real_files_and_refuse_checkpoints_from_another_win
         let first = scan(root.path(), anchored_request(order, 16 * 86_400)).await?;
         assert_completed(&first);
         assert_eq!(first.paths, ["payload"]);
-        assert!(!first.saved.is_empty());
+        assert_ne!(first.saved, [] as [(Vec<String>, Checkpoint); 0]);
         let later = scan(root.path(), anchored_request(order, 18 * 86_400)).await?;
         assert_completed(&later);
-        assert!(later.paths.is_empty());
+        assert_eq!(later.paths, [] as [String; 0]);
         for (_, checkpoint) in first.saved {
             let resumed = scan(
                 root.path(),
                 anchored_request(order, 18 * 86_400).resume_from(checkpoint),
             )
             .await?;
-            assert!(resumed.paths.is_empty());
+            assert_eq!(resumed.paths, [] as [String; 0]);
             assert_eq!(
                 resumed.outcome,
                 Err(TraversalTerminalFailure::Resume(ResumeRefusal::Mismatch))
@@ -306,14 +306,14 @@ async fn old_dsl_checkpoints_are_refused_before_their_unfiltered_frontier_is_use
         let old = scan(root.path(), legacy).await?;
         assert_completed(&old);
         assert!(old.paths.iter().any(|path| path == "k/123.txt"));
-        assert!(!old.saved.is_empty());
+        assert_ne!(old.saved, [] as [(Vec<String>, Checkpoint); 0]);
         for (_, checkpoint) in old.saved {
             let resumed = scan(
                 root.path(),
                 request(order, "path == k", Some("name == 123.txt")).resume_from(checkpoint),
             )
             .await?;
-            assert!(resumed.paths.is_empty());
+            assert_eq!(resumed.paths, [] as [String; 0]);
             assert_eq!(
                 resumed.outcome,
                 Err(TraversalTerminalFailure::Resume(ResumeRefusal::Mismatch))
@@ -342,7 +342,7 @@ async fn current_dsl_checkpoints_resume_without_losing_entries_or_bypassing_excl
         .await?;
         assert_completed(&full);
         assert_eq!(full.paths, ["k", "k/sub", "k/sub/top.txt"]);
-        assert!(!full.saved.is_empty());
+        assert_ne!(full.saved, [] as [(Vec<String>, Checkpoint); 0]);
         for (mut delivered, checkpoint) in full.saved {
             let resumed = scan(root.path(), make().resume_from(checkpoint)).await?;
             assert_completed(&resumed);

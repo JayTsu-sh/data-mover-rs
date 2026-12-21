@@ -22,7 +22,7 @@ async fn selected_native_acl_is_applied_and_passes_public_integrity() -> Result 
     )
     .await?;
     let report = outcome.metadata.ok_or("required ACL report missing")?;
-    assert!(report.skipped().is_empty());
+    assert_eq!(report.skipped(), []);
     assert!(
         report
             .outcomes()

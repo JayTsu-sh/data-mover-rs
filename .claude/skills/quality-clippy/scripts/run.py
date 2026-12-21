@@ -30,7 +30,7 @@ def run_clippy(cmd: list[str]) -> subprocess.CompletedProcess[str]:
 
 def main() -> int:
     cmd = [
-        "cargo", "clippy", "--workspace", "--all-targets", "--",
+        "cargo", "+1.100.1", "clippy", "--workspace", "--all-targets", "--",
         "-D", "warnings",
         "-D", "clippy::unwrap_used",
         "-D", "clippy::expect_used",

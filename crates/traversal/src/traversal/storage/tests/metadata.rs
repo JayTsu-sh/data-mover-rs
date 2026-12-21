@@ -306,7 +306,7 @@ async fn invalid_requests_are_refused_before_any_listing_observation_or_decision
             TraversalConfigurationError::OmittedFilterMetadata(F::Tags)
         };
         let (items, outcome) = run(&fixture.source, request).await;
-        assert!(items.is_empty());
+        assert_eq!(items, [] as [crate::traversal::events::TraversalItem; 0]);
         assert_eq!(
             outcome,
             Err(TraversalTerminalFailure::Configuration(expected))

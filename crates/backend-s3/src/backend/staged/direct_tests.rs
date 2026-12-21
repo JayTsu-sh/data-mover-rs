@@ -279,12 +279,12 @@ async fn orphan_uploads_on_the_final_key_are_aborted() -> TestResult {
     let payload = Bytes::from(vec![8; 9 * MIB]);
     let stage = prepared(&destination, Some(payload.len() as u64)).await?;
     destination.write(&stage, chunks(&payload)).await?;
-    assert!(
+    assert_eq!(
         protocol
             .list_uploads("dir/final")
             .await
-            .map_err(|e| format!("{e:?}"))?
-            .is_empty()
+            .map_err(|e| format!("{e:?}"))?,
+        [] as [String; 0]
     );
     assert_eq!(
         protocol
