@@ -1,6 +1,7 @@
 //! Multipart requests of the role protocol (ADR-0006 C15a): parts carry `Content-MD5`, a
 //! completion reports what it wrote, and the uploads in progress on one key can be listed.
 
+use std::error::Error;
 use std::time::Duration;
 
 use aws_sdk_s3::config::timeout::TimeoutConfig;
@@ -11,6 +12,7 @@ use aws_sdk_s3::types::CompletedMultipartUpload;
 
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_runtime_api::client::result::SdkError;
+use aws_smithy_types::error::ErrorMetadata;
 
 use super::hints;
 use super::{
@@ -27,11 +29,16 @@ fn complete_failure(
     error: &SdkError<CompleteMultipartUploadError, HttpResponse>,
 ) -> S3ProtocolFailure {
     let failure = classify_sdk!(error, "S3 CompleteMultipartUpload request failed");
-    if error
-        .raw_response()
-        .is_some_and(|r| r.status().as_u16() == 200)
-        // SDK 按 Error 根元素识别失败，Code 可以缺失。断连没有已解析的服务错误。
-        && error.as_service_error().is_some()
+    // SDK 将已解析的 Error 和成功正文的解码错误都包装为 ServiceError。
+    // 前者以 ErrorMetadata 为原因（Code 可缺失），后者仍须核验发布结果。
+    let reported = error
+        .as_service_error()
+        .and_then(Error::source)
+        .is_some_and(<dyn Error>::is::<ErrorMetadata>);
+    if reported
+        && error
+            .raw_response()
+            .is_some_and(|r| r.status().as_u16() == 200)
     {
         embedded_failure(failure)
     } else {

@@ -54,18 +54,21 @@ impl HttpConnector for Gateway {
             .rsplit('/')
             .next()
             .unwrap();
-        let delay = match key {
-            "fast" | "error" | "no-code" => 0,
-            "silent" => 600,
-            "slow" => 70,
-            _ => 44,
-        };
-        let xml = if key == "no-code" {
-            "<Error><Message>merge failed</Message></Error>"
-        } else if key == "error" {
-            "<Error><Code>InternalError</Code><Message>failed</Message></Error>"
-        } else {
-            "<CompleteMultipartUploadResult><ETag>abc</ETag></CompleteMultipartUploadResult>"
+        let success =
+            "<CompleteMultipartUploadResult><ETag>abc</ETag></CompleteMultipartUploadResult>";
+        let (delay, xml) = match key {
+            "empty" => (0, ""),
+            "whitespace" => (0, "  \n"),
+            "truncated" => (0, "<CompleteMultipartUploadResult><ET"),
+            "no-code" => (0, "<Error><Message>merge failed</Message></Error>"),
+            "error" => (
+                0,
+                "<Error><Code>InternalError</Code><Message>failed</Message></Error>",
+            ),
+            "fast" => (0, success),
+            "silent" => (600, success),
+            "slow" => (70, success),
+            _ => (44, success),
         };
         let body = SdkBody::from_body_1_x(DelayedBody {
             ready: Box::pin(sleep(Duration::from_secs(delay))),
@@ -186,6 +189,28 @@ async fn get_and_put_still_detect_stalled_responses_before_the_operation_timeout
         start.elapsed()
     );
     assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_success_body_remains_an_uncertain_completion() {
+    let (storage, calls) = gateway();
+    for key in ["empty", "whitespace", "truncated"] {
+        let failure = storage
+            .complete_multipart(key, "id", &[(1, "part".to_owned())])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                failure,
+                S3ProtocolFailure::Session {
+                    class: FailureClass::Protocol,
+                    ..
+                }
+            ),
+            "{key}: {failure:?}"
+        );
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
 }
 
 pub(in crate::backend) async fn embedded_error(key: &str) -> S3ProtocolFailure {
