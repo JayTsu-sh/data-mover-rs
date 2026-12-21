@@ -66,7 +66,8 @@ impl HttpConnector for Gateway {
                 "<Error><Code>InternalError</Code><Message>failed</Message></Error>",
             ),
             "fast" => (0, success),
-            "silent" => (600, success),
+            "silent" => (590, success),
+            "over-budget" => (1200, success),
             "slow" => (70, success),
             _ => (44, success),
         };
@@ -133,12 +134,26 @@ async fn complete_waits_for_xml_without_relaxing_other_requests() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn complete_default_allows_a_near_ten_minute_silent_merge() {
+    let (storage, calls) = gateway();
+    let parts = [(1, "part".to_owned())];
+    let start = Instant::now();
+    let result = storage
+        .complete_multipart("silent", "id", &parts)
+        .await
+        .unwrap();
+    assert_eq!(result.etag, "abc");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!((590..592).contains(&start.elapsed().as_secs()));
+}
+
+#[tokio::test(start_paused = true)]
 async fn complete_timeout_is_not_replayed() {
     let (storage, calls) = gateway();
     let parts = [(1, "part".to_owned())];
     let start = Instant::now();
     let failure = storage
-        .complete_multipart("silent", "id", &parts)
+        .complete_multipart("over-budget", "id", &parts)
         .await
         .unwrap_err();
     assert!(
@@ -151,7 +166,26 @@ async fn complete_timeout_is_not_replayed() {
         ),
         "{failure:?}"
     );
-    assert!((300..302).contains(&start.elapsed().as_secs()));
+    assert!((600..602).contains(&start.elapsed().as_secs()));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn explicit_short_complete_timeout_is_preserved() {
+    let (mut storage, calls) = gateway();
+    storage.complete_timeout = s3_timeout_config_from_values(None, Some("60"), None).complete;
+    let start = Instant::now();
+    let result = storage
+        .complete_multipart("silent", "id", &[(1, "part".to_owned())])
+        .await;
+    assert!(matches!(
+        result,
+        Err(S3ProtocolFailure::Session {
+            class: FailureClass::Timeout,
+            ..
+        })
+    ));
+    assert!((60..62).contains(&start.elapsed().as_secs()));
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
 

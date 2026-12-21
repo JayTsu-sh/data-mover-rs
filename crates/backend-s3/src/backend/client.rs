@@ -120,7 +120,7 @@ pub struct S3Storage {
     bucket_name: String,
     prefix: Option<String>,
     client: Client,
-    complete_timeout: Duration,
+    complete_timeout: TimeoutConfig,
     single_attempt_client: OnceLock<Client>,
     http_client_capture: qos_client::HttpClientCapture,
     pub is_bucket_versioned: bool,
@@ -141,7 +141,9 @@ const S3_READ_TIMEOUT_ENV: &str = "S3_READ_TIMEOUT";
 const DEFAULT_S3_CONNECT_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_S3_OPERATION_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_S3_READ_TIMEOUT_SECS: u64 = 20;
-const DEFAULT_COMPLETE_TIMEOUT: Duration = Duration::from_mins(5);
+const DEFAULT_COMPLETE_TIMEOUT: Duration = Duration::from_mins(10);
+const DEFAULT_COMPLETE_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_COMPLETE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn parse_timeout(name: &str, value: Option<&str>) -> Option<Duration> {
     let value = value?;
@@ -156,7 +158,7 @@ fn parse_timeout(name: &str, value: Option<&str>) -> Option<Duration> {
 
 struct S3Timeouts {
     ordinary: TimeoutConfig,
-    complete: Duration,
+    complete: TimeoutConfig,
 }
 
 fn s3_timeout_config_from_values(
@@ -164,24 +166,22 @@ fn s3_timeout_config_from_values(
     operation: Option<&str>,
     read: Option<&str>,
 ) -> S3Timeouts {
+    let connect = parse_timeout(S3_CONNECT_TIMEOUT_ENV, connect);
     let operation = parse_timeout(S3_OPERATION_TIMEOUT_ENV, operation);
+    let read = parse_timeout(S3_READ_TIMEOUT_ENV, read);
     let ordinary = TimeoutConfig::builder()
-        .connect_timeout(
-            parse_timeout(S3_CONNECT_TIMEOUT_ENV, connect)
-                .unwrap_or(Duration::from_secs(DEFAULT_S3_CONNECT_TIMEOUT_SECS)),
-        )
+        .connect_timeout(connect.unwrap_or(Duration::from_secs(DEFAULT_S3_CONNECT_TIMEOUT_SECS)))
         .operation_timeout(
             operation.unwrap_or(Duration::from_secs(DEFAULT_S3_OPERATION_TIMEOUT_SECS)),
         )
-        .read_timeout(
-            parse_timeout(S3_READ_TIMEOUT_ENV, read)
-                .unwrap_or(Duration::from_secs(DEFAULT_S3_READ_TIMEOUT_SECS)),
-        )
+        .read_timeout(read.unwrap_or(Duration::from_secs(DEFAULT_S3_READ_TIMEOUT_SECS)))
         .build();
-    S3Timeouts {
-        ordinary,
-        complete: operation.unwrap_or(DEFAULT_COMPLETE_TIMEOUT),
-    }
+    let complete = TimeoutConfig::builder()
+        .connect_timeout(connect.unwrap_or(DEFAULT_COMPLETE_CONNECT_TIMEOUT))
+        .operation_timeout(operation.unwrap_or(DEFAULT_COMPLETE_TIMEOUT))
+        .read_timeout(read.unwrap_or(DEFAULT_COMPLETE_READ_TIMEOUT))
+        .build();
+    S3Timeouts { ordinary, complete }
 }
 
 fn s3_timeout_config() -> S3Timeouts {
@@ -500,7 +500,7 @@ mod tests {
             endpoint: "http://localhost:9000".to_string(),
             bucket_name: "test-bucket".to_string(),
             prefix: prefix.map(std::string::ToString::to_string),
-            complete_timeout: DEFAULT_COMPLETE_TIMEOUT,
+            complete_timeout: s3_timeout_config_from_values(None, None, None).complete,
             client,
             single_attempt_client: OnceLock::new(),
             http_client_capture: qos_client::HttpClientCapture::default(),
@@ -554,7 +554,18 @@ mod tests {
     #[test]
     fn s3_timeout_config_uses_defaults() {
         let timeouts = s3_timeout_config_from_values(None, None, None);
-        assert_eq!(timeouts.complete, Duration::from_mins(5));
+        assert_eq!(
+            timeouts.complete.operation_timeout(),
+            Some(Duration::from_mins(10))
+        );
+        assert_eq!(
+            timeouts.complete.connect_timeout(),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            timeouts.complete.read_timeout(),
+            Some(Duration::from_secs(60))
+        );
         let config = timeouts.ordinary;
 
         assert_eq!(config.connect_timeout(), Some(Duration::from_secs(10)));
@@ -565,7 +576,18 @@ mod tests {
     #[test]
     fn s3_timeout_config_accepts_positive_second_overrides() {
         let timeouts = s3_timeout_config_from_values(Some("11"), Some("31"), Some("21"));
-        assert_eq!(timeouts.complete, Duration::from_secs(31));
+        assert_eq!(
+            timeouts.complete.operation_timeout(),
+            Some(Duration::from_secs(31))
+        );
+        assert_eq!(
+            timeouts.complete.connect_timeout(),
+            Some(Duration::from_secs(11))
+        );
+        assert_eq!(
+            timeouts.complete.read_timeout(),
+            Some(Duration::from_secs(21))
+        );
         let config = timeouts.ordinary;
 
         assert_eq!(config.connect_timeout(), Some(Duration::from_secs(11)));
@@ -576,7 +598,18 @@ mod tests {
     #[test]
     fn s3_timeout_config_falls_back_for_invalid_values() {
         let timeouts = s3_timeout_config_from_values(Some("invalid"), Some("-1"), Some("0"));
-        assert_eq!(timeouts.complete, Duration::from_mins(5));
+        assert_eq!(
+            timeouts.complete.operation_timeout(),
+            Some(Duration::from_mins(10))
+        );
+        assert_eq!(
+            timeouts.complete.connect_timeout(),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            timeouts.complete.read_timeout(),
+            Some(Duration::from_secs(60))
+        );
         let config = timeouts.ordinary;
 
         assert_eq!(config.connect_timeout(), Some(Duration::from_secs(10)));
@@ -587,7 +620,10 @@ mod tests {
     #[test]
     fn s3_timeout_config_supports_partial_override() {
         let timeouts = s3_timeout_config_from_values(None, Some("45"), None);
-        assert_eq!(timeouts.complete, Duration::from_secs(45));
+        assert_eq!(
+            timeouts.complete.operation_timeout(),
+            Some(Duration::from_secs(45))
+        );
         let config = timeouts.ordinary;
 
         assert_eq!(config.connect_timeout(), Some(Duration::from_secs(10)));
