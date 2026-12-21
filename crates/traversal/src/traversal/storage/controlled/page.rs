@@ -11,6 +11,7 @@ use super::super::stream::{self, Batch, Child, Page, Slot};
 use super::super::unordered::page_io;
 use super::super::{Deferred, DirectoryWork, Shared, decide_listed, immediate_decision, resolve};
 use super::Node;
+use super::diagnostics::PageFacts;
 use super::resources::{self, Held, PageCharge};
 use crate::model::{EntryKind, ObservationPlan, ObservedEntry};
 use crate::storage::{ListingPage, SourceDescriptor};
@@ -103,6 +104,7 @@ pub(super) async fn prepare(
     generation: Option<&LeaseGeneration>,
     charge: PageCharge,
 ) -> Result<Prepared, TraversalTerminalFailure> {
+    let pending = Arc::new(PageFacts::default());
     let raw_bytes = resources::page_bytes(&raw);
     let Page {
         batch: Batch {
@@ -112,7 +114,7 @@ pub(super) async fn prepare(
         },
         slots,
         facts,
-    } = admit_page(shared, &node.work, raw, generation, consumer).await?;
+    } = admit_page(shared, &node.work, raw, generation, consumer, &pending).await?;
     facts.count_into(&mut node.counts);
     if let Some(counts) = node.statistics.as_mut() {
         counts.page(statistics);
@@ -135,11 +137,38 @@ pub(super) async fn prepare(
             consumer: Arc::clone(consumer),
             charge: charge.clone(),
             generation: generation.cloned(),
+            facts: Arc::clone(&pending),
         },
     )
     .await?;
-    for child in settled {
+    for (place, child) in settled.into_iter().enumerate() {
+        let before = preparation.items.len();
         preparation.child(child, consumer)?;
+        let mut prior = pending.take(place);
+        if prior.is_empty() {
+            continue;
+        }
+        // If a later read succeeded, the final observation no longer carries
+        // the earlier failure. Keep it in the same bundle, before the entry.
+        if let Some(bundle) = preparation.items.get_mut(before) {
+            prior.retain(|fact| {
+                !bundle.iter().any(|item| {
+                    matches!(item, TraversalItem::ObservationFailure(other) if other.as_ref() == fact)
+                })
+            });
+            if !prior.is_empty() {
+                let mut items: VecDeque<_> = prior
+                    .into_iter()
+                    .map(|fact| TraversalItem::ObservationFailure(Box::new(fact)))
+                    .collect();
+                while let Some(item) = bundle.pop() {
+                    items.push_back(item);
+                }
+                *bundle = Bundle::Many(items);
+            }
+        } else {
+            preparation.count(ChildItem::ObservationFailures(prior), None, None);
+        }
     }
     node_next_credit(&mut preparation, charge.bytes());
     preparation.finish(charge)
@@ -459,6 +488,7 @@ async fn admit_page(
     raw: ListingPage,
     generation: Option<&LeaseGeneration>,
     consumer: &ConsumerState,
+    pending: &PageFacts,
 ) -> Result<Page, TraversalTerminalFailure> {
     let (mut page, entries) = stream::page_parts(work, raw);
     for failure in &page.batch.failures {
@@ -478,52 +508,43 @@ async fn admit_page(
             .only(shared.policy.requirements)
             != ObservationPlan::default();
     for (descriptor, hint) in entries {
+        let index = page.batch.children.len();
+        let child_facts = pending.child(index, consumer);
         let decision = match (&shared.controlled_recovery, generation) {
-            (Some(connection), Some(origin)) if needs_metadata => super::read::dependencies(
-                connection,
-                shared,
-                &descriptor,
-                origin,
-                &consumer.stopped,
-            )
-            .await
-            .inspect_err(|error| {
-                super::diagnostics::record_role_failure(consumer, error, Vec::new());
-            })
-            .map_err(super::source_failure)?
-            .map(|metadata| decide_listed(shared, work, &descriptor, metadata)),
+            (Some(connection), Some(origin)) if needs_metadata => {
+                super::read::dependencies(connection, shared, &descriptor, origin, child_facts)
+                    .await
+                    .inspect_err(|error| {
+                        super::diagnostics::record_role_failure(consumer, error, Vec::new());
+                    })
+                    .map_err(super::source_failure)?
+                    .map(|metadata| decide_listed(shared, work, &descriptor, metadata))
+            }
             _ => immediate_decision(shared, work, &descriptor),
         };
-        let index = page.batch.children.len();
         stream::prepare_child(
             shared, work, descriptor, hint, generation, decision, &mut page,
         );
-        if let Some(child) = page.batch.children.get(index) {
-            register_child(consumer, child);
+        match page.batch.children.get(index) {
+            Some(Child::Filtered(failures)) => child_facts.record(failures.clone()),
+            Some(child) => register_child(consumer, child),
+            None => {
+                let prior = pending.take(index);
+                if !prior.is_empty() {
+                    page.batch.children.push_back(Child::Filtered(prior));
+                }
+            }
         }
     }
     Ok(page)
 }
 
 fn register_child(consumer: &ConsumerState, child: &Child) {
-    match child {
-        Child::Filtered(failures) => consumer.record_observation(
-            failures
-                .iter()
-                .cloned()
-                .map(|failure| TraversalItem::ObservationFailure(Box::new(failure)))
-                .collect(),
-            None,
-        ),
-        Child::Observe {
-            listed: Listed::Observed(result),
-            ..
-        } => {
-            super::diagnostics::record_observation(consumer, result.as_ref().map(Box::as_ref));
-        }
-        Child::Observe {
-            listed: Listed::Unobserved(_),
-            ..
-        } => {}
+    if let Child::Observe {
+        listed: Listed::Observed(result),
+        ..
+    } = child
+    {
+        super::diagnostics::record_observation(consumer, result.as_ref().map(Box::as_ref));
     }
 }

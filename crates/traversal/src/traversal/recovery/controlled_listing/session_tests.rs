@@ -307,3 +307,63 @@ async fn refused_replay_drains_all_children_without_releasing_entries() {
     assert!(status.failure_signal().failure().is_some());
     assert_eq!(status.counters().successful_recoveries, 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn recovered_acl_is_retained_once_even_when_post_stat_refuses_the_file() {
+    for filtered in [false, true] {
+        for (replaced, reset) in [(false, false), (true, false), (false, true)] {
+            let (initial, before) = fixture(vec![Ok(page(&["file"]))], None);
+            before.fail_inline.store(true, Ordering::Relaxed);
+            let (new, after) = fixture(vec![], replaced.then_some(1));
+            after.deny_acl.store(true, Ordering::Relaxed);
+            after.reset_post_stat.store(reset, Ordering::Relaxed);
+            let mut request = TraversalRequest::new(StoragePath::root())
+                .observation_plan(ObservationPlan::default().with_acl(ObservationMode::BestEffort));
+            if filtered {
+                request = request.filter(Arc::new(NeedsAcl));
+            }
+            request.consumer_completion_budget = NonZeroUsize::new(1024 * 1024);
+            let (mut session, _) = recoverable_traversal(
+                &initial,
+                request,
+                policy(),
+                Arc::new(move || {
+                    let new = new.clone();
+                    Box::pin(async move { Ok(new) })
+                }),
+            )
+            .unwrap();
+            let mut feedback = Vec::new();
+            let (mut acl, mut entries, mut conflicts) = (0, 0, 0);
+            while let Some(item) = session.next_item(&mut feedback).await {
+                match item {
+                    TraversalItem::ObservationFailure(f)
+                        if f.class == FailureClass::PermissionDenied =>
+                    {
+                        acl += 1;
+                    }
+                    TraversalItem::Failure(f) if f.failure.class() == FailureClass::Conflict => {
+                        conflicts += 1;
+                    }
+                    TraversalItem::ConsumerEntry(stage) => {
+                        assert_eq!(acl, 1, "diagnostics must precede the file");
+                        entries += 1;
+                        feedback.push((stage.0, true));
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            let terminal = session.finish().await;
+            assert!(!after.reset_post_stat.load(Ordering::Relaxed));
+            if replaced {
+                assert!(
+                    matches!(terminal, Err(TraversalTerminalFailure::ConsumerSource(f)) if f.class()==FailureClass::Conflict)
+                );
+                assert_eq!((acl, entries, conflicts), (1, 0, 1), "filtered={filtered}");
+            } else {
+                assert!(matches!(terminal, Ok(TraversalOutcome::Completed(_))));
+                assert_eq!((acl, entries, conflicts), (1, 1, 0), "filtered={filtered}");
+            }
+        }
+    }
+}

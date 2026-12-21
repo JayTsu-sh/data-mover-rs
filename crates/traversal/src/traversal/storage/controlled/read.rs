@@ -10,12 +10,12 @@ use super::super::observe::{
 };
 use super::super::output::metadata_failures;
 use super::super::{Shared, StorageTraversalSource, entry_failure};
+use super::diagnostics::ChildFacts;
 use crate::model::{
     EntryKind, FailureClass, IdentityStrength, MetadataObservations, ObservedEntry, StoragePath,
 };
 use crate::storage::{Namespace, SourceDescriptor, StorageRoleFailure};
 use crate::traversal::ScanFailureSignal;
-use crate::traversal::consumer::ConsumerState;
 use crate::traversal::recovery::controlled_connection::{Connection, LeaseGeneration, Retry};
 
 pub(super) async fn root_stat(
@@ -39,22 +39,15 @@ pub(in crate::traversal::storage) async fn observation(
     shared: &Shared,
     descriptor: SourceDescriptor,
     origin: Option<&LeaseGeneration>,
-    consumer: &ConsumerState,
+    facts: ChildFacts<'_>,
 ) -> Result<ObservedEntry, ObservationError> {
+    let consumer = facts.consumer;
     let cancel = &consumer.stopped;
     // Link data and metadata are separate reads. A failed read_link must not
     // overwrite an already observed ACL or ask the metadata role a second time.
     let snapshot = LinkSnapshot {
         metadata: OnceCell::new(),
-        register: &|failures| {
-            consumer.record_observation(
-                failures
-                    .into_iter()
-                    .map(|f| crate::traversal::TraversalItem::ObservationFailure(Box::new(f)))
-                    .collect(),
-                None,
-            );
-        },
+        register: &|failures| facts.record(failures),
     };
     let mut result = run(
         connection,
@@ -88,6 +81,11 @@ pub(in crate::traversal::storage) async fn observation(
                     Some(shared.policy.requirements),
                 )
                 .await
+                .inspect(|entry| {
+                    // A fresh stat can suspend or reject this entry. Commit only
+                    // its diagnostic facts here, leaving publication behind verify.
+                    facts.record(super::super::output::observation_failures(entry));
+                })
             }
         },
     )
@@ -106,13 +104,9 @@ pub(in crate::traversal::storage) async fn observation(
         // routine disappearance on the original listing connection.
         consumer.record_failure(super::source_failure(error.failure.clone()));
     }
-    // Snapshot diagnostics already have a ledger entry. Only register the final role failure.
-    if snapshot.metadata.get().is_some() {
-        if let Err(error) = &result {
-            super::diagnostics::record_role_failure(consumer, &error.failure, Vec::new());
-        }
-    } else {
-        super::diagnostics::record_observation(consumer, result.as_ref());
+    if let Err(error) = &result {
+        facts.record(error.observations.clone());
+        super::diagnostics::record_role_failure(consumer, &error.failure, Vec::new());
     }
     result
 }
@@ -122,7 +116,7 @@ pub(in crate::traversal::storage) async fn dependencies(
     shared: &Shared,
     descriptor: &SourceDescriptor,
     origin: &LeaseGeneration,
-    cancel: &CancellationToken,
+    facts: ChildFacts<'_>,
 ) -> Result<Option<MetadataObservations>, StorageRoleFailure> {
     let plan = shared
         .policy
@@ -132,10 +126,19 @@ pub(in crate::traversal::storage) async fn dependencies(
         connection,
         &descriptor.path,
         Some((descriptor, Some(origin))),
-        cancel,
+        &facts.consumer.stopped,
         |error| error,
         |source| async move {
-            dependency_without_io(source.metadata.as_ref(), plan, descriptor).transpose()
+            let data =
+                dependency_without_io(source.metadata.as_ref(), plan, descriptor).transpose()?;
+            if let Some(values) = &data {
+                facts.record(metadata_failures(
+                    &descriptor.path,
+                    descriptor.version(),
+                    values,
+                ));
+            }
+            Ok(data)
         },
     )
     .await

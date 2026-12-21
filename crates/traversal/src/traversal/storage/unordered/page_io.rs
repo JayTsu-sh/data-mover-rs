@@ -16,7 +16,7 @@ use tokio::sync::{Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::super::Shared;
-use super::super::controlled::diagnostics::record_observation;
+use super::super::controlled::diagnostics::{PageFacts, record_observation};
 use super::super::controlled::read;
 use super::super::controlled::resources::PageCharge;
 use super::super::observe::{ObservationError, observe};
@@ -36,6 +36,7 @@ pub(in crate::traversal::storage) struct ControlledObservation {
     pub consumer: Arc<ConsumerState>,
     pub charge: PageCharge,
     pub generation: Option<LeaseGeneration>,
+    pub facts: Arc<PageFacts>,
 }
 
 /// Observes `jobs`, returning every result, or `None` once the traversal halts first.
@@ -99,7 +100,7 @@ async fn run(
                         shared,
                         *descriptor,
                         state.generation.as_ref(),
-                        &state.consumer,
+                        state.facts.child(place, &state.consumer),
                     )
                     .await
                 }

@@ -27,6 +27,8 @@ struct Fixture {
     replace_child: AtomicBool,
     fail_inline: AtomicBool,
     mixed: AtomicBool,
+    deny_acl: AtomicBool,
+    reset_post_stat: AtomicBool,
     slow_link: AtomicBool,
     link_metadata: AtomicUsize,
     missing: AtomicBool,
@@ -59,6 +61,9 @@ impl Namespace for Fixture {
             }
         }
         let count = self.stats.fetch_add(1, Ordering::Relaxed);
+        if count == 1 && self.reset_post_stat.swap(false, Ordering::Relaxed) {
+            return Err(network_failure());
+        }
         let token = if self.replace_after.is_some_and(|limit| count >= limit)
             || (!path.as_str().is_empty() && self.replace_child.load(Ordering::Relaxed))
         {
@@ -153,6 +158,17 @@ impl Metadata for Fixture {
             return Some(Ok(MetadataObservations::default()));
         }
         (descriptor.path.as_str() == "file").then(|| {
+            if self.deny_acl.swap(false, Ordering::Relaxed) {
+                return Ok(crate::model::MetadataObservationParts {
+                    acl: crate::model::MetadataObservation::Failed {
+                        class: FailureClass::PermissionDenied,
+                        transience: Transience::Permanent,
+                    },
+                    ..Default::default()
+                }
+                .build()
+                .unwrap());
+            }
             if self.mixed.load(Ordering::Relaxed) {
                 Ok(crate::model::MetadataObservationParts {
                     acl: crate::model::MetadataObservation::Failed {
@@ -211,6 +227,8 @@ fn fixture(
         replace_child: AtomicBool::new(false),
         fail_inline: AtomicBool::new(false),
         mixed: AtomicBool::new(false),
+        deny_acl: AtomicBool::new(false),
+        reset_post_stat: AtomicBool::new(false),
         slow_link: AtomicBool::new(false),
         link_metadata: AtomicUsize::new(0),
         missing: AtomicBool::new(false),
