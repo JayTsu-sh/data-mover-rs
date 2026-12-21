@@ -72,7 +72,7 @@ async fn every_key_is_one_child_with_its_history_across_pages() -> TestResult {
         }
         let (rows, failures) = listed(namespace.as_ref(), "").await?;
         assert_eq!(rows, expected_history(), "page size {page_size}");
-        assert!(failures.is_empty());
+        assert_eq!(failures, [] as [String; 0]);
     }
     let objects_before = protocol.listing().tokens.len();
     assert!(protocol.listing().version_pages > 0);

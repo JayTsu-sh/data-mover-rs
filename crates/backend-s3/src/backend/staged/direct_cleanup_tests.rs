@@ -38,7 +38,7 @@ async fn no_write_and_lost_reply_never_authorize_removing_preexisting_content() 
                 result?;
             }
             assert_eq!(protocol.objects.lock().await.get("dir/final"), Some(&body));
-            assert!(protocol.version_deletes().is_empty());
+            assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
         }
     }
     Ok(())
@@ -77,7 +77,7 @@ async fn replaced_current_output_is_retained_and_exact_owned_version_can_be_remo
             assert!(
                 matches!(result, Err(StorageRoleFailure::Entry(error)) if error.class() == FailureClass::Conflict)
             );
-            assert!(protocol.version_deletes().is_empty());
+            assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
         }
         assert_eq!(
             protocol.objects.lock().await.get("dir/final"),
@@ -100,7 +100,7 @@ async fn missing_version_echo_cannot_authorize_a_delete() -> TestResult {
         .await;
     *protocol.ignores_version_id.lock().await = true;
     assert!(target.remove_failed_direct(stage).await.is_err());
-    assert!(protocol.version_deletes().is_empty());
+    assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
     assert_eq!(protocol.objects.lock().await.get("dir/final"), Some(&body));
     Ok(())
 }

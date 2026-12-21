@@ -155,7 +155,7 @@ async fn cancelling_inside_the_first_flat_block_retains_no_checkpoint() -> io::R
     });
     let (items, outcome) = run(&source, selected, Some(1)).await?;
     assert!(matches!(outcome, Ok(TraversalOutcome::Cancelled)));
-    assert!(!entries(&items).is_empty());
+    assert_ne!(entries(&items), [] as [(String, String); 0]);
     assert!(entries(&items).len() < 128);
     let first_entry = items
         .iter()
@@ -399,7 +399,7 @@ async fn a_checkpoint_of_another_root_is_refused() -> io::Result<()> {
     .resume_from((**last).clone())
     .cancel(CancellationToken::new());
     let (items, outcome) = run(&source, subtree, None).await?;
-    assert!(items.is_empty());
+    assert_eq!(items, [] as [crate::traversal::events::TraversalItem; 0]);
     assert_eq!(
         outcome,
         Err(TraversalTerminalFailure::Resume(ResumeRefusal::Mismatch))

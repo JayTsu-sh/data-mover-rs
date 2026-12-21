@@ -392,7 +392,7 @@ async fn absent_posix_access_is_materialized_from_mode_and_clears_extended_acl()
     let absent = crate::model::acl::encode_posix(&crate::model::acl::PosixAcl::default()).unwrap();
     apply(&adapter, absent).await.unwrap();
     let actual = crate::model::acl::decode_posix(&protocol.acl.lock().unwrap()).unwrap();
-    assert!(actual.default.is_empty());
+    assert_eq!(actual.default, [] as [data_mover_acl::PosixEntry; 0]);
     assert_eq!(
         actual
             .access

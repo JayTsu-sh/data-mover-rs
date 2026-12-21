@@ -70,7 +70,10 @@ async fn memory_upload_part_checks_the_digest_and_replaces_a_part() -> S3Result<
             "S3 UploadPart request failed"
         ))
     );
-    assert!(s3.list_parts("key", &id).await?.is_empty());
+    assert_eq!(
+        s3.list_parts("key", &id).await?,
+        [] as [crate::backend::protocol::S3PartFacts; 0]
+    );
     let first = s3
         .upload_part(
             "key",
@@ -123,7 +126,7 @@ async fn memory_complete_reports_the_composite_etag_and_version() -> S3Result<()
         s3.objects.lock().await.get("key").map(Bytes::len),
         Some(5 * MIB + 4)
     );
-    assert!(s3.list_uploads("key").await?.is_empty());
+    assert_eq!(s3.list_uploads("key").await?, [] as [String; 0]);
 
     s3.put_version("versioned", "v1", Bytes::from_static(b"old"))
         .await;
@@ -202,7 +205,7 @@ async fn memory_complete_can_commit_then_lose_the_reply() -> S3Result<()> {
         })
     ));
     assert_eq!(s3.objects.lock().await.get("key"), Some(&body));
-    assert!(s3.list_uploads("key").await?.is_empty());
+    assert_eq!(s3.list_uploads("key").await?, [] as [String; 0]);
     assert!(!*s3.complete_commits_then_fails.lock().await);
     Ok(())
 }
@@ -218,6 +221,6 @@ async fn memory_list_uploads_is_per_exact_key() -> S3Result<()> {
     let mut expected = vec![first, second];
     expected.sort();
     assert_eq!(s3.list_uploads("dir/a").await?, expected);
-    assert!(s3.list_uploads("dir").await?.is_empty());
+    assert_eq!(s3.list_uploads("dir").await?, [] as [String; 0]);
     Ok(())
 }

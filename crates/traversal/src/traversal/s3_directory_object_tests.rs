@@ -181,7 +181,7 @@ async fn current_markers_are_directories_not_extra_files() -> TestResult {
         for unordered in [false, true] {
             let protocol = Arc::new(MemoryS3::default());
             let (items, outcome) = traverse(&protocol, request("", order)?).await?;
-            assert!(entries(&items).is_empty());
+            assert_eq!(entries(&items), [] as [&data_mover_model::ObservedEntry; 0]);
             assert_eq!(totals(&outcome).listed, 0);
             put(&protocol, "empty/", b"").await?;
             put(&protocol, "empty", b"").await?;
@@ -209,7 +209,7 @@ async fn current_markers_are_directories_not_extra_files() -> TestResult {
             assert_eq!((scan.listed, scan.emitted, scan.filtered), (4, 4, 0));
             assert_eq!((scan.files, scan.directories, scan.bytes), (2, 2, 1));
             let (items, outcome) = traverse(&protocol, request("empty", order)?).await?;
-            assert!(rows(&items).is_empty());
+            assert_eq!(rows(&items), [] as [String; 0]);
             assert_eq!(totals(&outcome).listed, 0);
         }
     }

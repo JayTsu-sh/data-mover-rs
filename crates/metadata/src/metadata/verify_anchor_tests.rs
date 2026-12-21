@@ -637,7 +637,10 @@ async fn invalid_anchor_combinations_are_rejected_before_any_read() -> TestResul
             .await,
             Err(MetadataVerificationError::VersionChanged { .. })
         ));
-        assert!(role.trace().is_empty());
+        assert_eq!(
+            role.trace(),
+            [] as [crate::metadata::verify_anchor_tests::Call; 0]
+        );
     }
     Ok(())
 }

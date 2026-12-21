@@ -599,7 +599,7 @@ async fn direct_stages_do_not_add_hash_checkpoint_io() -> TestResult {
         .await
         .map_err(|failure| failure.error)?;
     assert_eq!(protocol.checkpoint_io_counts(), (0, 0, 1));
-    assert!(protocol.metadata_calls().await.is_empty());
+    assert_eq!(protocol.metadata_calls().await, [] as [String; 0]);
     assert!(no_artifacts(&protocol).await);
     Ok(())
 }

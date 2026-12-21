@@ -238,7 +238,7 @@ async fn fallback_never_reenables_remembrance_or_refills_retries() -> Result {
     let (pages, failure) = with_hint(&fake, 10).await?;
     assert!(matches!(failure, Some(StorageRoleFailure::Session(_))));
     assert_eq!(pages.len(), 1);
-    assert!(names(&pages).is_empty());
+    assert_eq!(names(&pages), [] as [String; 0]);
     assert_eq!(pages[0].internal_hidden, 7);
     assert_eq!(FakeNfs::count(&fake.reads_started), RESEND_DELAYS.len() + 1);
     assert_eq!(locked(&fake.read_from).as_slice(), [0, 0, 0, 0]);
@@ -297,7 +297,10 @@ async fn cancellation_during_a_pre_page_retry_stops_without_publishing_the_buffe
         cancel.cancel();
     };
     let ((pages, failure), ()) = tokio::join!(drain(fake.namespace().list(request)), cancelling);
-    assert!(pages.is_empty());
+    assert_eq!(
+        pages,
+        [] as [data_mover_storage_core::storage::ListingPage; 0]
+    );
     assert!(
         matches!(failure, Some(StorageRoleFailure::Entry(ref failure))
         if failure.class() == FailureClass::Cancelled)

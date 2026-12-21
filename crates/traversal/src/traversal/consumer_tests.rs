@@ -159,7 +159,7 @@ async fn feedback_survives_unpolled_cancellation_and_commits_before_first_await(
     let mut future = Box::pin(session.next_item(&mut feedback));
     assert!(futures::poll!(&mut future).is_pending());
     drop(future);
-    assert!(feedback.is_empty());
+    assert_eq!(feedback, [] as [([u8; 32], bool); 0]);
     assert!(state.ledger.lock().pending.is_empty());
     // End the pinned borrow without repolling; committed state is session-owned.
     drop(sender);
@@ -193,7 +193,7 @@ async fn full_output_cannot_delay_feedback_and_taken_output_has_no_later_await()
         .now_or_never()
         .assert_value("consumer contract fixture")
         .assert_value("consumer contract fixture"));
-    assert!(feedback.is_empty());
+    assert_eq!(feedback, [] as [([u8; 32], bool); 0]);
     assert_eq!(first.await, Ok(true));
     assert_ne!(first_id, second_id);
     drop(second);
@@ -462,7 +462,7 @@ async fn oversized_feedback_fails_before_processing_any_confirmation() {
         .assert_value("consumer contract fixture"));
     feedback.extend([(key, true), (key, true)]);
     assert!(session.next_item(&mut feedback).await.is_none());
-    assert!(feedback.is_empty());
+    assert_eq!(feedback, [] as [([u8; 32], bool); 0]);
     assert!(result.await.is_err());
     assert_eq!(
         session.finish().await,

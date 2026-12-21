@@ -46,12 +46,12 @@ async fn three_held_takeovers_remove_all_incarnations_of_the_same_upload() -> Te
     );
     *protocol.delete_failure.lock().await = None;
     adapter.discard(latest).await?;
-    assert!(
+    assert_eq!(
         protocol
             .list_versions(key.as_str())
             .await
-            .map_err(|error| format!("{error:?}"))?
-            .is_empty()
+            .map_err(|error| format!("{error:?}"))?,
+        [] as [crate::backend::protocol::S3VersionFacts; 0]
     );
     assert_eq!(*protocol.multipart_begins.lock().await, 1);
     Ok(())
@@ -148,7 +148,7 @@ async fn a_repeated_cursor_fails_without_deleting_the_current_root() -> TestResu
         matches!(failure, StorageRoleFailure::Entry(ref error) if error.class() == FailureClass::Protocol)
     );
     assert_eq!(pointer(&protocol).await?, before);
-    assert!(protocol.version_deletes().is_empty());
+    assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
     assert_eq!(*protocol.aborts.lock().await, 0);
     Ok(())
 }
@@ -280,12 +280,12 @@ async fn a_multipage_sweep_removes_every_owned_generation_and_keeps_final() -> T
     assert!(before.len() > 4);
     let anchor = before.first().ok_or("current root")?.version_id.clone();
     adapter.discard(stage).await?;
-    assert!(
+    assert_eq!(
         protocol
             .list_versions(key.as_str())
             .await
-            .map_err(|error| format!("{error:?}"))?
-            .is_empty()
+            .map_err(|error| format!("{error:?}"))?,
+        [] as [crate::backend::protocol::S3VersionFacts; 0]
     );
     assert_eq!(
         protocol
@@ -297,7 +297,7 @@ async fn a_multipage_sweep_removes_every_owned_generation_and_keeps_final() -> T
     assert!(protocol.listing().version_pages > 4);
     assert_eq!(protocol.objects.lock().await.get(KEY), Some(&final_bytes));
     assert!(protocol.objects.lock().await.contains_key(&neighbor));
-    assert!(protocol.plain_deletes_of_final_keys().is_empty());
+    assert_eq!(protocol.plain_deletes_of_final_keys(), [] as [String; 0]);
     Ok(())
 }
 
@@ -333,7 +333,7 @@ async fn a_refused_history_delete_stops_after_two_pages_and_retains_the_current_
         versions
     );
     assert!(protocol.listing().version_pages <= 2);
-    assert!(protocol.version_deletes().is_empty());
+    assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
     assert_eq!(*protocol.aborts.lock().await, 0);
     Ok(())
 }

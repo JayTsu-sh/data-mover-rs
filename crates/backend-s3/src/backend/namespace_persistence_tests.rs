@@ -29,7 +29,7 @@ async fn persistence_confirms_current_empty_and_slash_objects_with_one_head() ->
         assert_eq!(*protocol.objects.lock().await, objects);
     }
     assert!(protocol.versions.lock().await.is_empty());
-    assert!(protocol.version_deletes().is_empty());
+    assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
     assert_eq!(*protocol.tag_reads.lock().await, 0);
     Ok(())
 }
@@ -188,7 +188,7 @@ async fn persistence_pins_historical_versions_and_rejects_ignored_version_select
         FailureClass::Unsupported,
     );
     assert_eq!(protocol.versions.lock().await.len(), 2);
-    assert!(protocol.version_deletes().is_empty());
+    assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
     Ok(())
 }
 
@@ -245,7 +245,7 @@ async fn selected_marker_can_be_described_and_persisted_without_becoming_data() 
             .await,
         FailureClass::Conflict,
     );
-    assert!(protocol.version_deletes().is_empty());
+    assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
     assert_eq!(
         protocol.objects.lock().await.get("key").map(AsRef::as_ref),
         Some(b"current".as_slice())
@@ -315,7 +315,7 @@ async fn current_marker_confirmation_is_readonly_and_rejects_replacement_or_loss
             .await,
         FailureClass::NotFound,
     );
-    assert!(protocol.version_deletes().is_empty());
+    assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
     assert_eq!(*protocol.tag_reads.lock().await, 0);
     Ok(())
 }
@@ -367,7 +367,7 @@ async fn marker_persistence_rejects_foreign_or_unbound_evidence_and_precancel_wi
         FailureClass::Cancelled,
     );
     assert_eq!(protocol.head_versions.lock().await.len(), before);
-    assert!(protocol.version_deletes().is_empty());
+    assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
     Ok(())
 }
 
@@ -413,7 +413,7 @@ async fn mutable_null_marker_requires_time_evidence_and_rechecks_it() -> TestRes
             .await,
         FailureClass::Conflict,
     );
-    assert!(protocol.version_deletes().is_empty());
+    assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
     Ok(())
 }
 
@@ -456,7 +456,7 @@ async fn current_marker_must_observe_a_later_page_failure_after_an_opaque_cursor
         if error.class() == FailureClass::Connectivity),
         "the first page cannot authorize readiness: {result:?}"
     );
-    assert!(protocol.version_deletes().is_empty());
+    assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
     assert_eq!(protocol.versions.lock().await.len(), 2);
     Ok(())
 }

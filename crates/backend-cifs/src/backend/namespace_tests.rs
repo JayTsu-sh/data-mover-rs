@@ -165,7 +165,7 @@ async fn read_link_is_a_typed_unsupported_refusal_without_protocol_calls() -> Re
         .perform(Verb::ReadLink(path("link")?))
         .await;
     assert_eq!(failure_class(outcome)?, FailureClass::Unsupported);
-    assert!(protocol.calls().is_empty());
+    assert_eq!(protocol.calls(), [] as [String; 0]);
     Ok(())
 }
 
@@ -281,8 +281,8 @@ impl RootProtocol for MemoryShare {
 fn root_prefixes_normalise_separators_and_drop_empty_components() {
     assert_eq!(root_prefixes("a/b/c"), ["a", "a\\b", "a\\b\\c"]);
     assert_eq!(root_prefixes("/a//b\\c/"), ["a", "a\\b", "a\\b\\c"]);
-    assert!(root_prefixes("").is_empty());
-    assert!(root_prefixes("///").is_empty());
+    assert_eq!(root_prefixes(""), [] as [String; 0]);
+    assert_eq!(root_prefixes("///"), [] as [String; 0]);
 }
 
 #[tokio::test]
@@ -338,7 +338,7 @@ async fn ensure_root_rejects_a_file_in_the_path_without_creating_anything() -> R
 async fn ensure_root_with_an_empty_root_is_a_no_op() -> Result {
     let share = MemoryShare::new(&[]);
     ensure_root(&share, "").await?;
-    assert!(share.calls().is_empty());
+    assert_eq!(share.calls(), [] as [String; 0]);
     Ok(())
 }
 
@@ -754,6 +754,6 @@ async fn an_artifact_vanishing_mid_sweep_is_not_an_error() -> Result {
     tree_namespace(&protocol)?
         .perform(Verb::Delete(path("dir")?))
         .await?;
-    assert!(protocol.paths().is_empty());
+    assert_eq!(protocol.paths(), [] as [String; 0]);
     Ok(())
 }

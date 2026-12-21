@@ -41,7 +41,7 @@ async fn hash_intent_does_not_promote_confirmed_writes() -> TestResult {
     adapter.persist_hash_checkpoint(&stage).await?;
     let (pointer, data) = read_checkpoint(&root)?;
     assert_eq!(pointer.durable_prefix, Some(0));
-    assert!(data.ranges.is_empty());
+    assert_eq!(data.ranges, [] as [std::ops::Range<u64>; 0]);
     assert!(!data.hash.is_empty());
     assert_eq!(
         std::fs::metadata(root.artifact(ArtifactKind::Stage))?.len(),
@@ -169,7 +169,7 @@ async fn verify_publish_release(
     assert_eq!(read_checkpoint(root)?.1.phase, CheckpointPhase::Published);
     adapter.release_hash_checkpoint(stage).await?;
     adapter.release_hash_checkpoint(stage).await?;
-    assert!(root.artifacts_left()?.is_empty());
+    assert_eq!(root.artifacts_left()?, [] as [String; 0]);
     assert_eq!(std::fs::read(root.0.join("dir/final.bin"))?, bytes);
     Ok(())
 }

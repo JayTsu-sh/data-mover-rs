@@ -400,7 +400,7 @@ async fn reverse_order_file_feedback_reuses_window_with_capacity_one() {
         }
         assert_eq!(files.len(), 64);
         assert_eq!(finalizes, 8);
-        assert!(held.is_empty());
+        assert_eq!(held, [] as [[u8; 32]; 0]);
         assert!(matches!(
             session.finish().await,
             Ok(TraversalOutcome::Completed(_))

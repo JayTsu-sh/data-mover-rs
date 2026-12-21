@@ -443,7 +443,7 @@ async fn checkpoints_come_once_per_period_and_never_when_off() {
         let mut setup = setup(Tree::generate(3, 3, 2, 2), false);
         setup.source = setup.source.output_capacity(NonZeroUsize::MIN);
         let (items, _) = run(&setup.source, request(order, 2), None).await;
-        assert!(checkpoints(&items).is_empty());
+        assert_eq!(checkpoints(&items), [] as [(usize, Checkpoint); 0]);
         assert_eq!(setup.clock.reads(), 0, "{order:?}: Off read the clock");
         let every = Duration::from_mins(1);
         let on = || request(order, 2).resumable(Resumable::On { every });

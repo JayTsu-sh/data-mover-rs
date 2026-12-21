@@ -155,7 +155,7 @@ async fn current_children_are_in_key_order_without_artifacts() -> TestResult {
             dir("d")
         ]
     );
-    assert!(failures.is_empty());
+    assert_eq!(failures, [] as [String; 0]);
     assert_eq!(listed(namespace.as_ref(), "d").await?.0, [file("d/e")]);
     assert_eq!(
         listed(namespace.as_ref(), "b").await?,
@@ -218,7 +218,7 @@ async fn a_flat_listing_rolls_up_into_one_prefix_per_subdirectory() -> TestResul
         }
         let (rows, failures) = listed(namespace.as_ref(), "p").await?;
         assert_eq!(rows, [dir("p/a"), file("p/b")], "page size {page_size}");
-        assert!(failures.is_empty());
+        assert_eq!(failures, [] as [String; 0]);
     }
     Ok(())
 }
@@ -259,7 +259,7 @@ async fn namespace_mutations_are_checked_per_verb() -> TestResult {
     assert!(capabilities.delete.is_ok());
     assert!(capabilities.rename.is_ok());
     assert!(create_directory_all(&storage, &path("n/m")).await.is_err());
-    assert!(protocol.listing().calls.is_empty());
+    assert_eq!(protocol.listing().calls, [] as [String; 0]);
     assert!(matches!(namespace.delete(&path("d")).await,
         Err(StorageRoleFailure::Entry(e)) if e.class() == FailureClass::Conflict));
     let one = NonZeroUsize::MIN;
@@ -580,7 +580,7 @@ async fn tree_deletion_keeps_version_history() -> TestResult {
             .await
             .contains_key(&("d/e".into(), "v2".into()))
     );
-    assert!(protocol.version_deletes().is_empty());
+    assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
     Ok(())
 }
 

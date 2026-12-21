@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 async fn observed(namespace: &dyn Namespace, key: &str) -> TestResult<ObservedEntry> {
     let (entries, failures) = list_whole(namespace, &StoragePath::root()).await?;
-    assert!(failures.is_empty());
+    assert_eq!(failures, [] as [data_mover_model::EntryOperationFailure; 0]);
     let entry = entries
         .into_iter()
         .find(|entry| entry.path.as_str() == key)
@@ -39,7 +39,7 @@ async fn unchanged_listing_after_acknowledged_deletion_stops_before_current_remo
         matches!(namespace.purge_observed(&entry, CancellationToken::new()).await,
         Err(purge) if matches!(purge.source.as_ref(), StorageRoleFailure::Entry(error) if error.class() == FailureClass::Protocol))
     );
-    assert!(protocol.version_deletes().is_empty());
+    assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
     assert!(protocol.objects.lock().await.contains_key("key"));
     Ok(())
 }
@@ -108,7 +108,7 @@ async fn partial_historical_failure_keeps_the_current_anchor() -> TestResult {
             .any(|(_, id)| id == "v0004")
     );
     assert!(protocol.objects.lock().await.contains_key("key"));
-    assert!(protocol.plain_deletes_of_final_keys().is_empty());
+    assert_eq!(protocol.plain_deletes_of_final_keys(), [] as [String; 0]);
     Ok(())
 }
 
@@ -144,7 +144,7 @@ async fn suspended_and_never_versioned_buckets_delete_exact_null_record() -> Tes
             PurgeOutcome::Deleted { records: 1 }
         );
         assert_eq!(protocol.version_deletes(), [("key".into(), "null".into())]);
-        assert!(protocol.plain_deletes_of_final_keys().is_empty());
+        assert_eq!(protocol.plain_deletes_of_final_keys(), [] as [String; 0]);
     }
     Ok(())
 }
@@ -183,7 +183,7 @@ async fn current_purge_compares_list_and_head_times_at_observed_precision() -> T
             assert!(
                 matches!(result, Err(purge) if matches!(purge.source.as_ref(), StorageRoleFailure::Entry(error) if error.class() == FailureClass::Conflict))
             );
-            assert!(protocol.version_deletes().is_empty());
+            assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
             assert!(protocol.objects.lock().await.contains_key("key"));
         }
     }
@@ -205,8 +205,8 @@ async fn current_purge_refuses_a_mutable_object_without_modification_evidence() 
         matches!(&result, Err(purge) if matches!(purge.source.as_ref(), StorageRoleFailure::Entry(error) if error.class() == FailureClass::Conflict)),
         "{result:?}"
     );
-    assert!(protocol.version_deletes().is_empty());
-    assert!(protocol.plain_deletes_of_final_keys().is_empty());
+    assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
+    assert_eq!(protocol.plain_deletes_of_final_keys(), [] as [String; 0]);
     assert!(protocol.objects.lock().await.contains_key("key"));
     Ok(())
 }
@@ -234,7 +234,7 @@ async fn current_purge_accepts_an_immutable_version_without_timestamps() -> Test
         PurgeOutcome::Deleted { records: 1 }
     );
     assert_eq!(protocol.version_deletes(), [("key".into(), "v0001".into())]);
-    assert!(protocol.plain_deletes_of_final_keys().is_empty());
+    assert_eq!(protocol.plain_deletes_of_final_keys(), [] as [String; 0]);
     Ok(())
 }
 
@@ -269,8 +269,8 @@ async fn assert_missing_null_time_retains_history(marker: bool) -> TestResult {
         matches!(&result, Err(purge) if matches!(purge.source.as_ref(), StorageRoleFailure::Entry(error) if error.class() == FailureClass::Conflict)),
         "{result:?}"
     );
-    assert!(protocol.version_deletes().is_empty());
-    assert!(protocol.plain_deletes_of_final_keys().is_empty());
+    assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
+    assert_eq!(protocol.plain_deletes_of_final_keys(), [] as [String; 0]);
     assert!(protocol.keys_with_versions().contains(&"key".into()));
     Ok(())
 }
@@ -304,7 +304,7 @@ async fn deleted_key_purges_every_data_version_and_the_final_marker() -> TestRes
             .await?,
         PurgeOutcome::Deleted { records: 3 }
     );
-    assert!(protocol.keys_with_versions().is_empty());
+    assert_eq!(protocol.keys_with_versions(), [] as [String; 0]);
     assert_eq!(
         protocol.version_deletes().last(),
         Some(&("gone".into(), "v0003".into()))
@@ -328,7 +328,7 @@ async fn changed_history_and_cancellation_never_authorize_purge() -> TestResult 
     cancel.cancel();
     assert!(matches!(namespace.purge_observed(&entry, cancel).await,
         Err(purge) if matches!(purge.source.as_ref(), StorageRoleFailure::Entry(error) if error.class() == FailureClass::Cancelled)));
-    assert!(protocol.version_deletes().is_empty());
+    assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
     Ok(())
 }
 
@@ -345,7 +345,7 @@ async fn readonly_history_retains_current_record_and_reports_permission_denied()
         matches!(namespace.purge_observed(&entry, CancellationToken::new()).await,
         Err(purge) if matches!(purge.source.as_ref(), StorageRoleFailure::Entry(error) if error.class() == FailureClass::PermissionDenied))
     );
-    assert!(protocol.version_deletes().is_empty());
+    assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
     assert_eq!(
         protocol.objects.lock().await.get("key").map(AsRef::as_ref),
         Some(b"current".as_slice())

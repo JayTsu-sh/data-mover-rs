@@ -172,11 +172,11 @@ mod tests {
             access: decoded.access,
             default: vec![],
         };
-        assert!(
+        assert_eq!(
             decode_posix(&encode_posix(&cleared).unwrap())
                 .unwrap()
-                .default
-                .is_empty()
+                .default,
+            [] as [nfs_rs::PosixAclEntry; 0]
         );
     }
 

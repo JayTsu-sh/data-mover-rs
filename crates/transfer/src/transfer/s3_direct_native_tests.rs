@@ -204,7 +204,7 @@ async fn native_refusal_and_unknown_copy_keep_existing_target_with_precise_clean
         }
         assert_eq!(protocol.objects.lock().await.get("src/file"), Some(&source));
         assert_eq!(protocol.objects.lock().await.get("file"), Some(&prior));
-        assert!(protocol.version_deletes().is_empty());
+        assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
     }
     Ok(())
 }
@@ -341,7 +341,7 @@ async fn matching_old_version_is_not_a_confirmed_new_publication() -> Result {
             outcome.destination_version
         );
         assert_eq!(protocol.objects.lock().await.get("file"), Some(&payload));
-        assert!(protocol.version_deletes().is_empty());
+        assert_eq!(protocol.version_deletes(), [] as [(String, String); 0]);
     }
     Ok(())
 }

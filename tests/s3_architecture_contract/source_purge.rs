@@ -18,7 +18,10 @@ async fn observed(storage: &Storage, key: &str) -> TestResult<Option<ObservedEnt
     let page =
         collect_listing(storage.namespace()?.list(request), CollectLimits::UNBOUNDED).await?;
     let (entries, failures) = page.into_descriptors(&root);
-    assert!(failures.is_empty());
+    assert_eq!(
+        failures,
+        [] as [data_mover::model::EntryOperationFailure; 0]
+    );
     entries
         .into_iter()
         .find(|entry| entry.path.as_str() == key)

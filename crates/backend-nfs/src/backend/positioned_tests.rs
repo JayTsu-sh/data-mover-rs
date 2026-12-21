@@ -50,7 +50,7 @@ async fn hash_checkpoint_larger_than_legacy_pointer_uses_negotiated_io_and_resto
         stage.restored_checkpoint().ok_or("checkpoint")?.hash,
         encoded
     );
-    assert!(stage.checkpoint_ranges().is_empty());
+    assert_eq!(stage.checkpoint_ranges(), [] as [std::ops::Range<u64>; 0]);
     second.discard(stage).await?;
     Ok(())
 }

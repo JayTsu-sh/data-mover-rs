@@ -73,7 +73,7 @@ async fn ready_and_published_resume_verify_the_final_without_recreating_a_stage(
         );
         publish(&adapter, &stage, PAYLOAD).await?;
         adapter.release_hash_checkpoint(&stage).await?;
-        assert!(root.artifacts_left()?.is_empty());
+        assert_eq!(root.artifacts_left()?, [] as [String; 0]);
         assert_eq!(std::fs::read(root.0.join("dir/final.bin"))?, PAYLOAD);
     }
     Ok(())

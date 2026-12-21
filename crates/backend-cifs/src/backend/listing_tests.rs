@@ -274,7 +274,10 @@ async fn reopening_is_bounded_and_other_failures_are_not_retried() -> Result {
     let fake = Arc::new(FakeCifs::new().flat("d", FILES));
     fake.open_fault(fault("d", 0, access_denied, 1));
     let (pages, failure) = drain(listing(&fake, "d", CancellationToken::new())).await;
-    assert!(pages.is_empty());
+    assert_eq!(
+        pages,
+        [] as [data_mover_storage_core::storage::ListingPage; 0]
+    );
     assert_eq!(
         class(&failure.ok_or("the listing failed")?),
         FailureClass::PermissionDenied

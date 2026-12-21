@@ -297,7 +297,7 @@ fn high_offsets_and_size_arithmetic_never_wrap() {
     small.observe(3, &[]).unwrap();
     assert!(!small.covers(0..4));
     assert!(!small.covers(4..3));
-    assert!(small.missing_ranges(4..3).is_empty());
+    assert_eq!(small.missing_ranges(4..3), [] as [std::ops::Range<u64>; 0]);
 }
 
 #[test]

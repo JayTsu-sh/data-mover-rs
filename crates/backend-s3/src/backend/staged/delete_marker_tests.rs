@@ -142,7 +142,7 @@ async fn a_removed_null_version_is_reported() -> TestResult {
             marker: None
         }
     );
-    assert!(history(&protocol, "n/").await?.is_empty());
+    assert_eq!(history(&protocol, "n/").await?, [] as [String; 0]);
     Ok(())
 }
 

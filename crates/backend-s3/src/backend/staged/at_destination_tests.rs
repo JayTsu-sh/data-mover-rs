@@ -243,7 +243,7 @@ async fn a_resumable_upload_writes_its_pointer_at_once_and_recovers_from_its_che
     publish_and_verify(&destination, &stage, &data).await?;
     assert_eq!(protocol.objects.lock().await.get(FINAL), Some(&data));
     assert!(pointer(&protocol).await.is_none());
-    assert!(uploads(&protocol).await?.is_empty());
+    assert_eq!(uploads(&protocol).await?, [] as [String; 0]);
     assert_eq!(*protocol.puts.lock().await, 1);
     Ok(())
 }
@@ -265,7 +265,7 @@ async fn a_small_or_unresumable_upload_writes_no_pointer() -> TestResult {
         assert!(!stage.recovery_enabled());
         publish_and_verify(&destination, &stage, &data).await?;
         assert_eq!(*protocol.puts.lock().await, 0, "{size} {resume:?}");
-        assert!(uploads(&protocol).await?.is_empty());
+        assert_eq!(uploads(&protocol).await?, [] as [String; 0]);
     }
     Ok(())
 }
@@ -323,7 +323,7 @@ async fn a_failed_pointer_at_prepare_aborts_the_new_upload() -> TestResult {
         (FailureClass::Corruption, Transience::Transient)
     );
     assert_eq!(*protocol.multipart_begins.lock().await, 1);
-    assert!(uploads(&protocol).await?.is_empty());
+    assert_eq!(uploads(&protocol).await?, [] as [String; 0]);
     assert!(pointer(&protocol).await.is_none());
     Ok(())
 }
@@ -593,7 +593,7 @@ async fn an_ambiguous_completion_failure_reports_the_final_key_changed() -> Test
         assert_eq!(uploads(&protocol).await?.len(), 1, "still listed");
         destination.discard(stage).await?;
         assert!(pointer(&protocol).await.is_none());
-        assert!(uploads(&protocol).await?.is_empty());
+        assert_eq!(uploads(&protocol).await?, [] as [String; 0]);
     }
     Ok(())
 }
@@ -667,7 +667,7 @@ async fn a_discard_removes_the_pointer_before_the_abort() -> TestResult {
     );
     destination.discard(stage).await?;
     assert!(pointer(&protocol).await.is_none());
-    assert!(uploads(&protocol).await?.is_empty());
+    assert_eq!(uploads(&protocol).await?, [] as [String; 0]);
     assert_eq!(
         protocol.objects.lock().await.get(FINAL),
         Some(&Bytes::from_static(b"previous"))
@@ -694,7 +694,7 @@ async fn a_small_object_cleans_up_a_leftover_pointer() -> TestResult {
         }
     );
     assert!(pointer(&protocol).await.is_none());
-    assert!(uploads(&protocol).await?.is_empty());
+    assert_eq!(uploads(&protocol).await?, [] as [String; 0]);
     destination.write(&stage, chunks(&data)).await?;
     publish_and_verify(&destination, &stage, &data).await?;
     assert_eq!(*protocol.multipart_begins.lock().await, 1);
@@ -865,7 +865,7 @@ async fn cancel_complete(stall_abort: bool) -> TestResult {
         return Ok(());
     }
     destination.discard(stage).await?;
-    assert!(uploads(&protocol).await?.is_empty());
+    assert_eq!(uploads(&protocol).await?, [] as [String; 0]);
     assert!(pointer(&protocol).await.is_none());
     Ok(())
 }

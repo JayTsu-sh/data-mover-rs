@@ -92,7 +92,7 @@ async fn stale_discard_and_failed_publication_cleanup_preserve_the_new_owner() -
         }
         assert_eq!(std::fs::read(&final_path)?, final_bytes);
         new_adapter.discard(new_stage).await?;
-        assert!(root.artifacts_left()?.is_empty());
+        assert_eq!(root.artifacts_left()?, [] as [String; 0]);
         assert_eq!(std::fs::read(final_path)?, final_bytes);
     }
     Ok(())
@@ -138,7 +138,7 @@ async fn release_cleans_up_under_its_existing_gate_without_relocking() -> TestRe
         adapter.release_hash_checkpoint(&stage),
     )
     .await??;
-    assert!(root.artifacts_left()?.is_empty());
+    assert_eq!(root.artifacts_left()?, [] as [String; 0]);
     assert_eq!(std::fs::read(root.0.join("dir/final.bin"))?, PAYLOAD);
     Ok(())
 }

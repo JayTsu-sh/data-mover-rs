@@ -266,7 +266,7 @@ async fn cancellation_is_a_terminal_not_an_entry_failure() -> io::Result<()> {
     assert!(session.next_item(&mut traversal_completed).await.is_some());
     cancel.cancel();
     let items = drain(&mut session).await;
-    assert!(items.is_empty());
+    assert_eq!(items, [] as [crate::traversal::events::TraversalItem; 0]);
     assert_eq!(session.finish().await, Ok(TraversalOutcome::Cancelled));
     Ok(())
 }

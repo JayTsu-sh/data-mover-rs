@@ -306,12 +306,12 @@ async fn completion_before_tags_cannot_recover_as_success() -> TestResult {
     assert!(failure.final_destination_changed());
     assert!(failure.has_pending_cleanup());
     assert!(protocol.objects.lock().await.contains_key(&pointer));
-    assert!(
+    assert_eq!(
         protocol
             .get_tags("file", None)
             .await
-            .map_err(|e| format!("{e:?}"))?
-            .is_empty()
+            .map_err(|e| format!("{e:?}"))?,
+        [] as [data_mover_model::ObjectTag; 0]
     );
     Ok(())
 }

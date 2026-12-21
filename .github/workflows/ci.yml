@@ -96,6 +96,9 @@ jobs:
       - name: Feature isolation and minimal consumer contracts
         run: python3 tests/feature_matrix.py
 
+      - name: Install Clippy toolchain (1.100.1)
+        run: rustup toolchain install 1.100.1 --profile minimal --component clippy
+
       - name: cargo clippy (all targets, deny warnings)
         run: python3 .claude/skills/quality-clippy/scripts/run.py
 

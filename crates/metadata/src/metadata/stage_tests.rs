@@ -753,7 +753,10 @@ async fn directory_replacement_or_unsupported_role_refuses_the_whole_batch() {
         assert!(
             matches!(failure.storage_error(), Some(StorageRoleFailure::Entry(error)) if error.class() == class)
         );
-        assert!(target.applied_families().is_empty());
+        assert_eq!(
+            target.applied_families(),
+            [] as [data_mover_model::MetadataFamily; 0]
+        );
     }
 }
 

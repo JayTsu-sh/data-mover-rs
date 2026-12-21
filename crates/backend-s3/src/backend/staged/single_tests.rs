@@ -332,7 +332,7 @@ async fn verification_reads_our_version_and_detects_a_later_overwrite() -> TestR
         .await?;
     assert_eq!(evidence.blake3, *blake3::hash(&payload).as_bytes());
     let reads = protocol.range_observations.lock().await.clone();
-    assert!(!reads.is_empty());
+    assert_ne!(reads, [] as [crate::backend::protocol::S3ObjectFacts; 0]);
     for read in reads {
         assert_eq!(read.version_id.as_deref(), Some(version.as_str()));
         assert_eq!(read.etag, etag_of(&payload));
@@ -372,7 +372,7 @@ async fn unversioned_verification_reads_with_our_etag_and_detects_a_later_overwr
         .verify(&stage, verify_request(&payload, &published))
         .await?;
     let reads = protocol.range_observations.lock().await.clone();
-    assert!(!reads.is_empty());
+    assert_ne!(reads, [] as [crate::backend::protocol::S3ObjectFacts; 0]);
     for read in reads {
         assert_eq!(read.version_id, None);
         assert_eq!(read.etag, etag_of(&payload));
@@ -464,12 +464,12 @@ async fn staged_tags_are_set_on_the_published_object() -> TestResult {
             CancellationToken::new(),
         )
         .await?;
-    assert!(
+    assert_eq!(
         protocol
             .get_tags("final", None)
             .await
-            .map_err(|error| format!("{error:?}"))?
-            .is_empty()
+            .map_err(|error| format!("{error:?}"))?,
+        [] as [data_mover_model::ObjectTag; 0]
     );
     destination
         .publish(&stage, publish_request(&payload))

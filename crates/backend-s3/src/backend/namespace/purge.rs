@@ -616,7 +616,13 @@ mod tests {
         let error = result.assert_error("held version failed");
         assert_eq!(error.version, Some(SourceVersion::Id("held".into())));
         assert_eq!(*error.source, denied);
-        assert!(error.additional.is_empty());
+        assert_eq!(
+            error.additional,
+            [] as [(
+                data_mover_model::SourceVersion,
+                data_mover_storage_core::storage::StorageRoleFailure
+            ); 0]
+        );
         assert!(batch_result(&key, &versions, vec![Ok(()), Ok(()), Ok(())]).is_ok());
         Ok(())
     }

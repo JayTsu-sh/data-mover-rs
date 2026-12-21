@@ -353,7 +353,13 @@ async fn reject_ambiguous(
     if args.allow_heuristic {
         assert_eq!(occurrences, 2);
     }
-    assert!(pairs(ctx, ctx, &case.original_scan, &entries).is_empty());
+    assert_eq!(
+        pairs(ctx, ctx, &case.original_scan, &entries),
+        [] as [(
+            &data_mover::model::ObservedEntry,
+            &data_mover::model::ObservedEntry
+        ); 0]
+    );
     println!(
         "PASS hardlink ambiguity falls back: candidate_count={occurrences} usable_unique={}",
         occurrences == 1 && args.allow_heuristic
@@ -368,7 +374,13 @@ async fn reject_ambiguous(
         RenamePolicy::AllowHeuristic,
     );
     assert!(!ctx.permits_matching(&other));
-    assert!(pairs(ctx, &other, &case.original_scan, &case.renamed_scan).is_empty());
+    assert_eq!(
+        pairs(ctx, &other, &case.original_scan, &case.renamed_scan),
+        [] as [(
+            &data_mover::model::ObservedEntry,
+            &data_mover::model::ObservedEntry
+        ); 0]
+    );
     assert_eq!(ctx.permits_matching(ctx), args.allow_heuristic);
     println!("PASS scope mismatch + policy gate + independent entry kind check");
     Ok(())

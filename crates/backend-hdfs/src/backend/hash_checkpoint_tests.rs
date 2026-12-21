@@ -72,7 +72,7 @@ async fn source_intent_persistence_does_not_promote_unflushed_writes() -> TestRe
     let saved = pointer(&protocol).await?;
     let data = checkpoint(&saved)?;
     assert_eq!(saved.durable_prefix, Some(0));
-    assert!(data.ranges.is_empty());
+    assert_eq!(data.ranges, [] as [std::ops::Range<u64>; 0]);
     assert!(stage.recovery_enabled());
     assert!(RangeHash::decode(&data.hash, PAYLOAD.len() as u64)?.covers(0..PAYLOAD.len() as u64));
     assert_eq!(protocol.checkpoint_io_counts(), (1, 0, 0));

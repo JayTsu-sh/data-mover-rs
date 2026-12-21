@@ -121,7 +121,7 @@ fn a_projected_child_object_keeps_its_slash_and_validates_its_kind() {
     page.push_child_object(&parent, descriptor("p/d/"));
     assert_eq!(names(&page), ["d/"]);
     let (entries, failures) = page.clone().into_descriptors(&parent);
-    assert!(failures.is_empty());
+    assert_eq!(failures, [] as [data_mover_model::EntryOperationFailure; 0]);
     assert_eq!(entries[0].path, path("p/d/"));
     assert_eq!(
         page.children[0]
@@ -134,7 +134,10 @@ fn a_projected_child_object_keeps_its_slash_and_validates_its_kind() {
     page.children[0].kind = EntryKind::Directory;
     assert!(page.children[0].clone().into_descriptor(&parent).is_err());
     let (entries, failures) = page.into_descriptors(&parent);
-    assert!(entries.is_empty());
+    assert_eq!(
+        entries,
+        [] as [crate::storage::descriptor::SourceDescriptor; 0]
+    );
     assert_eq!(failures.len(), 1);
     for invalid in ["p/", "p/d//", "p/a/b/", "p/./", "p/../", "other/d/"] {
         let mut page = ListingPage::default();
@@ -258,7 +261,10 @@ fn an_empty_name_at_the_storage_root_is_refused() {
     not_a_file.kind = EntryKind::Directory;
     let (kept, refused) =
         ListingPage::new(vec![not_a_file], Vec::new(), 0).into_descriptors(&path("p/d"));
-    assert!(kept.is_empty());
+    assert_eq!(
+        kept,
+        [] as [crate::storage::descriptor::SourceDescriptor; 0]
+    );
     assert_eq!(refused.len(), 1, "a directory object is always a file");
     let failed: Vec<(FailureClass, &str)> = failures
         .iter()
@@ -278,7 +284,10 @@ fn an_empty_name_at_the_storage_root_is_refused() {
 fn listed_child_new_still_refuses_an_empty_name() {
     assert!(ListedChild::new("", EntryKind::File, Some(1), identity("x")).is_err());
     let page = ListingPage::from_descriptors(&path("p/d"), vec![descriptor("p/d/")], vec![], 0);
-    assert!(page.children.is_empty());
+    assert_eq!(
+        page.children,
+        [] as [crate::storage::listing::child::ListedChild; 0]
+    );
     assert_eq!(page.failures.len(), 1);
 }
 
@@ -536,9 +545,9 @@ fn descriptor_round_trip_borrows_the_leaf_and_moves_the_original_path() {
     assert_eq!(names(&page), ["文件"]);
     assert_eq!(page.children[0].name().as_ptr(), leaf);
     let (moved, failures) = page.clone().into_descriptors(&path("elsewhere"));
-    assert!(failures.is_empty());
+    assert_eq!(failures, [] as [data_mover_model::EntryOperationFailure; 0]);
     assert_eq!(moved[0].path, path("elsewhere/文件"));
     let (same, failures) = page.into_descriptors(&parent);
-    assert!(failures.is_empty());
+    assert_eq!(failures, [] as [data_mover_model::EntryOperationFailure; 0]);
     assert_eq!(same[0].path.as_str().as_ptr(), address);
 }

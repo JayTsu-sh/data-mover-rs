@@ -76,7 +76,7 @@ async fn hash_only_pointer_does_not_flush_or_promote_confirmed_writes() -> TestR
     destination.persist_hash_checkpoint(&stage).await?;
     assert_eq!(protocol.flushes.load(Ordering::SeqCst), 0);
     let saved = checkpoint(&protocol)?;
-    assert!(saved.ranges.is_empty());
+    assert_eq!(saved.ranges, [] as [std::ops::Range<u64>; 0]);
     assert_eq!(saved.prefix(), 0);
     assert!(destination.release_hash_checkpoint(&stage).await.is_err());
     destination.discard(stage).await?;
@@ -201,8 +201,11 @@ async fn failed_flush_never_promotes_confirmed_ranges() -> TestResult {
     destination.persist_hash_checkpoint(&stage).await?;
     protocol.fail_flush.store(true, Ordering::SeqCst);
     assert!(write(&destination, &stage, b"abcdef").await.is_err());
-    assert!(stage.checkpoint_ranges().is_empty());
-    assert!(checkpoint(&protocol)?.ranges.is_empty());
+    assert_eq!(stage.checkpoint_ranges(), [] as [std::ops::Range<u64>; 0]);
+    assert_eq!(
+        checkpoint(&protocol)?.ranges,
+        [] as [std::ops::Range<u64>; 0]
+    );
     protocol.fail_flush.store(false, Ordering::SeqCst);
     destination.discard(stage).await?;
     Ok(())
@@ -237,7 +240,7 @@ async fn published_hash_pointer_is_retained_until_retryable_release() -> TestRes
         assert!(file(&protocol, &name(ArtifactKind::Pointer, false)).is_some());
         destination.release_hash_checkpoint(&stage).await?;
         destination.release_hash_checkpoint(&stage).await?;
-        assert!(artifacts_left(&protocol).is_empty());
+        assert_eq!(artifacts_left(&protocol), [] as [String; 0]);
         assert_eq!(file(&protocol, "dir/final.bin"), Some(b"abcdef".to_vec()));
     }
     Ok(())

@@ -272,7 +272,7 @@ async fn fresh_permissions_match_existing_role_and_preserve_false_listing_and_pe
     }
     for directory in ["", "tree"] {
         let (children, failures) = listed(&namespace, &StoragePath::new(directory)?).await?;
-        assert!(failures.is_empty());
+        assert_eq!(failures, [] as [data_mover_model::EntryOperationFailure; 0]);
         assert!(children.iter().all(|child| child.permissions.is_none()));
     }
     assert_eq!(std::fs::read(root.path().join("tree/file"))?, b"payload");
