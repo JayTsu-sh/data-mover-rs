@@ -1,4 +1,5 @@
 //! Same-bucket rename preserves object metadata and tags without downloading object bytes.
+use super::multipart::CompletionMode;
 use super::{
     ProvideErrorMetadata, S3NativeCopySource, S3ProtocolFailure, S3Result, S3Storage,
     s3_role_remote_failure,
@@ -149,7 +150,9 @@ async fn multipart(
             parts.push((number, etag));
             start = end;
         }
-        S3Protocol::complete_multipart(storage, to, &upload, &parts).await?;
+        storage
+            .role_complete_multipart(to, &upload, &parts, CompletionMode::Rename)
+            .await?;
         Ok(())
     }
     .await;

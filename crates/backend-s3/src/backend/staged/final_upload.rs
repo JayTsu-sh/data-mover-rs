@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::super::S3WriteFacts;
@@ -37,6 +38,7 @@ pub(super) struct FinalUpload {
 
 #[derive(Default)]
 pub(super) struct UploadState {
+    pub(super) cleanup_deadline: Option<Instant>,
     /// H from the last successful pointer PUT, never merely the producer's in-memory hash.
     pub(super) anchored_hash: Option<crate::storage::range_hash::RangeHash>,
     /// Every part the completion names (number, `ETag`): the resumed prefix, then what `write`

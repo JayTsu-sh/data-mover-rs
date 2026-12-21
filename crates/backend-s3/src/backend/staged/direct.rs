@@ -13,11 +13,15 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::super::source::{cancelled, classified_entry, entry, role_failure};
 use super::super::{S3Protocol, S3ProtocolFailure, S3WriteFacts, composite_etag};
-use super::completion::completed_object;
+use super::completion::{
+    CompletionFailure, cancel_cleanup_deadline, classify_completion, cleanup_until,
+    completed_object,
+};
 use super::direct_cleanup::DirectCleanup;
 use super::parts::{PartTarget, UploadedParts};
 use super::{S3StagedDestination, cleanup_result, limits, planned_part_size, single, streaming};
@@ -33,6 +37,7 @@ const DIRECT_MARKER: &str = "\u{1}direct";
 
 /// A multipart `Direct` write to the final key.
 pub(super) struct DirectUpload {
+    cancel: CancellationToken,
     part_size: usize,
     /// The source's size, when known: a different byte count is never completed, since a
     /// `Direct` completion replaces the final object irreversibly.
@@ -43,6 +48,7 @@ pub(super) struct DirectUpload {
 
 #[derive(Default)]
 struct DirectState {
+    cleanup_deadline: Option<Instant>,
     /// The upload `write` began and has neither completed nor aborted.
     open: Option<String>,
     /// The completed object: its bytes and what the completion reported.
@@ -150,7 +156,7 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
         } else if let Some(size) = self.streamed_size(&path, request.source.size) {
             self.prepare_streaming(request, size, true).await?
         } else {
-            self.direct_upload_stage(request)?
+            self.direct_upload_stage(request, cancel)?
         };
         stage.set_direct(true);
         stage.set_durable_publication(false);
@@ -161,6 +167,7 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
     fn direct_upload_stage(
         &self,
         request: PrepareRequest,
+        cancel: &CancellationToken,
     ) -> Result<PreparedStage, StorageRoleFailure> {
         let path = request.final_destination.path();
         limits::refuse_multipart(self.protocol.bucket_capabilities(), path)?;
@@ -177,6 +184,7 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
         )
         .disable_recovery();
         stage.set_backend_state(Some(Arc::new(DirectUpload {
+            cancel: cancel.clone(),
             part_size,
             expected_size,
             state: Mutex::new(DirectState::default()),
@@ -218,7 +226,10 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
         {
             Ok(evidence) => Ok(evidence),
             Err(error) => {
-                self.abort_direct_upload(path, upload).await;
+                if upload.cancel.is_cancelled() {
+                    upload.lock().cleanup_deadline = Some(cancel_cleanup_deadline());
+                }
+                self.abort_direct_upload(stage).await;
                 Err(error)
             }
         }
@@ -284,9 +295,15 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
                 "the S3 Direct input differs from the source's size",
             ));
         }
-        let facts = self
-            .complete_direct(path, upload, upload_id, &sent, size)
-            .await?;
+        // write 没有单独的取消参数。取消后沿用失败清理，未确认的写入不能授权删除目标。
+        if upload.cancel.is_cancelled() {
+            return Err(cancelled(path, Operation::Write));
+        }
+        let facts = tokio::select! {
+            biased;
+            result = self.complete_direct(path, upload, upload_id, &sent, size) => result?,
+            () = upload.cancel.cancelled() => return Err(cancelled(path, Operation::Write)),
+        };
         let mut upload_state = upload.lock();
         upload_state.open = None;
         upload_state.written = Some((size, facts));
@@ -323,13 +340,25 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
                     .confirmed(size, &facts, self.protocol.versioning_enabled());
                 facts
             }
-            Err(failure) => {
-                if single::definite_refusal(&failure) {
+            Err(failure) => match classify_completion(&failure) {
+                CompletionFailure::Refused => {
                     upload.cleanup.refused();
+                    return Err(role_failure(path, Operation::Write, failure));
                 }
-                self.settle_direct_completion(path, upload_id, size, expected.as_deref(), failure)
+                CompletionFailure::Reported => {
+                    return Err(role_failure(path, Operation::Write, failure));
+                }
+                CompletionFailure::Uncertain => {
+                    self.settle_direct_completion(
+                        path,
+                        upload_id,
+                        size,
+                        expected.as_deref(),
+                        failure,
+                    )
                     .await?
-            }
+                }
+            },
         };
         match expected {
             Some(expected)
@@ -387,22 +416,12 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
     /// stage to discard later, so an upload whose abort fails both times is left to the next
     /// `Direct` write of the key (which aborts the uploads it finds there) or to the bucket's
     /// lifecycle rule; it is logged.
-    async fn abort_direct_upload(&self, path: &StoragePath, upload: &DirectUpload) {
-        let Some(upload_id) = upload.lock().open.clone() else {
-            return;
-        };
+    async fn abort_direct_upload(&self, stage: &PreparedStage) {
         for attempt in 1..=2 {
-            let aborted = self
-                .protocol
-                .abort_multipart(path.as_str(), &upload_id)
-                .await;
-            match cleanup_result(path, aborted) {
-                Ok(()) => {
-                    upload.lock().open = None;
-                    return;
-                }
+            match self.discard_direct(stage).await {
+                Ok(()) => return,
                 Err(error) => {
-                    tracing::warn!(path = %path.as_str(), attempt, ?error, "could not abort a Direct S3 upload");
+                    tracing::warn!(path = %stage.final_destination().path().as_str(), attempt, ?error, "could not abort a Direct S3 upload");
                 }
             }
         }
@@ -424,11 +443,15 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
         let Some(upload_id) = upload.lock().open.clone() else {
             return Ok(());
         };
-        let aborted = self
-            .protocol
-            .abort_multipart(path.as_str(), &upload_id)
-            .await;
-        cleanup_result(path, aborted)?;
+        let deadline = upload.lock().cleanup_deadline;
+        cleanup_until(path, deadline, async {
+            let aborted = self
+                .protocol
+                .abort_multipart(path.as_str(), &upload_id)
+                .await;
+            cleanup_result(path, aborted)
+        })
+        .await?;
         upload.lock().open = None;
         Ok(())
     }

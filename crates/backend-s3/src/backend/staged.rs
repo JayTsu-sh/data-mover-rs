@@ -543,7 +543,13 @@ impl<P: S3Protocol + 'static> StagedDestination for S3StagedDestination<P> {
         }
         let upload =
             at_destination::of(&stage).ok_or_else(|| foreign(&stage, Operation::Namespace))?;
-        self.discard_final_upload(&stage, upload).await
+        let deadline = upload.lock().cleanup_deadline;
+        completion::cleanup_until(
+            stage.final_destination().path(),
+            deadline,
+            self.discard_final_upload(&stage, upload),
+        )
+        .await
     }
 
     /// Every S3 stage writes the final key itself — a single PUT or `CopyObject`, a `Direct`
