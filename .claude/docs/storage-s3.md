@@ -247,7 +247,7 @@ MinIO 2023 不支持条件创建，对新 key 也回 404 NoSuchKey → 映射成
   上前人留下的 upload（`list_uploads`，失败只告警），**在 `write` 里**才 `CreateMultipartUpload`（写之前就失败的
   传输不会留 upload），每段带 `Content-MD5`（MD5 在 `spawn_blocking` 里算），Complete。各段 `ETag` 都等于本段 MD5
   （SSE-KMS 下不是）且对象 `ETag` 是 `…-N` 形式时，必须等于各段 `ETag` 的复合值（否则条目 `Corruption` / Permanent；
-  MinIO 实测一致）。Complete 任何失败（回复丢失、SDK 重试后 `NoSuchUpload`……）→ HEAD，大小与复合 `ETag` 都对才算
+  MinIO 实测一致）。Complete 明确拒绝时直接失败。结果未知（如回复丢失）时复核目标，大小与复合 `ETag` 都对才算
   完成。任何失败都在 `write` 里 abort（试两次；引擎不保留失败的 Direct stage，仍 abort 不掉的 upload 留给下一次
   同 key 的 Direct 写或桶的 lifecycle 规则）。
 - `publish` 只返回写入事实（带 versionId）；`verification_point` = `AfterPublish`，按版本 / `If-Match` 读最终对象；
@@ -260,7 +260,14 @@ MinIO 2023 不支持条件创建，对新 key 也回 404 NoSuchKey → 映射成
 - `S3Protocol::upload_part` 每段带 `Content-MD5`（不符 → `BadDigest`，条目 `Corruption` / Transient）；
   `complete_multipart` 返回 `S3WriteFacts`（对象 `ETag` + 规范化后的 versionId）；`list_uploads(key)` 只返回
   **恰好这个 key** 上进行中的 upload id（按前缀列再过滤 `Key == key`：MinIO 只按精确 key 列，AWS / Ceph /
-  StorageGRID 按前缀列）。实现在 `src/storage/backends/s3/client/role_protocol/multipart.rs`。
+  StorageGRID 按前缀列）。实现在 `crates/backend-s3/src/backend/client/role_protocol/multipart.rs`。
+  网关可能先回 HTTP 200，合并分片期间不发正文。仅 Direct 和暂存发布的 Complete 关闭下载停滞保护，默认总时限 300 秒，
+  普通请求仍为 30 秒。显式正整数 `S3_OPERATION_TIMEOUT` 同时覆盖两者。连接、首字节超时与上传保护不变。
+  SDK 解析最终 XML，HTTP 200 内嵌的服务错误（包括省略 Code）不能被相同内容的旧对象掩盖，不自动重发。Direct 在 write、暂存模式在 publish
+  等待 Complete 时可取消，取消不能证明未提交。未确认的写入不授予删除最终对象的权限。
+  取消在途 Complete 后，Direct 与暂存路径各自的清理共用本次取消后两秒的预算，超时则保留清理未确认的证据。
+  同桶分片重命名没有取消令牌，合并使用普通操作的总时限和响应停滞保护。
+  慢合并会延长请求、分片清单和并发槽位的占用，未增加并发或整文件缓冲。
 - `composite_etag(part_etags)`（`protocol.rs`）：`"<各段二进制 MD5 拼接后的 MD5>-<段数>"`；任一段 `ETag`
   不是带引号的 32 位 hex MD5（SSE-KMS 等）→ `None`，不做检查。
 - `InvalidPart` / `InvalidPartOrder` → 条目 `Conflict` / Permanent；`EntityTooSmall` → 条目 `Corruption` / Permanent。
@@ -392,15 +399,12 @@ MinIO 2023 不支持条件创建，对新 key 也回 404 NoSuchKey → 映射成
 - **最终 key 从不发普通 DELETE**：审计过所有路径，只有 artifact（指针；C19 前还有 temp key）会被普通删除。`MemoryS3` 记录每个
   普通删除，`plain_deletes_of_final_keys()` 在所有版本化测试里断言为空（`the_fake_records_plain_deletes_of_final_keys`
   证明这个断言有效）。
-- **Complete 结果不明**（`staged/completion.rs`）：最终 key 分段上传 —— 不是提交前的明确拒绝、`ListParts` 回
-  `NoSuchUpload`（调用约定下 = 已提交）→ ListObjectVersions，**最新**条目是版本（不是删除标记）且大小 + 复合 ETag
-  对上 → 认领它的版本作 `destination_version`（未开版本的桶列成 `"null"` → 不认领；列不出版本或列表为空 → 退回
-  HEAD，不认领；残余风险：任何在完成前 abort 了我们上传的东西 —— 桶的 lifecycle 规则、另一个写者 prepare 时的
-  `abort_uploads` —— 也回 `NoSuchUpload`，若最新版本恰是内容相同的旧对象，会认领那个旧版本；另一个写者随后写入的
-  相同内容也会被认领 —— 字节仍相同，只是版本未必是我们的 Complete 产生的）；
-  否则 `Conflict`、最终 key 已变。C15c 的 `final_destination_changed` 规则不变。`Direct`：先 abort —— 回
-  `NoSuchUpload`（已完成）→ 同上认领；abort 成功（我们的没完成）或失败 → 仍按 C14c 只 HEAD 比对，相同的旧对象算写成，
-  但**不认领版本**。
+- **Complete 结果不明**（`staged/completion.rs`）。暂存发布在丢失回复且 `ListParts` 返回
+  `NoSuchUpload` 后，核验最新对象的大小和复合 ETag。最新版本不能是删除标记。
+  无法列版本时按现有规则回退到 HEAD。上传消失也可能来自中止或生命周期清理。
+  匹配的版本只能用作读取锚点，`reported_version` 为 `None`，不认领为本次创建版本。
+  `Direct` 先中止上传。返回 `NoSuchUpload` 时同样核验，其他结果按 C14c 用 HEAD 比对。
+  同内容旧对象可满足丢回复后的写入条件，但不能抵消已经解析的错误 XML。
 - 暂停版本：PUT 回 `x-amz-version-id: null`（RustFS 不回，见上），MinIO 的 Complete 不回版本头 → `destination_version` 都是 `None`。
 - **原生 S3→S3 的 temp key 路径**（历史：C18 起只在开关关掉时可达，C19 已删，下面的 `delete_temp_key` 随之删除）：temp key 按 key 名只属于这个 stage，删除改为 `publication::delete_temp_key`
   —— 列出它的每个条目（版本、删除标记、`"null"` 版本都算）逐个按 id 删（版本化桶里普通删除会把整份对象留在删除标记

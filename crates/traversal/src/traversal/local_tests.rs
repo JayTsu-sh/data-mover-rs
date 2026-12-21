@@ -145,6 +145,90 @@ async fn literal_backslash_is_distinct_from_nested_path() -> io::Result<()> {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn backslash_directory_keeps_readable_children_and_lossless_failure_identity()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    use futures::StreamExt as _;
+
+    use crate::storage::backends::local::connect_backend;
+    use crate::storage::{LocalBackendConfig, read_current_range};
+
+    let root = tempfile::tempdir()?;
+    std::fs::create_dir(root.path().join(r"a\b"))?;
+    std::fs::create_dir_all(root.path().join("a/b"))?;
+    std::fs::write(root.path().join(r"a\b/inner.txt"), b"literal")?;
+    std::fs::write(root.path().join("a/b/inner.txt"), b"nested")?;
+    std::fs::write(
+        root.path()
+            .join(r"a\b")
+            .join(OsStr::from_bytes(b"bad-\xff")),
+        b"bad",
+    )?;
+
+    let storage = connect_backend(LocalBackendConfig {
+        root: root.path().to_path_buf(),
+        read_concurrency: NonZeroUsize::MIN,
+        write_concurrency: NonZeroUsize::MIN,
+        read_chunk_bytes: None,
+        write_chunk_bytes: None,
+        rename_context: None,
+    })?;
+    let mut session =
+        StorageTraversalSource::new(&storage)?.traverse(request(CancellationToken::new(), 2));
+    let items = drain(&mut session).await;
+    let completion = completed(session.finish().await?)?;
+    assert_eq!(completion.totals.failed_children, 1);
+    assert_eq!(completion.totals.listing_failures, 0);
+    assert!(entry_paths(&items).iter().any(|path| path == r"a\b"));
+    let failures: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            TraversalItem::Failure(failure) if failure.scope == FailureScope::Child => {
+                Some(&failure.failure)
+            }
+            _ => None,
+        })
+        .collect();
+    let [failure] = failures.as_slice() else {
+        panic!("expected one child failure")
+    };
+    assert_eq!(failure.path().as_str(), r"a\b");
+    assert!(failure.diagnostic().contains("\\xff"));
+    assert!(failure.identity().is_some());
+
+    let read_source = storage.read_source()?;
+    for (name, expected) in [
+        (r"a\b/inner.txt", b"literal".as_slice()),
+        ("a/b/inner.txt", b"nested".as_slice()),
+    ] {
+        let entry = items
+            .iter()
+            .find_map(|item| match item {
+                TraversalItem::Entry(entry) if entry.path().as_str() == name => Some(entry),
+                _ => None,
+            })
+            .ok_or("missing scanned file")?;
+        let mut chunks = read_current_range(
+            &*read_source,
+            entry.path().clone(),
+            None,
+            NonZeroUsize::MIN,
+            CancellationToken::new(),
+        )
+        .await?;
+        let mut content = Vec::new();
+        while let Some(chunk) = chunks.next().await {
+            content.extend_from_slice(&chunk?.data);
+        }
+        assert_eq!(content, expected);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn traversal_applies_one_optional_metadata_plan_to_each_entry() -> io::Result<()> {
     use crate::model::{MetadataObservation, MetadataProvenance};
 
