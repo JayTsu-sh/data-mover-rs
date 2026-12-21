@@ -3,7 +3,7 @@ use futures::{FutureExt as _, StreamExt as _};
 
 use super::arena::{Key, Stage};
 use super::publish::{Phase, Published, Target};
-use super::{Acknowledged, Boundary, Runner};
+use super::{Acknowledged, ListingState, Runner};
 use crate::traversal::{ListingOutcome, TraversalTerminalFailure};
 
 impl Runner {
@@ -341,7 +341,7 @@ impl Runner {
         if !live.eof || live.files != 0 || live.children != 0 || live.bundles != 0 {
             return Err(TraversalTerminalFailure::Internal);
         }
-        debug_assert!(matches!(node.boundary, Boundary::PolicyBoundary));
+        debug_assert!(matches!(node.boundary, ListingState::PolicyBoundary));
         self.totals.absorb(&node.counts);
         debug_assert!(node.charge.bytes() >= super::arena::storage_bytes());
         if let Some(parent) = live.parent {

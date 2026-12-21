@@ -18,6 +18,8 @@ use crate::model::{BackendSessionFailure, FailureClass, Transience};
 use crate::storage::{BackendConnectError, Storage, StorageRoleFailure};
 
 mod attempt;
+pub(super) mod controlled_connection;
+pub(super) mod controlled_listing;
 mod counters;
 use counters::RecoveryCounters;
 pub use counters::TraversalRecoveryCounters;
@@ -36,7 +38,7 @@ pub type TraversalReconnect =
 /// Ordinary traversals do not enable this policy implicitly.
 #[derive(Clone, Copy, Debug)]
 pub struct TraversalRecoveryPolicy {
-    /// 从检查点继续（允许重放），或从根重新开始并先交付 Resumed。
+    /// 普通遍历可按检查点继续或重启根目录。受控遍历仅用 `RestartRoot` 在原会话内校验并续读。
     pub resume: TraversalRecoveryResume,
     /// A native operation deadline; `None` preserves native protocol deadlines.
     pub operation_timeout: Option<Duration>,
@@ -101,8 +103,9 @@ impl TraversalRecoveryStatus {
 /// Active directories may be replayed. Delivered items keep their order and complete history
 /// groups; completion totals describe the final resumed traversal, as for ordinary resume.
 /// Checkpoint mode preserves the caller's checkpoint visibility and cancellation draining.
-/// `RestartRoot` disables checkpoints and stops immediately on cancellation; each reconnection
-/// emits Resumed before the restarted root's output so consumers can discard attempt state.
+/// `RestartRoot` disables checkpoints and stops immediately on cancellation. Ordinary scans emit
+/// Resumed before replay. Controlled scans instead keep the original consumer session and verify
+/// the already delivered directory prefix on a fresh connection before continuing.
 ///
 /// # Errors
 /// Rejects invalid operation deadlines or unavailable traversal roles before starting.
@@ -112,14 +115,43 @@ pub fn recoverable_traversal(
     policy: TraversalRecoveryPolicy,
     reconnect: TraversalReconnect,
 ) -> Result<(TraversalSession, TraversalRecoveryStatus), ScanSetupError> {
-    if request.consumer_completion_budget.is_some() {
-        return Err(ScanSetupError::Configuration(
-            super::TraversalConfigurationError::ConsumerResumeUnsupported,
-        ));
-    }
-    let (source, signal) = ScanFailureSignal::source(initial, policy.operation_timeout)?;
     let failure = ScanFailureSignal::new(initial.kind(), policy.operation_timeout);
     let (state, receiver) = watch::channel(TraversalRecoveryState::Running { recoveries: 0 });
+    let counters = Arc::new(RecoveryCounters::default());
+    let status = TraversalRecoveryStatus {
+        counters: counters.clone(),
+        state: receiver,
+        failure: failure.clone(),
+    };
+    if request.consumer_completion_budget.is_some() {
+        if policy.resume != TraversalRecoveryResume::RestartRoot {
+            return Err(ScanSetupError::Configuration(
+                super::TraversalConfigurationError::ConsumerResumeUnsupported,
+            ));
+        }
+        if policy
+            .operation_timeout
+            .is_some_and(|timeout| timeout.is_zero())
+        {
+            return Err(ScanSetupError::InvalidDeadline);
+        }
+        let source = StorageTraversalSource::new(initial)?;
+        let mut failure = failure;
+        failure.native_limit = Some(Arc::new(tokio::sync::Semaphore::new(
+            request.max_inflight_operations.get().min(64),
+        )));
+        let connection = controlled_connection::Connection::new(
+            initial,
+            policy,
+            reconnect,
+            state,
+            failure,
+            counters,
+            request.cancel.clone(),
+        );
+        return Ok((source.traverse_recovering(request, connection), status));
+    }
+    let (source, signal) = ScanFailureSignal::source(initial, policy.operation_timeout)?;
     let (items, output) = channel::channel(DEFAULT_MAX_BUFFERED_ITEMS);
     let (completion, result) = oneshot::channel();
     let session = TraversalSession::new(
@@ -131,12 +163,6 @@ pub fn recoverable_traversal(
     let producer = TraversalProducer {
         items,
         completion: Some(completion),
-    };
-    let counters = Arc::new(RecoveryCounters::default());
-    let status = TraversalRecoveryStatus {
-        counters: counters.clone(),
-        state: receiver,
-        failure: failure.clone(),
     };
     let runner = Recovery {
         counters,

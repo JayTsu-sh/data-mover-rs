@@ -6,8 +6,8 @@ allocation. External `TraversalSource` adapters using the public `bounded`/`send
 refuse `Some(_)` explicitly. That producer cannot issue consumer work IDs.
 
 `StorageTraversalSource::traverse` supports `Some(byte_budget)` for unordered directory
-namespaces without directory objects. Scan checkpoints, resume positions and
-`recoverable_traversal` are refused before I/O. Source mutation capabilities are not required.
+namespaces without directory objects. Scan checkpoints and persisted resume positions are
+refused before I/O. Source mutation capabilities are not required.
 A file root is explicitly Unsupported in this mode, never an empty success.
 Root shape is checked using stat; the root is an internal barrier, never a consumer entry,
 never reobserved for ACL, and never finalized by this mode. The caller owns root metadata.
@@ -119,9 +119,26 @@ variable child can temporarily exceed the reservation and then fails typed befor
 work. There is no fixed byte bound on those opaque/transient allocations. Diagnostic copies
 retained for cancellation draining have the existing admitted-page/output ownership bound;
 completion credit is not a claim to measure their shared allocator footprint. Ordinary `None`
-keeps its existing scheduling/measurement behavior. No backend/model/SDK changes, restart-root
-replay or private recovery loop are introduced. Native source failures keep their typed causes.
+keeps its existing scheduling/measurement behavior. Native source failures keep their typed causes.
 The additional measurement/reservation cost has not been performance-certified against 5%.
+
+## Recovering source reads
+
+With a caller-selected `TraversalRecoveryResume::RestartRoot` policy, `recoverable_traversal`
+keeps the existing controlled session and its phase receipts. The existing `Checkpoint` policy
+remains unavailable for controlled walks. The first detected network failure starts one
+absolute deadline for reconnecting and verifying the failed reads. Concurrent retries share
+the connection and deadline. A fault reported by a retired connection retains that deadline.
+
+A failed listing reopens only its own directory. Before releasing a suffix it checks the
+directory's stable identity and verifies the ordered prefix already handed to the actor. The
+prefix uses fixed-size evidence and does not depend on a particular page split. A shorter or
+changed prefix, weak identity, or an ambiguous diagnostic prevents continuation. No directory
+prepare, file work, finalization, or scan totals are replayed. An older connection's deferred
+directory or observation also verifies identity when it first uses the new connection.
+Recovery checks make additional reads only on affected paths. The normal source path still
+uses the listing's native hints. A terminal session retains the typed final cause and publishes
+the initial network failure separately.
 
 Local deterministic tests exercise production scheduling, first-snapshot equality, gates,
 filters, byte/handle limits, cancellation and source/metadata errors. SourceMock exercises W=128,

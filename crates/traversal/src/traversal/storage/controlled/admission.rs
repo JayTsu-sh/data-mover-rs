@@ -84,11 +84,14 @@ impl Runner {
             child_depth: node.work.child_depth.saturating_add(1),
             filter_children: false,
             hint: None,
+            origin: None,
         };
         let work = position.map_or(&policy, |index| &node.page.below[index].value);
         let credit = position.map_or(0, |index| node.page.below[index].charge.bytes());
         let final_bytes = super::resources::entry_bytes(entry).saturating_add(Self::phase_bytes());
-        let bytes = Self::node_bytes(work, Some(&snapshot)).saturating_sub(credit);
+        let bytes = self
+            .node_bytes(work, Some(&snapshot))
+            .saturating_sub(credit);
         let phase = match self.phase_charge() {
             Ok(charge) => charge,
             Err(error) => {
@@ -160,7 +163,9 @@ impl Runner {
             .and_then(|live| live.node.as_ref())
             .and_then(|node| node.page.below.last())
             .ok_or(TraversalTerminalFailure::Internal)?;
-        let bytes = Self::node_bytes(&work.value, None).saturating_sub(work.charge.bytes());
+        let bytes = self
+            .node_bytes(&work.value, None)
+            .saturating_sub(work.charge.bytes());
         let mut charge = match self.resources.reserve(bytes) {
             Ok(charge) => charge,
             Err(error) => {
