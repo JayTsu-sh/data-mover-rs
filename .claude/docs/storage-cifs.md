@@ -94,7 +94,9 @@ legacy `CifsStorage` 的能力在 role-based backend 里的去向 —— 有对�
   无可判断的记录 → warn + 关掉 file id。关掉是保守值："接受宽 class 但不答 QFid"的服务器上
   默认开会分裂身份。之前"空根 → 关掉"让匿名 share 契约 (空 share 上先连接后建目录) 退回
   路径级身份，`.` 记录消除了这个环境依赖。列举**必须读到流尾**而不是取到首项就丢流，原因见
-  "已知陷阱"的中途丢流一条。
+  "已知陷阱"的中途丢流一条。配置根自身不会作为子项被列举，因此根的 describe、open 和 metadata
+  直接使用其 QFid（无 ID 时仍使用路径级身份），独立于子项会话探测。空目录首次发布后重新连接时，
+  根身份不随列举能力探测变化；替换根仍须通过原生 ID 比对被识别。
   **变更检测与身份分离，但 `expected_source` 只比身份**：身份跨 rename **和跨编辑**都稳定
   (`source_tests::a_file_id_makes_the_identity_rename_stable`)，这正是 rename 检测要的性质；
   代价是 describe→open 之间源被原地编辑时 CIFS 不再报 `Conflict`

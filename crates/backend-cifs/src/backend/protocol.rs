@@ -25,13 +25,14 @@ const STATUS_OBJECT_NAME_COLLISION: u32 = 0xC000_0035;
 pub(super) struct SmbDomainProtocol {
     share: smb_domain::Share,
     root: Option<String>,
-    /// Whether file ids take part in identity for this session.
+    /// Whether file ids take part in child entry identity for this session.
     ///
     /// Listings get their id from a wide `QUERY_DIRECTORY` class and opens from the `QFid`
     /// create context — two independent server features. A server that offers only one would
     /// make `List` and `Stat` disagree on identity for every entry (`Conflict` on each
     /// transfer), so [`probe_identity_mode`] checks both at connect time and this flag turns
-    /// file ids off on **both** paths when either is missing.
+    /// child file ids off on **both** paths when either is missing. The configured root
+    /// is never a listed child and uses its own open identity independently.
     use_file_ids: bool,
 }
 
@@ -44,8 +45,10 @@ impl SmbDomainProtocol {
         }
     }
 
-    fn file_id(&self, file_id: Option<u64>) -> Option<u64> {
-        file_id.filter(|_| self.use_file_ids)
+    fn file_id(&self, path: &StoragePath, file_id: Option<u64>) -> Option<u64> {
+        // The configured root is only observed by opening it, so its QFid needs no
+        // corresponding listing record. Keep the binding across empty/populated sessions.
+        file_id.filter(|_| path.as_str().is_empty() || self.use_file_ids)
     }
 
     fn share_path(&self, path: &StoragePath) -> smb_domain::Result<smb_domain::SharePath> {
@@ -136,12 +139,12 @@ impl CifsSourceProtocol for SmbDomainProtocol {
                 let maximum_read_chunk = file.io_capabilities().maximum_read_chunk();
                 let metadata = file.opened_metadata();
                 close_file(*file).await?;
-                Ok(self.facts(EntryKind::File, &metadata, maximum_read_chunk))
+                Ok(self.facts(path, EntryKind::File, &metadata, maximum_read_chunk))
             }
             smb_domain::Resource::Directory(directory) => {
                 let metadata = directory.opened_metadata();
                 close_directory(directory).await?;
-                Ok(self.facts(EntryKind::Directory, &metadata, u32::MAX))
+                Ok(self.facts(path, EntryKind::Directory, &metadata, u32::MAX))
             }
             smb_domain::Resource::Pipe(pipe) => {
                 let _ = close_pipe(pipe).await;
@@ -165,6 +168,7 @@ impl CifsSourceProtocol for SmbDomainProtocol {
             .await?;
         let metadata = file.opened_metadata();
         let facts = self.facts(
+            path,
             EntryKind::File,
             &metadata,
             file.io_capabilities().maximum_read_chunk(),
@@ -528,14 +532,14 @@ impl CifsStagedProtocol for SmbDomainProtocol {
 #[async_trait]
 impl CifsMetadataProtocol for SmbDomainProtocol {
     async fn metadata(&self, path: &StoragePath) -> smb_domain::Result<CifsInlineMetadata> {
-        let path = self.share_path(path)?;
-        let resource = self.share.open(&path).await?;
+        let share_path = self.share_path(path)?;
+        let resource = self.share.open(&share_path).await?;
         let kind = resource_kind(&resource).unwrap_or(EntryKind::File);
         let metadata = resource.opened_metadata();
         close_resource(resource).await?;
         let metadata = metadata?;
         Ok(CifsInlineMetadata {
-            facts: self.facts(kind, &metadata, u32::MAX),
+            facts: self.facts(path, kind, &metadata, u32::MAX),
             accessed: metadata.accessed(),
             modified: metadata.written(),
             created: metadata.created(),
@@ -708,6 +712,7 @@ async fn close_pipe(pipe: smb_domain::Pipe) -> smb_domain::Result<()> {
 impl SmbDomainProtocol {
     fn facts(
         &self,
+        path: &StoragePath,
         kind: EntryKind,
         metadata: &smb_domain::ResourceMetadata,
         maximum_read_chunk: u32,
@@ -716,23 +721,23 @@ impl SmbDomainProtocol {
             kind,
             size: metadata.len(),
             identity: identity_bytes(kind, metadata.len(), metadata.written(), metadata.changed()),
-            file_id: self.file_id(metadata.file_id()),
+            file_id: self.file_id(path, metadata.file_id()),
             maximum_read_chunk,
         }
     }
 }
 
-/// Decides once per session whether file ids can be identity.
+/// Decides once per session whether file ids can be child entry identity.
 ///
 /// Lists the root once and opens it once (its `.` record answers for the listing path, so an
-/// empty root is judged like any other). A session uses file ids only when the wide directory
+/// empty root is judged like any other when `.` is returned). Children use file ids only when the wide directory
 /// class **and** the `QFid` create context both answered, because identity must be the same
 /// whichever verb observed an entry; a server offering only one would make `List` and `Stat`
-/// disagree on every entry.
+/// disagree on child entries. The root is observed independently by opening it.
 ///
 /// This is a capability check, so it never fails the connect: any error (a root that is
 /// write-only or does not exist yet, nothing the caller may open) and a listing with nothing
-/// to judge (no `.` record and no entries) both switch file ids **off** on both paths, each
+/// to judge (no `.` record and no entries) both switch child file ids **off** on both paths, each
 /// with a warning. Off is the conservative answer: defaulting to on would split identities
 /// later on a server that accepts the wide class but not `QFid`.
 pub async fn probe_identity_mode(share: &smb_domain::Share, root: Option<&str>) -> bool {
@@ -743,14 +748,14 @@ pub async fn probe_identity_mode(share: &smb_domain::Share, root: Option<&str>) 
             tracing::warn!(
                 listing,
                 open,
-                "CIFS identity probe: file id available on only one path; identities fall back \
+                "CIFS identity probe: file id available on only one path; child identities fall back \
                  to path scope for this session"
             );
             false
         }
         Ok(None) => {
             tracing::warn!(
-                "CIFS identity probe: root listing had nothing to judge; identities stay \
+                "CIFS identity probe: root listing had nothing to judge; child identities stay \
                  path-scoped"
             );
             false
@@ -758,7 +763,7 @@ pub async fn probe_identity_mode(share: &smb_domain::Share, root: Option<&str>) 
         Err(error) => {
             tracing::warn!(
                 %error,
-                "CIFS identity probe failed; identities fall back to path scope for this session"
+                "CIFS identity probe failed; child identities fall back to path scope for this session"
             );
             false
         }
