@@ -22,6 +22,7 @@ use super::{
 };
 use crate::backend::{S3Protocol, S3ProtocolFailure};
 use crate::model::FailureClass;
+use crate::storage::StagedDestination;
 
 struct DelayedBody {
     ready: Pin<Box<Sleep>>,
@@ -150,7 +151,6 @@ fn publication_wait_budget_matches_effective_complete_timeout() {
         crate::backend::tests::identity(),
     )
     .with_single_put_threshold(Some(1024));
-    use crate::storage::StagedDestination;
     assert_eq!(destination.publication_wait_budget(1024), None);
     assert_eq!(
         destination.publication_wait_budget(1025),
