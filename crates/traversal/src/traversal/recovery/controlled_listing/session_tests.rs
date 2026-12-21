@@ -255,3 +255,55 @@ async fn concurrent_waiters_emit_shared_conflict_once() {
     assert_eq!(status.counters().network_faults, 1);
     assert_eq!(failures.len(), 1, "{failures:?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn refused_replay_drains_all_children_without_releasing_entries() {
+    let (initial, _) = fixture(vec![Err(network_failure())], None);
+    let mut replay = page(&["file"]);
+    for (name, class) in [
+        ("gone", FailureClass::NotFound),
+        ("denied-a", FailureClass::PermissionDenied),
+        ("denied-b", FailureClass::PermissionDenied),
+    ] {
+        let error = EntryOperationFailure::new(
+            StoragePath::new(name).unwrap(),
+            Operation::Traverse,
+            class,
+            Transience::Permanent,
+            "fixture denied",
+        )
+        .unwrap();
+        replay.push_failure(crate::storage::listing::ChildFailure::from_failure(
+            &StoragePath::root(),
+            error,
+        ));
+    }
+    let (new, _) = fixture(vec![Ok(replay)], None);
+    let mut request = TraversalRequest::new(StoragePath::root());
+    request.consumer_completion_budget = NonZeroUsize::new(1024 * 1024);
+    let cancel = request.cancel.clone();
+    let (mut session, status) = recoverable_traversal(
+        &initial,
+        request,
+        policy(),
+        Arc::new(move || {
+            let new = new.clone();
+            Box::pin(async move { Ok(new) })
+        }),
+    )
+    .unwrap();
+    let mut paths = Vec::new();
+    while let Some(item) = session.next_item(&mut Vec::new()).await {
+        match item {
+            TraversalItem::Failure(f) => paths.push(f.path.as_str().to_owned()),
+            other => panic!("unexpected {other:?}"),
+        }
+        cancel.cancel();
+    }
+    assert_eq!(paths, ["denied-a", "denied-b"]);
+    assert!(
+        matches!(session.finish().await, Err(TraversalTerminalFailure::ConsumerSource(f)) if f.path().as_str()=="denied-a")
+    );
+    assert!(status.failure_signal().failure().is_some());
+    assert_eq!(status.counters().successful_recoveries, 0);
+}

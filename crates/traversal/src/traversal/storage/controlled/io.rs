@@ -38,17 +38,30 @@ pub(super) fn page(
                     () = consumer.stopped.cancelled() => return Ok(false),
                     next = stream.next() => next.transpose().map(|page| page.map(|page| (page, None))),
                 },
-                ListingState::Recovering(stream) => stream.next_accounted(&|page| {
-                    match charge.resize(super::resources::page_bytes(page)) {
-                        Ok(()) => true,
-                        Err(error) => {
+                ListingState::Recovering(stream) => {
+                    let mut rejected = None;
+                    let next = stream.next_accounted(&mut |page, cause| {
+                        if let Err(error) = charge.resize(super::resources::page_bytes(page)) {
                             consumer.record_failure(error);
-                            false
+                            return false;
                         }
+                        if let Some(cause) = cause {
+                            let terminal = TraversalTerminalFailure::ConsumerSource(Box::new(cause.clone()));
+                            let diagnostics = page.failures.iter()
+                                .filter(|child| !child.is_vanished())
+                                .map(|child| TraversalItem::Failure(Box::new(ScanFailure::child(child.failure.clone()))))
+                                .collect();
+                            consumer.record_observation(diagnostics, Some(terminal.clone()));
+                            rejected = Some(terminal);
+                        }
+                        true
+                    }).await;
+                    // The failure belongs to the children, not to the directory listing.
+                    if let Some(terminal) = rejected {
+                        return Err(terminal);
                     }
-                }).await.map(|page| {
-                    page.map(|(page, generation)| (page, Some(generation)))
-                }),
+                    next.map(|page| page.map(|(page, generation)| (page, Some(generation))))
+                }
                 ListingState::PolicyBoundary => return Ok(true),
             };
             match next {

@@ -53,7 +53,7 @@ pub(in crate::traversal) struct ControlledListing {
     prefix: Prefix,
 }
 
-type AccountPage<'a> = dyn Fn(&ListingPage) -> bool + Send + Sync + 'a;
+type AccountPage<'a> = dyn FnMut(&ListingPage, Option<&EntryOperationFailure>) -> bool + Send + 'a;
 
 impl ControlledListing {
     pub(in crate::traversal) fn new(
@@ -74,12 +74,12 @@ impl ControlledListing {
 
     #[cfg(test)]
     async fn next(&mut self) -> Result<Option<(ListingPage, LeaseGeneration)>, StorageRoleFailure> {
-        self.next_accounted(&|_| true).await
+        self.next_accounted(&mut |_, _| true).await
     }
 
     pub(in crate::traversal) async fn next_accounted(
         &mut self,
-        account: &AccountPage<'_>,
+        account: &mut AccountPage<'_>,
     ) -> Result<Option<(ListingPage, LeaseGeneration)>, StorageRoleFailure> {
         let (lease, result) = match std::mem::replace(&mut self.position, Position::Ended) {
             Position::Open(attempt) => {
@@ -120,7 +120,7 @@ impl ControlledListing {
 
     async fn first_page(
         &self,
-        account: &AccountPage<'_>,
+        account: &mut AccountPage<'_>,
         lease: &Lease,
     ) -> Result<(Attempt, Option<ListingPage>), StorageRoleFailure> {
         let mut request = self.request.clone();
@@ -168,7 +168,7 @@ impl ControlledListing {
 
     async fn recover(
         &self,
-        account: &AccountPage<'_>,
+        account: &mut AccountPage<'_>,
         failed: &Lease,
         failure: RemoteScanFailure,
         expected: EntryIdentityKey,
@@ -206,7 +206,7 @@ impl ControlledListing {
 
     async fn replay(
         &self,
-        account: &AccountPage<'_>,
+        account: &mut AccountPage<'_>,
         retry: &Retry,
         expected: EntryIdentityKey,
     ) -> Result<(Attempt, Option<ListingPage>), StorageRoleFailure> {
@@ -224,7 +224,7 @@ impl ControlledListing {
 
     async fn read_after_prefix(
         &self,
-        account: &AccountPage<'_>,
+        account: &mut AccountPage<'_>,
         attempt: &Attempt,
         deadline: Option<Instant>,
     ) -> Result<Option<ListingPage>, StorageRoleFailure> {
@@ -302,7 +302,7 @@ impl ControlledListing {
 
     async fn read_page(
         &self,
-        account: &AccountPage<'_>,
+        account: &mut AccountPage<'_>,
         attempt: &Attempt,
         deadline: Option<Instant>,
     ) -> Result<Option<ListingPage>, StorageRoleFailure> {
@@ -318,17 +318,23 @@ impl ControlledListing {
         .await?;
         // Account the complete native page before trimming the verified prefix,
         // including a page that is fully discarded or held across a fresh stat.
-        if result.as_ref().is_some_and(|page| !account(page)) {
-            return Err(self.refusal("listing exceeds the consumer page budget"));
-        }
-        if deadline.is_some()
-            && let Some(page) = &result
-            && let Some(failure) = page
-                .failures
-                .iter()
-                .find(|item| network_kind(item.failure.class()).is_none())
-        {
-            return Err(StorageRoleFailure::Entry(failure.failure.clone()));
+        if let Some(page) = &result {
+            let rejected = deadline.and_then(|_| {
+                page.failures
+                    .iter()
+                    .find(|item| {
+                        !item.is_vanished() && network_kind(item.failure.class()).is_none()
+                    })
+                    .map(|item| &item.failure)
+            });
+            // A rejected replay never reaches page admission. Hand off its child
+            // diagnostics atomically with the budget check, before returning the cause.
+            if !account(page, rejected) {
+                return Err(self.refusal("listing exceeds the consumer page budget"));
+            }
+            if let Some(failure) = rejected {
+                return Err(StorageRoleFailure::Entry(failure.clone()));
+            }
         }
         if let Some(failure) = result.as_ref().and_then(|page| {
             page.failures
