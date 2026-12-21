@@ -145,6 +145,17 @@ fn publication_wait_budget_matches_effective_complete_timeout() {
         storage.publication_wait_budget(),
         Some(Duration::from_secs(75))
     );
+    let destination = crate::backend::staged::S3StagedDestination::new(
+        Arc::new(storage),
+        crate::backend::tests::identity(),
+    )
+    .with_single_put_threshold(Some(1024));
+    use crate::storage::StagedDestination;
+    assert_eq!(destination.publication_wait_budget(1024), None);
+    assert_eq!(
+        destination.publication_wait_budget(1025),
+        Some(Duration::from_secs(75))
+    );
 }
 
 #[tokio::test(start_paused = true)]
