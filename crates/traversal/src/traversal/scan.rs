@@ -12,7 +12,7 @@ use std::{
 use async_trait::async_trait;
 use futures::StreamExt;
 use tokio::{
-    sync::Mutex,
+    sync::{Mutex, Semaphore},
     time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -144,9 +144,12 @@ impl RemoteScanFailure {
 #[derive(Clone)]
 pub struct ScanFailureSignal {
     backend: BackendKind,
+    pub(super) native_limit: Option<Arc<Semaphore>>,
     limit: Option<Duration>,
     failed: CancellationToken,
     failure: Arc<OnceLock<DetectedFailure>>,
+    // A second, independent metadata failure prevents replay of a mixed result.
+    mixed_metadata: Arc<OnceLock<BackendSessionFailure>>,
     successful_listing: Arc<OnceLock<Instant>>,
     recovery_target: Arc<OnceLock<RecoveryRead>>,
     recovered_at: Arc<OnceLock<Instant>>,
@@ -156,8 +159,10 @@ impl ScanFailureSignal {
         Self {
             backend,
             limit,
+            native_limit: None,
             failed: CancellationToken::new(),
             failure: Arc::default(),
+            mixed_metadata: Arc::default(),
             successful_listing: Arc::default(),
             recovery_target: Arc::default(),
             recovered_at: Arc::default(),
@@ -174,7 +179,13 @@ impl ScanFailureSignal {
         if limit.is_some_and(|value| value.is_zero()) {
             return Err(ScanSetupError::InvalidDeadline);
         }
-        let guard = Self::new(storage.kind(), limit);
+        Self::guarded_source(storage, Self::new(storage.kind(), limit))
+    }
+
+    pub(super) fn guarded_source(
+        storage: &Storage,
+        guard: Self,
+    ) -> Result<(StorageTraversalSource, Self), ScanSetupError> {
         // 只借用遍历需要的角色；不改变原始 Storage 的拷贝、删除或发布行为。
         let unsupported = CapabilityAvailability::Unsupported(
             UnsupportedReason::new("scan-only storage role")
@@ -281,10 +292,8 @@ impl ScanFailureSignal {
             StorageRoleFailure::Session(failure) => failure.class(),
             StorageRoleFailure::Entry(failure) => failure.class(),
         };
-        let kind = match class {
-            FailureClass::Connectivity => RemoteScanFailureKind::ConnectionLost,
-            FailureClass::Timeout => RemoteScanFailureKind::OperationTimedOut,
-            _ => return error,
+        let Some(kind) = network_kind(class) else {
+            return error;
         };
         self.record(read, path, kind, Some(error), inline_descriptor);
         stopped_failure(read.operation(), kind)
@@ -316,6 +325,13 @@ impl ScanFailureSignal {
         Ok(page)
     }
 
+    pub(super) fn mixed_metadata_failure(&self) -> Option<StorageRoleFailure> {
+        self.mixed_metadata
+            .get()
+            .cloned()
+            .map(StorageRoleFailure::Session)
+    }
+
     fn checked_metadata(
         &self,
         read: &ScanRead,
@@ -329,6 +345,22 @@ impl ScanFailureSignal {
                 FailureClass::Connectivity | FailureClass::Timeout
             )
         }) {
+            if let Some(other) = observations.failures().find(|other| {
+                !matches!(
+                    other.class,
+                    FailureClass::Connectivity | FailureClass::Timeout
+                )
+            }) {
+                self.mixed_metadata.get_or_init(|| {
+                    BackendSessionFailure::new(
+                        Operation::Observe,
+                        other.class,
+                        other.transience,
+                        "independent metadata failure during remote observation",
+                    )
+                    .unwrap_or_else(|_| unreachable!("static observation diagnostic"))
+                });
+            }
             let source = BackendSessionFailure::new(
                 Operation::Observe,
                 failure.class,
@@ -359,11 +391,23 @@ impl ScanFailureSignal {
             .recovery_target
             .get()
             .filter(|recovery| recovery.target.matches(read, path, false));
-        let mut work = RetainedOperation::new(work);
+        let read_with_permit = async {
+            // A detached backend read still owns its slot until native cleanup completes.
+            // Waiting for admission must not start a read after the deadline.
+            let permit = match &self.native_limit {
+                Some(limit) => Some(limit.clone().acquire_owned().await.ok()?),
+                None => None,
+            };
+            let mut work = RetainedOperation::new(async move {
+                let _permit = permit;
+                work.await
+            });
+            Some(work.wait().await)
+        };
         let native = async {
             match self.limit {
-                Some(limit) => timeout(limit, work.wait()).await.ok(),
-                None => Some(work.wait().await),
+                Some(limit) => timeout(limit, read_with_permit).await.ok().flatten(),
+                None => read_with_permit.await,
             }
         };
         let result = if let Some(recovery) = recovery {
@@ -421,6 +465,14 @@ impl<F: Future + Send + 'static> Drop for RetainedOperation<F> {
                 let _ = pending.await;
             }));
         }
+    }
+}
+
+pub(super) fn network_kind(class: FailureClass) -> Option<RemoteScanFailureKind> {
+    match class {
+        FailureClass::Connectivity => Some(RemoteScanFailureKind::ConnectionLost),
+        FailureClass::Timeout => Some(RemoteScanFailureKind::OperationTimedOut),
+        _ => None,
     }
 }
 

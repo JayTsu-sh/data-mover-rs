@@ -28,6 +28,9 @@ use std::sync::atomic::Ordering;
 use futures::{FutureExt as _, StreamExt as _};
 use tokio::sync::{Semaphore, mpsc};
 
+use crate::traversal::recovery::controlled_connection::LeaseGeneration;
+use crate::traversal::recovery::controlled_listing::DirectoryOrigin;
+
 use super::observe::{Listed, observe_listed};
 use super::output::BlockFacts;
 use super::statistics::PageStatistics;
@@ -276,6 +279,24 @@ impl Drop for Reporter {
 /// Turns one page into what the cursor admits: listing-level facts counted, every child's
 /// admission decision made now, and every child that needs no I/O observed now.
 pub(super) fn prepare(shared: &Shared, work: &DirectoryWork, page: ListingPage) -> Page {
+    let (mut prepared, entries) = page_parts(work, page);
+    for (descriptor, hint) in entries {
+        let decision = immediate_decision(shared, work, &descriptor);
+        prepare_child(
+            shared,
+            work,
+            descriptor,
+            hint,
+            None,
+            decision,
+            &mut prepared,
+        );
+    }
+    prepared
+}
+
+type ListedDescriptors = Vec<(SourceDescriptor, Option<DescentHint>)>;
+pub(super) fn page_parts(work: &DirectoryWork, page: ListingPage) -> (Page, ListedDescriptors) {
     let internal_hidden = u64::from(page.internal_hidden);
     let (entries, failures) = page.into_hinted_descriptors(&work.path);
     let listed = u64::try_from(entries.len().saturating_add(failures.len())).unwrap_or(u64::MAX);
@@ -298,10 +319,7 @@ pub(super) fn prepare(shared: &Shared, work: &DirectoryWork, page: ListingPage) 
         },
     };
     prepared.batch.statistics.vanished.unknown = prepared.facts.vanished;
-    for (descriptor, hint) in entries {
-        prepare_child(shared, work, descriptor, hint, &mut prepared);
-    }
-    prepared
+    (prepared, entries)
 }
 
 /// Decides and, when it needs no I/O, observes one child, and files it into the page.
@@ -309,20 +327,37 @@ pub(super) fn prepare(shared: &Shared, work: &DirectoryWork, page: ListingPage) 
 /// Filter dependencies are resolved independently of observations requested only for output.
 /// A dependency answered by the listing is decided before unrelated I/O; otherwise the full
 /// observation settles before the decision. Each filtered child is decided exactly once.
-fn prepare_child(
+pub(super) fn prepare_child(
     shared: &Shared,
     work: &DirectoryWork,
     descriptor: SourceDescriptor,
     hint: Option<DescentHint>,
+    generation: Option<&LeaseGeneration>,
+    decision: Option<(TraversalDecision, crate::model::MetadataObservations)>,
     page: &mut Page,
 ) {
     let kind = descriptor.kind;
+    let descent = DescentEvidence {
+        hint,
+        origin: generation
+            .filter(|_| kind == EntryKind::Directory)
+            .map(|generation| {
+                DirectoryOrigin::new(generation.clone(), &descriptor.source_identity)
+            }),
+    };
     let plan = shared.policy.observation_plan_for(&descriptor);
-    if let Some((decision, metadata)) = immediate_decision(shared, work, &descriptor) {
+    // Run metadata through the generation-scoped failure signal exactly once.
+    // Name-only filters can still reject entries without an observation permit.
+    let recover = generation.is_some() && plan != crate::model::ObservationPlan::default();
+    if let Some((decision, metadata)) = decision {
         let path = &descriptor.path;
-        page.tally(shared, kind, path, work.child_depth, decision, hint);
+        page.tally(shared, kind, path, work.child_depth, decision, descent);
         if decision.emit {
-            let listed = observe_listed(shared.metadata.as_ref(), descriptor, plan);
+            let listed = if recover {
+                Listed::Unobserved(Box::new(descriptor))
+            } else {
+                observe_listed(shared.metadata.as_ref(), descriptor, plan)
+            };
             page.keep(kind, listed, None);
         } else {
             page.batch
@@ -336,14 +371,30 @@ fn prepare_child(
         }
         return;
     }
+    if recover {
+        return page.defer(
+            shared,
+            work,
+            kind,
+            Listed::Unobserved(Box::new(descriptor)),
+            descent,
+        );
+    }
     let listed = observe_listed(shared.metadata.as_ref(), descriptor, plan);
     let Listed::Observed(Ok(entry)) = &listed else {
-        return page.defer(shared, work, kind, listed, hint);
+        return page.defer(shared, work, kind, listed, descent);
     };
     let decision = shared
         .policy
         .decide(true, &entry_candidate(&shared.request.root, entry));
-    page.tally(shared, kind, entry.path(), work.child_depth, decision, hint);
+    page.tally(
+        shared,
+        kind,
+        entry.path(),
+        work.child_depth,
+        decision,
+        descent,
+    );
     if decision.emit {
         page.keep(kind, listed, None);
     } else {
@@ -352,6 +403,11 @@ fn prepare_child(
             .hide(kind, kind == EntryKind::Directory && !decision.descend);
         page.hide_with_failures(super::output::observation_failures(entry));
     }
+}
+
+struct DescentEvidence {
+    hint: Option<DescentHint>,
+    origin: Option<DirectoryOrigin>,
 }
 
 /// The path a child whose decision waits is known by.
@@ -396,15 +452,16 @@ impl Page {
         work: &DirectoryWork,
         kind: EntryKind,
         listed: Listed,
-        hint: Option<DescentHint>,
+        descent: DescentEvidence,
     ) {
         let mut deferred = Deferred {
             depth: work.child_depth,
             kind,
             ticket: None,
+            origin: descent.origin,
         };
         // A session failure has no path to sort by; it ends the traversal once it settles.
-        if awaits_slot(&shared.request, deferred)
+        if awaits_slot(&shared.request, &deferred)
             && let Some(path) = listed_path(&listed)
         {
             let ticket = shared.tickets.fetch_add(1, Ordering::Relaxed);
@@ -412,7 +469,7 @@ impl Page {
             self.slots.push(Slot::Pending {
                 ticket,
                 path: path.clone(),
-                hint,
+                hint: descent.hint,
             });
         }
         self.keep(kind, listed, Some(deferred));
@@ -426,10 +483,14 @@ impl Page {
         path: &StoragePath,
         depth: usize,
         decision: TraversalDecision,
-        hint: Option<DescentHint>,
+        descent: DescentEvidence,
     ) {
         match descend_outcome(&shared.request, kind, path, depth, decision) {
-            DescendOutcome::Into(below) => self.slots.push(Slot::Descend(below.with_hint(hint))),
+            DescendOutcome::Into(mut below) => {
+                below.origin = descent.origin;
+                self.slots
+                    .push(Slot::Descend(below.with_hint(descent.hint)));
+            }
             DescendOutcome::Pruned => {
                 self.facts.pruned = self.facts.pruned.saturating_add(1);
                 self.batch.statistics.pruned = self.batch.statistics.pruned.saturating_add(1);

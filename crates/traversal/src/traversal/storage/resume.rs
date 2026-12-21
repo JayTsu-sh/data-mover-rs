@@ -230,6 +230,7 @@ pub(super) fn work_of(entry: &FrontierEntry) -> DirectoryWork {
         child_depth: entry.child_depth,
         filter_children: entry.filter_children,
         hint: None,
+        origin: None,
     }
 }
 

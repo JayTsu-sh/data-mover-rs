@@ -9,13 +9,14 @@ use super::super::observe::{Listed, ObservationError};
 use super::super::output::{ChildItem, tally_child};
 use super::super::stream::{self, Batch, Child, Page, Slot};
 use super::super::unordered::page_io;
-use super::super::{Deferred, DirectoryWork, Shared, resolve};
+use super::super::{Deferred, DirectoryWork, Shared, decide_listed, immediate_decision, resolve};
 use super::Node;
 use super::resources::{self, Held, PageCharge};
-use crate::model::{EntryKind, ObservedEntry};
+use crate::model::{EntryKind, ObservationPlan, ObservedEntry};
 use crate::storage::{ListingPage, SourceDescriptor};
 use crate::traversal::consumer::ConsumerState;
-use crate::traversal::{TraversalItem, TraversalTerminalFailure};
+use crate::traversal::recovery::controlled_connection::LeaseGeneration;
+use crate::traversal::{ScanFailure, TraversalItem, TraversalTerminalFailure};
 
 /// A single child's facts and work are published without another child's prefix in between.
 pub(super) enum Bundle {
@@ -99,6 +100,7 @@ pub(super) async fn prepare(
     consumer: &Arc<ConsumerState>,
     node: &mut Node,
     raw: ListingPage,
+    generation: Option<&LeaseGeneration>,
     charge: PageCharge,
 ) -> Result<Prepared, TraversalTerminalFailure> {
     let raw_bytes = resources::page_bytes(&raw);
@@ -110,7 +112,7 @@ pub(super) async fn prepare(
         },
         slots,
         facts,
-    } = stream::prepare(shared, &node.work, raw);
+    } = admit_page(shared, &node.work, raw, generation, consumer).await?;
     facts.count_into(&mut node.counts);
     if let Some(counts) = node.statistics.as_mut() {
         counts.page(statistics);
@@ -118,38 +120,6 @@ pub(super) async fn prepare(
     let mut preparation = Preparation::new(shared, node, slots);
     for failure in failures {
         preparation.failure(failure);
-    }
-    // Preserve admitted facts before awaiting any additional observation. On success the
-    // ordinary output copy retires them; cancellation/aggregation failure drains them.
-    consumer.record_observation(
-        preparation
-            .items
-            .iter()
-            .flat_map(|items| items.iter().cloned())
-            .collect(),
-        preparation.prepared.terminal.clone(),
-    );
-    for child in &children {
-        match child {
-            Child::Filtered(failures) => consumer.record_observation(
-                failures
-                    .iter()
-                    .cloned()
-                    .map(|failure| TraversalItem::ObservationFailure(Box::new(failure)))
-                    .collect(),
-                None,
-            ),
-            Child::Observe {
-                listed: Listed::Observed(result),
-                ..
-            } => {
-                page_io::record_observation(consumer, result.as_ref().map(Box::as_ref));
-            }
-            Child::Observe {
-                listed: Listed::Unobserved(_),
-                ..
-            } => {}
-        }
     }
     let initial = preparation.bytes(&children).max(raw_bytes);
     // No extra observation starts until the acquired page and all inline facts fit.
@@ -159,10 +129,13 @@ pub(super) async fn prepare(
     let settled = observe(
         shared,
         budget,
-        consumer,
         children,
         preparation.prepared.terminal.as_ref(),
-        &charge,
+        page_io::ControlledObservation {
+            consumer: Arc::clone(consumer),
+            charge: charge.clone(),
+            generation: generation.cloned(),
+        },
     )
     .await?;
     for child in settled {
@@ -245,7 +218,7 @@ impl<'a> Preparation<'a> {
                 None,
             );
         }
-        match resolve(self.shared, result, deferred) {
+        match resolve(self.shared, result, deferred.as_ref()) {
             Ok(resolved) => self.resolved(resolved, deferred, kind),
             Err(error) => {
                 self.prepared.terminal.get_or_insert(error.terminal);
@@ -425,13 +398,12 @@ impl<'a> Preparation<'a> {
 async fn observe(
     shared: &Arc<Shared>,
     budget: &Arc<Semaphore>,
-    consumer: &Arc<ConsumerState>,
     children: VecDeque<Child>,
     known_failure: Option<&TraversalTerminalFailure>,
-    charge: &PageCharge,
+    controlled: page_io::ControlledObservation,
 ) -> Result<Vec<Settled>, TraversalTerminalFailure> {
     if let Some(failure) = known_failure {
-        consumer.record_failure(failure.clone());
+        controlled.consumer.record_failure(failure.clone());
     }
     let mut settled = Vec::with_capacity(children.len());
     let mut jobs = Vec::new();
@@ -460,16 +432,10 @@ async fn observe(
         return Ok(settled);
     }
     let expected = jobs.len();
-    let done = page_io::observe_page(
-        shared,
-        budget,
-        &consumer.stopped,
-        jobs,
-        Some(Arc::clone(consumer)),
-        Some(charge.clone()),
-    )
-    .await?
-    .ok_or(TraversalTerminalFailure::Internal)?;
+    let halt = controlled.consumer.stopped.clone();
+    let done = page_io::observe_page(shared, budget, &halt, jobs, Some(controlled))
+        .await?
+        .ok_or(TraversalTerminalFailure::Internal)?;
     if done.len() != expected {
         return Err(TraversalTerminalFailure::Internal);
     }
@@ -480,7 +446,81 @@ async fn observe(
         let Settled::Pending(deferred, kind) = slot else {
             return Err(TraversalTerminalFailure::Internal);
         };
-        *slot = Settled::Observed(result, *deferred, *kind);
+        *slot = Settled::Observed(result, deferred.take(), *kind);
     }
     Ok(settled)
+}
+
+// Record each fact before the next dependency can suspend for a reconnect.
+// Delivery retires the registered copy. Cancellation drains just the pending facts.
+async fn admit_page(
+    shared: &Shared,
+    work: &DirectoryWork,
+    raw: ListingPage,
+    generation: Option<&LeaseGeneration>,
+    consumer: &ConsumerState,
+) -> Result<Page, TraversalTerminalFailure> {
+    let (mut page, entries) = stream::page_parts(work, raw);
+    for failure in &page.batch.failures {
+        consumer.record_observation(
+            vec![TraversalItem::Failure(Box::new(ScanFailure::child(
+                failure.clone(),
+            )))],
+            Some(TraversalTerminalFailure::ConsumerSource(Box::new(
+                failure.clone(),
+            ))),
+        );
+    }
+    let needs_metadata = work.filter_children
+        && shared
+            .policy
+            .observation_plan
+            .only(shared.policy.requirements)
+            != ObservationPlan::default();
+    for (descriptor, hint) in entries {
+        let decision = match (&shared.controlled_recovery, generation) {
+            (Some(connection), Some(origin)) if needs_metadata => super::read::dependencies(
+                connection,
+                shared,
+                &descriptor,
+                origin,
+                &consumer.stopped,
+            )
+            .await
+            .map_err(super::source_failure)?
+            .map(|metadata| decide_listed(shared, work, &descriptor, metadata)),
+            _ => immediate_decision(shared, work, &descriptor),
+        };
+        let index = page.batch.children.len();
+        stream::prepare_child(
+            shared, work, descriptor, hint, generation, decision, &mut page,
+        );
+        if let Some(child) = page.batch.children.get(index) {
+            register_child(consumer, child);
+        }
+    }
+    Ok(page)
+}
+
+fn register_child(consumer: &ConsumerState, child: &Child) {
+    match child {
+        Child::Filtered(failures) => consumer.record_observation(
+            failures
+                .iter()
+                .cloned()
+                .map(|failure| TraversalItem::ObservationFailure(Box::new(failure)))
+                .collect(),
+            None,
+        ),
+        Child::Observe {
+            listed: Listed::Observed(result),
+            ..
+        } => {
+            page_io::record_observation(consumer, result.as_ref().map(Box::as_ref));
+        }
+        Child::Observe {
+            listed: Listed::Unobserved(_),
+            ..
+        } => {}
+    }
 }

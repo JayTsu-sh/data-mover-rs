@@ -16,12 +16,14 @@ use tokio::sync::{Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::super::Shared;
+use super::super::controlled::read;
 use super::super::controlled::resources::PageCharge;
 use super::super::observe::{ObservationError, observe};
 use super::super::output::observation_failures;
 use crate::model::{FailureClass, ObservedEntry};
 use crate::storage::{SourceDescriptor, StorageRoleFailure};
 use crate::traversal::consumer::ConsumerState;
+use crate::traversal::recovery::controlled_connection::LeaseGeneration;
 use crate::traversal::{ScanFailure, TraversalItem, TraversalTerminalFailure};
 
 /// One child to observe, by its place in the page.
@@ -29,6 +31,12 @@ pub(super) type Job = (usize, Box<SourceDescriptor>);
 
 /// One child's observation, by its place in the page.
 pub(super) type Done = (usize, Result<Box<ObservedEntry>, ObservationError>);
+
+pub(in crate::traversal::storage) struct ControlledObservation {
+    pub consumer: Arc<ConsumerState>,
+    pub charge: PageCharge,
+    pub generation: Option<LeaseGeneration>,
+}
 
 /// Observes `jobs`, returning every result, or `None` once the traversal halts first.
 ///
@@ -39,8 +47,7 @@ pub(in crate::traversal::storage) async fn observe_page(
     budget: &Arc<Semaphore>,
     halt: &CancellationToken,
     jobs: Vec<Job>,
-    consumer: Option<Arc<ConsumerState>>,
-    charge: Option<PageCharge>,
+    controlled: Option<ControlledObservation>,
 ) -> Result<Option<Vec<Done>>, TraversalTerminalFailure> {
     let (sender, receiver) = oneshot::channel();
     let task = run(
@@ -48,8 +55,7 @@ pub(in crate::traversal::storage) async fn observe_page(
         Arc::clone(budget),
         halt.clone(),
         jobs,
-        consumer,
-        charge,
+        controlled,
         sender,
     );
     // Detached, never aborted: see the module docs.
@@ -68,42 +74,52 @@ async fn run(
     budget: Arc<Semaphore>,
     halt: CancellationToken,
     jobs: Vec<Job>,
-    consumer: Option<Arc<ConsumerState>>,
-    charge: Option<PageCharge>,
+    controlled: Option<ControlledObservation>,
     results: oneshot::Sender<Vec<Done>>,
 ) {
-    let plan = shared.policy.observation_plan;
-    let latest_only = shared.request.latest_metadata_only;
-    let namespace = shared.namespace.as_ref();
-    let metadata = shared.metadata.as_ref();
+    let shared = shared.as_ref();
     let (budget, halt) = (&budget, &halt);
-    let consumer = consumer.as_ref();
-    let retention = consumer.map(|_| shared.policy.requirements);
-    let charge = charge.as_ref();
+    let controlled = controlled.as_ref();
+    let retention = controlled.map(|_| shared.policy.requirements);
     let mut pending: FuturesUnordered<_> = jobs
         .into_iter()
         .map(|(place, descriptor)| async move {
             // A closed budget cannot happen (nothing closes it); treat it like a halt.
             let permit = budget.acquire().await.ok()?;
-            if halt.is_cancelled() || consumer.is_some_and(|state| state.failure().is_some()) {
+            if halt.is_cancelled()
+                || controlled.is_some_and(|state| state.consumer.failure().is_some())
+            {
                 return None;
             }
-            let result = observe(
-                namespace,
-                metadata,
-                *descriptor,
-                plan,
-                latest_only,
-                halt,
-                retention,
-            )
-            .await;
-            if let Some(consumer) = consumer {
-                record_observation(consumer, result.as_ref());
-                if let Some(charge) = charge
-                    && let Err(failure) = charge.observation(result.as_ref())
-                {
-                    consumer.record_failure(failure);
+            let result = match &shared.controlled_recovery {
+                Some(connection) => {
+                    let state = controlled?;
+                    read::observation(
+                        connection,
+                        shared,
+                        *descriptor,
+                        state.generation.as_ref(),
+                        &state.consumer,
+                    )
+                    .await
+                }
+                None => {
+                    observe(
+                        shared.namespace.as_ref(),
+                        shared.metadata.as_ref(),
+                        *descriptor,
+                        shared.policy.observation_plan,
+                        shared.request.latest_metadata_only,
+                        halt,
+                        retention,
+                    )
+                    .await
+                }
+            };
+            if let Some(controlled) = controlled {
+                record_observation(&controlled.consumer, result.as_ref());
+                if let Err(failure) = controlled.charge.observation(result.as_ref()) {
+                    controlled.consumer.record_failure(failure);
                     return None;
                 }
             }

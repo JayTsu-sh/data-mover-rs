@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
-use tokio::sync::mpsc;
+use tokio::sync::{OnceCell, mpsc};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -392,7 +392,27 @@ pub(super) async fn observe(
         )
         .await;
     }
-    match observe_io(namespace, metadata_role, &descriptor, plan, consumer).await {
+    observe_entry(namespace, metadata_role, descriptor, plan, consumer, None).await
+}
+
+pub(super) async fn observe_entry(
+    namespace: &dyn Namespace,
+    metadata_role: &dyn Metadata,
+    descriptor: SourceDescriptor,
+    plan: ObservationPlan,
+    consumer: Option<MetadataRequirements>,
+    cached: Option<&OnceCell<MetadataObservations>>,
+) -> Result<ObservedEntry, ObservationError> {
+    match observe_io(
+        namespace,
+        metadata_role,
+        &descriptor,
+        plan,
+        consumer,
+        cached,
+    )
+    .await
+    {
         Ok((metadata, target)) => assemble(descriptor, metadata, target),
         Err(mut error) => {
             error.failure = confirm_vanished(namespace, &descriptor.path, error.failure).await;
@@ -408,50 +428,14 @@ async fn observe_io(
     descriptor: &SourceDescriptor,
     plan: ObservationPlan,
     consumer: Option<MetadataRequirements>,
+    cached: Option<&OnceCell<MetadataObservations>>,
 ) -> Result<(MetadataObservations, Option<SymlinkTarget>), ObservationError> {
-    // A throttled request is this child's failure, never the traversal's end (P7 §8).
-    let scoped = |failure| throttling_scoped_to(&descriptor.path, Operation::Observe, failure);
-    let metadata = if let Some(metadata) = metadata_without_io(metadata_role, plan, descriptor) {
-        metadata?
-    } else {
-        let inline = metadata::inline(metadata_role, descriptor, plan)?;
-        let requested = metadata::io_plan(plan, &inline, metadata_role.observation_capabilities());
-        let observed = match metadata_role
-            .observe(&descriptor.path, requested)
-            .await
-            .map_err(scoped)
-        {
-            Ok(observed) => observed,
-            Err(StorageRoleFailure::Entry(failure))
-                if failure.class() == FailureClass::PermissionDenied
-                    && consumer.is_some_and(|dependencies| {
-                        requested.permits_io()
-                            && crate::model::MetadataFamily::ALL.into_iter().all(|family| {
-                                requested.mode(family) == ObservationMode::Omit
-                                    || (requested.mode(family) == ObservationMode::BestEffort
-                                        && !dependencies.contains(family))
-                            })
-                    }) =>
-            {
-                // A metadata-role refusal says nothing about readability of the listed object.
-                // Keep the descriptor/inline successes, with one typed fact per requested family.
-                tracing::warn!(path = %descriptor.path, diagnostic = %failure.diagnostic(),
-                    "source metadata observation denied; retaining listed entry for consumer data attempt");
-                failed_observations(
-                    requested,
-                    &descriptor.path,
-                    failure.class(),
-                    failure.transience(),
-                )?
-            }
-            Err(failure) => return Err(failure.into()),
-        };
-        metadata::validate(
-            descriptor,
-            plan,
-            metadata::merge(inline, observed, requested),
-        )?
+    let read = || observe_metadata(metadata_role, descriptor, plan, consumer);
+    let metadata = match cached {
+        Some(snapshot) => snapshot.get_or_try_init(read).await?.clone(),
+        None => read().await?,
     };
+    let scoped = |failure| throttling_scoped_to(&descriptor.path, Operation::Observe, failure);
     let target = if descriptor.kind == EntryKind::Symlink {
         Some(
             match namespace.read_link(&descriptor.path).await.map_err(scoped) {
@@ -691,3 +675,55 @@ async fn observe_block(
 #[allow(clippy::unwrap_used)]
 #[path = "observe_fact_tests.rs"]
 mod fact_ownership_tests;
+
+async fn observe_metadata(
+    metadata_role: &dyn Metadata,
+    descriptor: &SourceDescriptor,
+    plan: ObservationPlan,
+    consumer: Option<MetadataRequirements>,
+) -> Result<MetadataObservations, ObservationError> {
+    // A throttled request is this child's failure, never the traversal's end (P7 §8).
+    let scoped = |failure| throttling_scoped_to(&descriptor.path, Operation::Observe, failure);
+    let metadata = if let Some(metadata) = metadata_without_io(metadata_role, plan, descriptor) {
+        metadata?
+    } else {
+        let inline = metadata::inline(metadata_role, descriptor, plan)?;
+        let requested = metadata::io_plan(plan, &inline, metadata_role.observation_capabilities());
+        let observed = match metadata_role
+            .observe(&descriptor.path, requested)
+            .await
+            .map_err(scoped)
+        {
+            Ok(observed) => observed,
+            Err(StorageRoleFailure::Entry(failure))
+                if failure.class() == FailureClass::PermissionDenied
+                    && consumer.is_some_and(|dependencies| {
+                        requested.permits_io()
+                            && crate::model::MetadataFamily::ALL.into_iter().all(|family| {
+                                requested.mode(family) == ObservationMode::Omit
+                                    || (requested.mode(family) == ObservationMode::BestEffort
+                                        && !dependencies.contains(family))
+                            })
+                    }) =>
+            {
+                // A metadata-role refusal says nothing about readability of the listed object.
+                // Keep the descriptor/inline successes, with one typed fact per requested family.
+                tracing::warn!(path = %descriptor.path, diagnostic = %failure.diagnostic(),
+                    "source metadata observation denied; retaining listed entry for consumer data attempt");
+                failed_observations(
+                    requested,
+                    &descriptor.path,
+                    failure.class(),
+                    failure.transience(),
+                )?
+            }
+            Err(failure) => return Err(failure.into()),
+        };
+        metadata::validate(
+            descriptor,
+            plan,
+            metadata::merge(inline, observed, requested),
+        )?
+    };
+    Ok(metadata)
+}
