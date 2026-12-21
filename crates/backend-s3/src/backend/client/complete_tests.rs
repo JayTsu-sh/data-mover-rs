@@ -133,6 +133,20 @@ async fn complete_waits_for_xml_without_relaxing_other_requests() {
     assert!(start.elapsed() >= Duration::from_secs(70));
 }
 
+#[test]
+fn publication_wait_budget_matches_effective_complete_timeout() {
+    let (mut storage, _) = gateway();
+    assert_eq!(
+        storage.publication_wait_budget(),
+        Some(Duration::from_secs(600))
+    );
+    storage.complete_timeout = s3_timeout_config_from_values(None, Some("75"), None).complete;
+    assert_eq!(
+        storage.publication_wait_budget(),
+        Some(Duration::from_secs(75))
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn complete_default_allows_a_near_ten_minute_silent_merge() {
     let (storage, calls) = gateway();

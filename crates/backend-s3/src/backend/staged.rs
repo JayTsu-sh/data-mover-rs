@@ -228,6 +228,14 @@ fn cleanup_result(
 
 #[async_trait]
 impl<P: S3Protocol + 'static> StagedDestination for S3StagedDestination<P> {
+    fn publication_wait_budget(&self) -> Option<Duration> {
+        if self.protocol.bucket_capabilities().multipart {
+            self.protocol.publication_wait_budget()
+        } else {
+            None
+        }
+    }
+
     /// Objects store tags when the bucket supports them. File timestamps, owner, mode, ACL and
     /// extended attributes are unavailable and reported as skipped.
     fn copied_metadata_target(&self) -> Option<crate::storage::CopiedMetadataTarget> {

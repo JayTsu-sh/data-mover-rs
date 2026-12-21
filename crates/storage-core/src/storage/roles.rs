@@ -1,5 +1,6 @@
 use std::ops::Range;
 use std::pin::Pin;
+use std::time::Duration;
 use std::{error::Error, fmt};
 
 use async_trait::async_trait;
@@ -346,6 +347,13 @@ pub enum VerificationPoint {
 /// Destination role owning prepare, write, checkpoint, verify, publish, and discard.
 #[async_trait]
 pub trait StagedDestination: Send + Sync {
+    /// Optional maximum duration of a slow publication request in this destination.
+    /// Callers may use this hint to budget waiting for an in-flight file, but it is
+    /// not publication evidence and does not include verification or cleanup.
+    fn publication_wait_budget(&self) -> Option<Duration> {
+        None
+    }
+
     /// Whether this adapter can retain source-derived hash evidence with recovery state.
     /// Only the ordinary eligible Checkpointed engine selects this optional interface.
     fn supports_hash_checkpoint(&self) -> bool {
