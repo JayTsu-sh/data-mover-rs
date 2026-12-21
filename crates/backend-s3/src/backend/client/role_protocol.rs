@@ -298,8 +298,10 @@ impl crate::storage::backends::s3::S3Protocol for S3Storage {
     }
 
     fn stall_timeout(&self) -> Duration {
-        super::s3_timeout_config()
-            .read_timeout()
+        self.client
+            .config()
+            .timeout_config()
+            .and_then(aws_sdk_s3::config::timeout::TimeoutConfig::read_timeout)
             .unwrap_or(Duration::from_secs(super::DEFAULT_S3_READ_TIMEOUT_SECS))
     }
 

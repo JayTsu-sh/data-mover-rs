@@ -5,8 +5,12 @@ use std::time::Duration;
 
 use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::config::{Builder, StalledStreamProtectionConfig};
+use aws_sdk_s3::operation::complete_multipart_upload::CompleteMultipartUploadError;
 use aws_sdk_s3::operation::list_multipart_uploads::ListMultipartUploadsOutput;
 use aws_sdk_s3::types::CompletedMultipartUpload;
+
+use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
+use aws_smithy_runtime_api::client::result::SdkError;
 
 use super::hints;
 use super::{
@@ -18,6 +22,24 @@ use crate::model::{FailureClass, Transience};
 /// Where the next page of a truncated `ListMultipartUploads` starts: (key marker, upload id
 /// marker).
 type UploadsMarker = (Option<String>, Option<String>);
+
+fn complete_failure(
+    error: &SdkError<CompleteMultipartUploadError, HttpResponse>,
+) -> S3ProtocolFailure {
+    let failure = classify_sdk!(error, "S3 CompleteMultipartUpload request failed");
+    if error
+        .raw_response()
+        .is_some_and(|r| r.status().as_u16() == 200)
+        && error
+            .as_service_error()
+            .and_then(ProvideErrorMetadata::code)
+            .is_some()
+    {
+        embedded_failure(failure)
+    } else {
+        failure
+    }
+}
 
 // HTTP 200 中已解析的错误 XML 是本次合并的失败回复。不能像断连一样用旧对象消除此错误。
 // 保留已知的拒绝类型。正文里的 NoSuchUpload 也不能当作事后查询得到的 404。
@@ -37,7 +59,7 @@ fn embedded_failure(failure: S3ProtocolFailure) -> S3ProtocolFailure {
             diagnostic,
             ..
         } => S3ProtocolFailure::entry(FailureClass::Protocol, Transience::Unknown, diagnostic),
-        other => other,
+        other @ S3ProtocolFailure::Entry { .. } => other,
     }
 }
 
@@ -140,21 +162,7 @@ impl S3Storage {
         }
         .send()
         .await
-        .map_err(|error| {
-            let failure = classify_sdk!(error, "S3 CompleteMultipartUpload request failed");
-            if error
-                .raw_response()
-                .is_some_and(|r| r.status().as_u16() == 200)
-                && error
-                    .as_service_error()
-                    .and_then(ProvideErrorMetadata::code)
-                    .is_some()
-            {
-                embedded_failure(failure)
-            } else {
-                failure
-            }
-        })?;
+        .map_err(|error| complete_failure(&error))?;
         // The object was written; only the response is malformed.
         let etag = response.e_tag().ok_or_else(|| {
             S3ProtocolFailure::protocol("S3 CompleteMultipartUpload response omitted ETag")
@@ -235,11 +243,14 @@ mod tests {
             .client
             .config()
             .to_builder()
-            .timeout_config(crate::backend::client::s3_timeout_config_from_values(
-                Some("9"),
-                Some("31"),
-                Some("17"),
-            ))
+            .timeout_config(
+                crate::backend::client::s3_timeout_config_from_values(
+                    Some("9"),
+                    Some("31"),
+                    Some("17"),
+                )
+                .ordinary,
+            )
             .stalled_stream_protection(
                 StalledStreamProtectionConfig::enabled()
                     .grace_period(Duration::from_secs(7))

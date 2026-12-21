@@ -91,7 +91,7 @@ fn with_gateway(gateway: impl HttpConnector + Clone + 'static) -> S3Storage {
         ))
         .region(super::Region::new("us-east-1"))
         .endpoint_url("http://test.invalid")
-        .timeout_config(s3_timeout_config_from_values(None, None, None))
+        .timeout_config(s3_timeout_config_from_values(None, None, None).ordinary)
         .http_client(http_client_fn(move |_, _| {
             SharedHttpConnector::new(gateway.clone())
         }))

@@ -143,48 +143,48 @@ const DEFAULT_S3_OPERATION_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_S3_READ_TIMEOUT_SECS: u64 = 20;
 const DEFAULT_COMPLETE_TIMEOUT: Duration = Duration::from_mins(5);
 
-fn parse_s3_timeout_secs(name: &str, value: Option<&str>, default: u64) -> u64 {
-    let Some(value) = value else {
-        return default;
-    };
-
+fn parse_timeout(name: &str, value: Option<&str>) -> Option<Duration> {
+    let value = value?;
     match value.parse::<u64>() {
-        Ok(seconds) if seconds > 0 => seconds,
+        Ok(seconds) if seconds > 0 => Some(Duration::from_secs(seconds)),
         _ => {
-            warn!(
-                variable = name,
-                value, default, "无效的 S3 超时配置，将使用默认值（秒）"
-            );
-            default
+            warn!(variable = name, "无效的 S3 超时配置，将使用各操作的默认值");
+            None
         }
     }
+}
+
+struct S3Timeouts {
+    ordinary: TimeoutConfig,
+    complete: Duration,
 }
 
 fn s3_timeout_config_from_values(
     connect: Option<&str>,
     operation: Option<&str>,
     read: Option<&str>,
-) -> TimeoutConfig {
-    TimeoutConfig::builder()
-        .connect_timeout(Duration::from_secs(parse_s3_timeout_secs(
-            S3_CONNECT_TIMEOUT_ENV,
-            connect,
-            DEFAULT_S3_CONNECT_TIMEOUT_SECS,
-        )))
-        .operation_timeout(Duration::from_secs(parse_s3_timeout_secs(
-            S3_OPERATION_TIMEOUT_ENV,
-            operation,
-            DEFAULT_S3_OPERATION_TIMEOUT_SECS,
-        )))
-        .read_timeout(Duration::from_secs(parse_s3_timeout_secs(
-            S3_READ_TIMEOUT_ENV,
-            read,
-            DEFAULT_S3_READ_TIMEOUT_SECS,
-        )))
-        .build()
+) -> S3Timeouts {
+    let operation = parse_timeout(S3_OPERATION_TIMEOUT_ENV, operation);
+    let ordinary = TimeoutConfig::builder()
+        .connect_timeout(
+            parse_timeout(S3_CONNECT_TIMEOUT_ENV, connect)
+                .unwrap_or(Duration::from_secs(DEFAULT_S3_CONNECT_TIMEOUT_SECS)),
+        )
+        .operation_timeout(
+            operation.unwrap_or(Duration::from_secs(DEFAULT_S3_OPERATION_TIMEOUT_SECS)),
+        )
+        .read_timeout(
+            parse_timeout(S3_READ_TIMEOUT_ENV, read)
+                .unwrap_or(Duration::from_secs(DEFAULT_S3_READ_TIMEOUT_SECS)),
+        )
+        .build();
+    S3Timeouts {
+        ordinary,
+        complete: operation.unwrap_or(DEFAULT_COMPLETE_TIMEOUT),
+    }
 }
 
-fn s3_timeout_config() -> TimeoutConfig {
+fn s3_timeout_config() -> S3Timeouts {
     let connect = std::env::var(S3_CONNECT_TIMEOUT_ENV).ok();
     let operation = std::env::var(S3_OPERATION_TIMEOUT_ENV).ok();
     let read = std::env::var(S3_READ_TIMEOUT_ENV).ok();
@@ -196,13 +196,14 @@ fn s3_sdk_config(
     endpoint: &str,
     credentials_provider: SharedCredentialsProvider,
     options: S3UrlOptions,
+    timeout: TimeoutConfig,
 ) -> Result<SdkConfig> {
     let mut builder = SdkConfig::builder()
         .behavior_version(BehaviorVersion::latest())
         .region(Region::new("us-east-1".to_string()))
         .endpoint_url(endpoint.to_owned())
         .credentials_provider(credentials_provider)
-        .timeout_config(s3_timeout_config());
+        .timeout_config(timeout);
     if options.skips_tls_verification() {
         warn_unverified("connection", endpoint);
         builder = builder.http_client(build_skip_verify_http_client()?);
@@ -304,7 +305,7 @@ impl S3Storage {
             .region(Region::new(region.to_string()))
             .endpoint_url(endpoint.clone())
             .credentials_provider(credentials_provider)
-            .timeout_config(s3_timeout_config());
+            .timeout_config(s3_timeout_config().ordinary);
         if options.skips_tls_verification() {
             warn_unverified("list_buckets", &endpoint);
             sdk_builder = sdk_builder.http_client(build_skip_verify_http_client()?);
@@ -384,7 +385,9 @@ impl S3Storage {
         // 将凭据包装成SharedCredentialsProvider
         let credentials_provider = SharedCredentialsProvider::new(credentials);
 
-        let sdk_config = s3_sdk_config(&endpoint, credentials_provider, options)?;
+        let timeouts = s3_timeout_config();
+        let sdk_config =
+            s3_sdk_config(&endpoint, credentials_provider, options, timeouts.ordinary)?;
 
         // 创建 S3 客户端，强制使用路径样式以支持 FQDN 和自定义域名
         // 禁用自动 checksum 计算（WhenRequired），避免 SDK 对 UploadPart 等操作
@@ -427,11 +430,7 @@ impl S3Storage {
             endpoint,
             bucket_name,
             prefix: prefix_option,
-            complete_timeout: Duration::from_secs(parse_s3_timeout_secs(
-                S3_OPERATION_TIMEOUT_ENV,
-                std::env::var(S3_OPERATION_TIMEOUT_ENV).ok().as_deref(),
-                DEFAULT_COMPLETE_TIMEOUT.as_secs(),
-            )),
+            complete_timeout: timeouts.complete,
             single_attempt_client: OnceLock::from(qos_client::single_attempt_client(
                 &client,
                 &http_client_capture,
@@ -554,7 +553,9 @@ mod tests {
 
     #[test]
     fn s3_timeout_config_uses_defaults() {
-        let config = s3_timeout_config_from_values(None, None, None);
+        let timeouts = s3_timeout_config_from_values(None, None, None);
+        assert_eq!(timeouts.complete, Duration::from_mins(5));
+        let config = timeouts.ordinary;
 
         assert_eq!(config.connect_timeout(), Some(Duration::from_secs(10)));
         assert_eq!(config.operation_timeout(), Some(Duration::from_secs(30)));
@@ -563,7 +564,9 @@ mod tests {
 
     #[test]
     fn s3_timeout_config_accepts_positive_second_overrides() {
-        let config = s3_timeout_config_from_values(Some("11"), Some("31"), Some("21"));
+        let timeouts = s3_timeout_config_from_values(Some("11"), Some("31"), Some("21"));
+        assert_eq!(timeouts.complete, Duration::from_secs(31));
+        let config = timeouts.ordinary;
 
         assert_eq!(config.connect_timeout(), Some(Duration::from_secs(11)));
         assert_eq!(config.operation_timeout(), Some(Duration::from_secs(31)));
@@ -572,7 +575,9 @@ mod tests {
 
     #[test]
     fn s3_timeout_config_falls_back_for_invalid_values() {
-        let config = s3_timeout_config_from_values(Some("invalid"), Some("-1"), Some("0"));
+        let timeouts = s3_timeout_config_from_values(Some("invalid"), Some("-1"), Some("0"));
+        assert_eq!(timeouts.complete, Duration::from_mins(5));
+        let config = timeouts.ordinary;
 
         assert_eq!(config.connect_timeout(), Some(Duration::from_secs(10)));
         assert_eq!(config.operation_timeout(), Some(Duration::from_secs(30)));
@@ -581,7 +586,9 @@ mod tests {
 
     #[test]
     fn s3_timeout_config_supports_partial_override() {
-        let config = s3_timeout_config_from_values(None, Some("45"), None);
+        let timeouts = s3_timeout_config_from_values(None, Some("45"), None);
+        assert_eq!(timeouts.complete, Duration::from_secs(45));
+        let config = timeouts.ordinary;
 
         assert_eq!(config.connect_timeout(), Some(Duration::from_secs(10)));
         assert_eq!(config.operation_timeout(), Some(Duration::from_secs(45)));
