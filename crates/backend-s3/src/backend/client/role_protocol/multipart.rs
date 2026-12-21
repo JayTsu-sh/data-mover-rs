@@ -30,10 +30,8 @@ fn complete_failure(
     if error
         .raw_response()
         .is_some_and(|r| r.status().as_u16() == 200)
-        && error
-            .as_service_error()
-            .and_then(ProvideErrorMetadata::code)
-            .is_some()
+        // SDK 按 Error 根元素识别失败，Code 可以缺失。断连没有已解析的服务错误。
+        && error.as_service_error().is_some()
     {
         embedded_failure(failure)
     } else {

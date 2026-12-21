@@ -55,12 +55,14 @@ impl HttpConnector for Gateway {
             .next()
             .unwrap();
         let delay = match key {
-            "fast" | "error" => 0,
+            "fast" | "error" | "no-code" => 0,
             "silent" => 600,
             "slow" => 70,
             _ => 44,
         };
-        let xml = if key == "error" {
+        let xml = if key == "no-code" {
+            "<Error><Message>merge failed</Message></Error>"
+        } else if key == "error" {
             "<Error><Code>InternalError</Code><Message>failed</Message></Error>"
         } else {
             "<CompleteMultipartUploadResult><ETag>abc</ETag></CompleteMultipartUploadResult>"
@@ -186,11 +188,11 @@ async fn get_and_put_still_detect_stalled_responses_before_the_operation_timeout
     assert_eq!(calls.load(Ordering::Relaxed), 2);
 }
 
-pub(in crate::backend) async fn embedded_error() -> S3ProtocolFailure {
+pub(in crate::backend) async fn embedded_error(key: &str) -> S3ProtocolFailure {
     let (storage, calls) = gateway();
     let parts = [(1, "part".to_owned())];
     let failure = storage
-        .complete_multipart("error", "id", &parts)
+        .complete_multipart(key, "id", &parts)
         .await
         .unwrap_err();
     assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -198,7 +200,7 @@ pub(in crate::backend) async fn embedded_error() -> S3ProtocolFailure {
         matches!(
             &failure,
             S3ProtocolFailure::Entry { class: FailureClass::Protocol, diagnostic, .. }
-            if diagnostic.contains("code=InternalError")
+            if key == "no-code" || diagnostic.contains("code=InternalError")
         ),
         "{failure:?}"
     );

@@ -3,7 +3,9 @@ use std::time::Duration;
 use aws_smithy_types::byte_stream::AggregatedBytes;
 use bytes::Bytes;
 
-use super::{CompletedPart, ProvideErrorMetadata, S3Storage, build_copy_source, transport};
+use super::{
+    CompletedPart, ProvideErrorMetadata, S3Storage, TimeoutConfig, build_copy_source, transport,
+};
 
 use crate::model::{FailureClass, SourceVersion, Transience};
 use crate::storage::backends::s3::{
@@ -301,7 +303,7 @@ impl crate::storage::backends::s3::S3Protocol for S3Storage {
         self.client
             .config()
             .timeout_config()
-            .and_then(aws_sdk_s3::config::timeout::TimeoutConfig::read_timeout)
+            .and_then(TimeoutConfig::read_timeout)
             .unwrap_or(Duration::from_secs(super::DEFAULT_S3_READ_TIMEOUT_SECS))
     }
 

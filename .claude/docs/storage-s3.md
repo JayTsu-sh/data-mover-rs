@@ -263,7 +263,7 @@ MinIO 2023 不支持条件创建，对新 key 也回 404 NoSuchKey → 映射成
   StorageGRID 按前缀列）。实现在 `crates/backend-s3/src/backend/client/role_protocol/multipart.rs`。
   网关可能先回 HTTP 200，合并分片期间不发正文。仅 Direct 和暂存发布的 Complete 关闭下载停滞保护，默认总时限 300 秒，
   普通请求仍为 30 秒。显式正整数 `S3_OPERATION_TIMEOUT` 同时覆盖两者。连接、首字节超时与上传保护不变。
-  SDK 解析最终 XML，HTTP 200 内嵌的服务错误不能被相同内容的旧对象掩盖，不自动重发。Direct 在 write、暂存模式在 publish
+  SDK 解析最终 XML，HTTP 200 内嵌的服务错误（包括省略 Code）不能被相同内容的旧对象掩盖，不自动重发。Direct 在 write、暂存模式在 publish
   等待 Complete 时可取消，取消不能证明未提交。未确认的写入不授予删除最终对象的权限。
   取消在途 Complete 后，Direct 与暂存路径各自的清理共用本次取消后两秒的预算，超时则保留清理未确认的证据。
   同桶分片重命名没有取消令牌，合并使用普通操作的总时限和响应停滞保护。
