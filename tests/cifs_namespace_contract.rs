@@ -3,7 +3,7 @@ mod common;
 
 use std::num::NonZeroUsize;
 
-use data_mover::model::{EntryKind, FailureClass, IdentityStrength, StoragePath};
+use data_mover::model::{EntryKind, FailureClass, IdentityStrength, ObservationPlan, StoragePath};
 use data_mover::storage::{
     BackendConfig, CifsBackendConfig, CifsGuestPolicy, CifsSigningPolicy, CollectLimits,
     ListRequest, ListedChild, ListingPage, Namespace, SourceDescriptor, Storage,
@@ -35,6 +35,94 @@ async fn real_share_namespace_verbs_roundtrip() -> Result {
     let _ = client.close().await;
     result?;
     cleanup
+}
+
+/// A root's identity must survive its first publication and reject a replacement,
+/// even when the empty root supplies no usable directory-listing record.
+#[tokio::test]
+#[ignore = "requires a writable CIFS share with native file IDs"]
+async fn real_share_empty_root_binding_survives_publication() -> Result {
+    common::init_tracing();
+    let server = std::env::var("CIFS_REAL_SERVER")?;
+    let share = std::env::var("CIFS_REAL_SHARE")?;
+    let parent = connect_remote(&server, &share).await?;
+    let namespace = parent.namespace()?;
+    let dir = format!("dm-cifs-root-{}", uuid::Uuid::new_v4().simple());
+    let root = path(&dir)?;
+    namespace.create_directory(&root).await?;
+    let result = exercise_root_binding(namespace.as_ref(), &server, &share, &dir).await;
+    let cleanup_original = cleanup(namespace.as_ref(), &dir).await;
+    let cleanup_held = cleanup(namespace.as_ref(), &format!("{dir}-held")).await;
+    result?;
+    cleanup_original?;
+    cleanup_held
+}
+
+async fn exercise_root_binding(
+    parent: &dyn Namespace,
+    server: &str,
+    share: &str,
+    dir: &str,
+) -> Result {
+    let storage = connect_remote_root(server, share, Some(dir.to_owned())).await?;
+    let root = StoragePath::root();
+    let namespace = storage.namespace()?;
+    let before = namespace.stat(&root, false).await?;
+    storage
+        .metadata()?
+        .observe_bound(&root, &before.source_identity, ObservationPlan::default())
+        .await?;
+    let child = path("published")?;
+    namespace.create_directory(&child).await?;
+    let current = namespace.stat(&root, false).await?;
+    if current.source_identity != before.source_identity {
+        return Err("root binding changed within the original session".into());
+    }
+    let listed = entries(namespace.as_ref(), "").await?;
+    if listed.len() != 1
+        || listed[0].source_identity != namespace.stat(&child, false).await?.source_identity
+    {
+        return Err("list and stat disagree on child identity in the original session".into());
+    }
+    let reopened = connect_remote_root(server, share, Some(dir.to_owned())).await?;
+    let after = reopened.namespace()?.stat(&root, false).await?;
+    if before.source_identity != after.source_identity
+        || before.source_identity.strength() != IdentityStrength::StableWithinBackend
+    {
+        return Err(format!(
+            "root binding changed after publication: {:?} -> {:?}",
+            before.source_identity.strength(),
+            after.source_identity.strength()
+        )
+        .into());
+    }
+    reopened
+        .metadata()?
+        .observe_bound(&root, &before.source_identity, ObservationPlan::default())
+        .await?;
+    let listed = entries(reopened.namespace()?.as_ref(), "").await?;
+    let child_stat = reopened.namespace()?.stat(&child, false).await?;
+    if listed.len() != 1 || listed[0].source_identity != child_stat.source_identity {
+        return Err("list and stat disagree on published child identity".into());
+    }
+    parent
+        .rename(&path(dir)?, &path(&format!("{dir}-held"))?)
+        .await?;
+    parent.create_directory(&path(dir)?).await?;
+    let replacement = connect_remote_root(server, share, Some(dir.to_owned())).await?;
+    let replacement_stat = replacement.namespace()?.stat(&root, false).await?;
+    if replacement_stat.source_identity == before.source_identity {
+        return Err("replaced root retained the original identity".into());
+    }
+    expect_class(
+        replacement
+            .metadata()?
+            .observe_bound(&root, &before.source_identity, ObservationPlan::default())
+            .await,
+        FailureClass::Conflict,
+        "replacement root metadata binding",
+    )?;
+    Ok(())
 }
 
 /// A listing parked on its open directory handle — its consumer holds a page while the rest of the
@@ -335,12 +423,16 @@ async fn cleanup(namespace: &dyn Namespace, dir: &str) -> Result {
 }
 
 async fn connect_remote(server: &str, share: &str) -> Result<Storage> {
+    connect_remote_root(server, share, None).await
+}
+
+async fn connect_remote_root(server: &str, share: &str, root: Option<String>) -> Result<Storage> {
     Ok(connect_backend(BackendConfig::Cifs(CifsBackendConfig {
         signing_policy: CifsSigningPolicy::default(),
         guest_policy: guest_policy(),
         server: server.to_owned(),
         share: share.to_owned(),
-        root: None,
+        root,
         ensure_dir: false,
         username: std::env::var("CIFS_REAL_USER")?,
         password: std::env::var("CIFS_REAL_PASS")?,
