@@ -92,7 +92,11 @@ the final XML. Only CompleteMultipartUpload disables response stall detection.
 Its total deadline still applies. Upload protection, connection and initial
 response timeouts remain in force. A cancelled or timed-out completion can
 already have committed. Do not infer success from the status line or replay it
-blindly. Other operations retain their existing stall detection.
+blindly. After cancellation during multipart completion, Direct and staged
+writes allow two seconds for cleanup. A cleanup timeout leaves the upload
+unconfirmed and does not authorize deleting the final object. The same
+completion timeout applies to same-bucket multipart rename, whose API has
+no cancellation token. Other operations retain their existing stall detection.
 
 ### Transfer concurrency
 

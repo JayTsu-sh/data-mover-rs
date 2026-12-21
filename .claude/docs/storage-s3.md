@@ -247,7 +247,7 @@ MinIO 2023 不支持条件创建，对新 key 也回 404 NoSuchKey → 映射成
   上前人留下的 upload（`list_uploads`，失败只告警），**在 `write` 里**才 `CreateMultipartUpload`（写之前就失败的
   传输不会留 upload），每段带 `Content-MD5`（MD5 在 `spawn_blocking` 里算），Complete。各段 `ETag` 都等于本段 MD5
   （SSE-KMS 下不是）且对象 `ETag` 是 `…-N` 形式时，必须等于各段 `ETag` 的复合值（否则条目 `Corruption` / Permanent；
-  MinIO 实测一致）。Complete 任何失败（回复丢失、SDK 重试后 `NoSuchUpload`……）→ HEAD，大小与复合 `ETag` 都对才算
+  MinIO 实测一致）。Complete 明确拒绝时直接失败。结果未知（如回复丢失）时复核目标，大小与复合 `ETag` 都对才算
   完成。任何失败都在 `write` 里 abort（试两次；引擎不保留失败的 Direct stage，仍 abort 不掉的 upload 留给下一次
   同 key 的 Direct 写或桶的 lifecycle 规则）。
 - `publish` 只返回写入事实（带 versionId）；`verification_point` = `AfterPublish`，按版本 / `If-Match` 读最终对象；
@@ -265,6 +265,8 @@ MinIO 2023 不支持条件创建，对新 key 也回 404 NoSuchKey → 映射成
   普通请求仍为 30 秒。显式正整数 `S3_OPERATION_TIMEOUT` 同时覆盖两者。连接、首字节超时与上传保护不变。
   SDK 解析最终 XML，200 内嵌错误仍按失败处理，不自动重发。Direct 在 write、暂存模式在 publish
   等待 Complete 时可取消，取消不能证明未提交。未确认的写入不授予删除最终对象的权限。
+  取消在途 Complete 后，Direct 与暂存路径各自的清理共用本次取消后两秒的预算，超时则保留清理未确认的证据。
+  同桶分片重命名也使用 Complete 的总时限，现有重命名接口没有取消令牌。
   慢合并会延长请求、分片清单和并发槽位的占用，未增加并发或整文件缓冲。
 - `composite_etag(part_etags)`（`protocol.rs`）：`"<各段二进制 MD5 拼接后的 MD5>-<段数>"`；任一段 `ETag`
   不是带引号的 32 位 hex MD5（SSE-KMS 等）→ `None`，不做检查。

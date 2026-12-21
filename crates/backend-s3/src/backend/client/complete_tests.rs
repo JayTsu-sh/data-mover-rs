@@ -152,3 +152,39 @@ async fn complete_timeout_and_embedded_error_are_not_replayed() {
     assert!((300..302).contains(&start.elapsed().as_secs()));
     assert_eq!(calls.load(Ordering::Relaxed), 2);
 }
+
+// SDK 以系统时钟取吞吐样本，暂停 Tokio 时间无法验证实际的停滞保护。
+#[tokio::test]
+async fn get_and_put_still_detect_stalled_responses_before_the_operation_timeout() {
+    let (storage, calls) = gateway();
+    let start = Instant::now();
+    let (read, write) = tokio::join!(
+        async {
+            storage
+                .client
+                .get_object()
+                .bucket("bucket")
+                .key("slow")
+                .send()
+                .await
+                .unwrap()
+                .body
+                .collect()
+                .await
+        },
+        storage
+            .client
+            .put_object()
+            .bucket("bucket")
+            .key("slow")
+            .send()
+    );
+    assert!(read.is_err());
+    assert!(write.is_err());
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}

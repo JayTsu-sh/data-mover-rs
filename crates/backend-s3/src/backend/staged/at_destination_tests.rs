@@ -825,6 +825,11 @@ mod versioning;
 
 #[tokio::test]
 async fn cancel_during_complete_reports_unknown_publication() -> TestResult {
+    cancel_complete(false).await?;
+    cancel_complete(true).await
+}
+
+async fn cancel_complete(stall_abort: bool) -> TestResult {
     let protocol = Arc::new(MemoryS3::default());
     let data = payload(PART + 1);
     let (destination, stage) = written_stage(&protocol, &data).await?;
@@ -846,6 +851,18 @@ async fn cancel_during_complete_reports_unknown_publication() -> TestResult {
     assert!(failure.final_destination_changed);
     assert_eq!(class(&failure.error), Some(FailureClass::Cancelled));
     drop(held);
+    if stall_abort {
+        let _abort = protocol.abort_failure.lock().await;
+        let cleanup = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            destination.discard(stage),
+        )
+        .await?;
+        let failure = cleanup.err().ok_or("stalled abort reported success")?;
+        assert_eq!(class(&failure), Some(FailureClass::Timeout));
+        assert_eq!(uploads(&protocol).await?.len(), 1);
+        return Ok(());
+    }
     destination.discard(stage).await?;
     assert!(uploads(&protocol).await?.is_empty());
     assert!(pointer(&protocol).await.is_none());

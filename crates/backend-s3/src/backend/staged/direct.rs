@@ -13,11 +13,14 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::super::source::{cancelled, classified_entry, entry, role_failure};
 use super::super::{S3Protocol, S3ProtocolFailure, S3WriteFacts, composite_etag};
-use super::completion::completed_object;
+use super::completion::{
+    cancel_cleanup_deadline, cleanup_until, completed_object, refused_before_commit,
+};
 use super::direct_cleanup::DirectCleanup;
 use super::parts::{PartTarget, UploadedParts};
 use super::{S3StagedDestination, cleanup_result, limits, planned_part_size, single, streaming};
@@ -44,6 +47,7 @@ pub(super) struct DirectUpload {
 
 #[derive(Default)]
 struct DirectState {
+    cleanup_deadline: Option<Instant>,
     /// The upload `write` began and has neither completed nor aborted.
     open: Option<String>,
     /// The completed object: its bytes and what the completion reported.
@@ -221,7 +225,10 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
         {
             Ok(evidence) => Ok(evidence),
             Err(error) => {
-                self.abort_direct_upload(path, upload).await;
+                if upload.cancel.is_cancelled() {
+                    upload.lock().cleanup_deadline = Some(cancel_cleanup_deadline());
+                }
+                self.abort_direct_upload(stage).await;
                 Err(error)
             }
         }
@@ -333,8 +340,10 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
                 facts
             }
             Err(failure) => {
-                if single::definite_refusal(&failure) {
+                if refused_before_commit(&failure) {
+                    // 明确拒绝不能由内容相同的旧对象抵消。
                     upload.cleanup.refused();
+                    return Err(role_failure(path, Operation::Write, failure));
                 }
                 self.settle_direct_completion(path, upload_id, size, expected.as_deref(), failure)
                     .await?
@@ -396,22 +405,12 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
     /// stage to discard later, so an upload whose abort fails both times is left to the next
     /// `Direct` write of the key (which aborts the uploads it finds there) or to the bucket's
     /// lifecycle rule; it is logged.
-    async fn abort_direct_upload(&self, path: &StoragePath, upload: &DirectUpload) {
-        let Some(upload_id) = upload.lock().open.clone() else {
-            return;
-        };
+    async fn abort_direct_upload(&self, stage: &PreparedStage) {
         for attempt in 1..=2 {
-            let aborted = self
-                .protocol
-                .abort_multipart(path.as_str(), &upload_id)
-                .await;
-            match cleanup_result(path, aborted) {
-                Ok(()) => {
-                    upload.lock().open = None;
-                    return;
-                }
+            match self.discard_direct(stage).await {
+                Ok(()) => return,
                 Err(error) => {
-                    tracing::warn!(path = %path.as_str(), attempt, ?error, "could not abort a Direct S3 upload");
+                    tracing::warn!(path = %stage.final_destination().path().as_str(), attempt, ?error, "could not abort a Direct S3 upload");
                 }
             }
         }
@@ -433,11 +432,15 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
         let Some(upload_id) = upload.lock().open.clone() else {
             return Ok(());
         };
-        let aborted = self
-            .protocol
-            .abort_multipart(path.as_str(), &upload_id)
-            .await;
-        cleanup_result(path, aborted)?;
+        let deadline = upload.lock().cleanup_deadline;
+        cleanup_until(path, deadline, async {
+            let aborted = self
+                .protocol
+                .abort_multipart(path.as_str(), &upload_id)
+                .await;
+            cleanup_result(path, aborted)
+        })
+        .await?;
         upload.lock().open = None;
         Ok(())
     }

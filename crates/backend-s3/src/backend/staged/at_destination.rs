@@ -37,7 +37,9 @@ use super::super::source::{cancelled, classified_entry, entry, role_failure};
 use super::super::{
     S3Protocol, S3ProtocolFailure, S3WriteFacts, composite_etag, is_real_version_id,
 };
-use super::completion::completed_object;
+use super::completion::{
+    cancel_cleanup_deadline, completed_object, is_not_found, refused_before_commit,
+};
 use super::direct::is_composite;
 use super::final_upload::FinalUpload;
 pub(super) use super::final_upload::of;
@@ -85,22 +87,6 @@ pub(super) fn taken_over(path: &StoragePath, operation: Operation) -> StorageRol
         Transience::Permanent,
         "another writer took the S3 upload over",
     )
-}
-
-fn is_not_found(failure: &S3ProtocolFailure) -> bool {
-    matches!(
-        failure,
-        S3ProtocolFailure::Entry {
-            class: FailureClass::NotFound,
-            ..
-        }
-    )
-}
-
-/// A completion the service refused before it could commit anything. `NoSuchUpload` is not one:
-/// it is also how a retried completion that already committed is answered.
-fn refused_before_commit(failure: &S3ProtocolFailure) -> bool {
-    single::definite_refusal(failure) && !is_not_found(failure)
 }
 
 fn unchanged(error: StorageRoleFailure) -> PublicationFailure {
@@ -578,7 +564,10 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
         let facts = tokio::select! {
             biased;
             result = self.complete_final_upload(path, upload, &parts, md5_etags, request.expected_size) => result?,
-            () = request.cancel.cancelled() => return Err(changed(cancelled(path, Operation::Publish))),
+            () = request.cancel.cancelled() => {
+                upload.lock().cleanup_deadline = Some(cancel_cleanup_deadline());
+                return Err(changed(cancelled(path, Operation::Publish)));
+            }
         };
         upload.lock().published = Some(facts.clone());
         self.finish_published(path, upload, tags, pointer && !stage.checkpoint_enabled())

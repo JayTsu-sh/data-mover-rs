@@ -444,7 +444,54 @@ async fn cancel_during_direct_complete_aborts_the_owned_upload() -> TestResult {
         matches!(result, Err(StorageRoleFailure::Entry(e)) if e.class() == FailureClass::Cancelled)
     );
     drop(held);
-    assert!(no_artifacts(&protocol).await);
+    assert!(protocol.uploads.lock().await.is_empty());
     assert!(protocol.objects.lock().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_complete_bounds_stalled_abort_including_policy_cleanup() -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    let destination = destination(&protocol);
+    let cancel = CancellationToken::new();
+    let stage = destination
+        .prepare_direct(prepare_request(None)?, cancel.clone())
+        .await?;
+    let _held = protocol.complete_failure.lock().await;
+    let _abort = protocol.abort_failure.lock().await;
+    let body = Bytes::from_static(b"body");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let (result, ()) = tokio::join!(destination.write(&stage, chunks(&body)), async {
+            protocol.completing.notified().await;
+            cancel.cancel();
+        });
+        assert!(matches!(result, Err(StorageRoleFailure::Entry(e)) if e.class() == FailureClass::Cancelled));
+        assert!(matches!(destination.remove_failed_direct(stage).await,
+            Err(StorageRoleFailure::Entry(e)) if e.class() == FailureClass::Timeout));
+    }).await?;
+    assert_eq!(protocol.uploads.lock().await.len(), 1);
+    assert!(protocol.objects.lock().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_complete_refusal_cannot_be_hidden_by_identical_old_content() -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    let destination = destination(&protocol);
+    let body = Bytes::from_static(b"identical");
+    let first = prepared(&destination, None).await?;
+    destination.write(&first, chunks(&body)).await?;
+    *protocol.complete_failure.lock().await = Some(S3ProtocolFailure::entry(
+        FailureClass::Conflict,
+        Transience::Permanent,
+        "InvalidPart",
+    ));
+    let next = prepared(&destination, None).await?;
+    let result = destination.write(&next, chunks(&body)).await;
+    assert!(
+        matches!(result, Err(StorageRoleFailure::Entry(e)) if e.class() == FailureClass::Conflict)
+    );
+    assert_eq!(protocol.objects.lock().await.get("dir/final"), Some(&body));
+    assert!(protocol.uploads.lock().await.is_empty());
     Ok(())
 }
