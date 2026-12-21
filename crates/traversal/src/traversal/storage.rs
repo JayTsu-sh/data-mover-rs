@@ -8,6 +8,8 @@ use std::time::Instant;
 use tokio::sync::oneshot;
 
 use super::channel;
+use super::recovery::controlled_connection::Connection;
+use super::recovery::controlled_listing::DirectoryOrigin;
 
 use super::{
     DirectoryObjectMetadata, ScanFailure, TraversalCandidate, TraversalDecision, TraversalFilter,
@@ -149,6 +151,14 @@ impl StorageTraversalSource {
         })
     }
 
+    pub(super) fn traverse_recovering(
+        &self,
+        request: TraversalRequest,
+        connection: Connection,
+    ) -> TraversalSession {
+        controlled::start_recovering(self, request, Some(connection))
+    }
+
     #[cfg(test)]
     pub(crate) fn with_roles(namespace: Arc<dyn Namespace>, metadata: Arc<dyn Metadata>) -> Self {
         Self {
@@ -277,6 +287,8 @@ struct DirectoryWork {
     /// What the listing that returned this directory handed back with it, passed on to the
     /// directory's own listing (P7 §12.7). `None` for the root.
     hint: Option<DescentHint>,
+    /// Origin of a directory reported by a recoverable listing.
+    origin: Option<DirectoryOrigin>,
 }
 
 /// The traversal root's work: the root's children are depth 1, and the filter applies to them
@@ -287,6 +299,7 @@ fn root_work(request: &TraversalRequest) -> DirectoryWork {
         child_depth: 1,
         filter_children: request.filter.is_some(),
         hint: None,
+        origin: None,
     }
 }
 
@@ -302,7 +315,7 @@ impl DirectoryWork {
 
 /// Facts a deferred decision needs once the observation has settled. Deferral only happens
 /// for children whose parent still consults the filter.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct Deferred {
     depth: usize,
     /// Carried so a failed observation of a directory can still be descended rather than
@@ -311,6 +324,7 @@ struct Deferred {
     /// The ticket of the descend slot the decision fills, when the child is a directory the
     /// request may descend into at all ([`awaits_slot`]).
     ticket: Option<u64>,
+    origin: Option<DirectoryOrigin>,
 }
 
 /// Per-traversal admission policy derived once from the request.
@@ -406,6 +420,7 @@ struct Shared {
     /// Checkpoints and where to resume from, when the request asks for either; `None` costs
     /// nothing (P7 §9.1).
     resume: Option<Resume>,
+    controlled_recovery: Option<Connection>,
     probe: Probe,
 }
 
@@ -428,6 +443,7 @@ impl Shared {
             tickets: AtomicU64::new(0),
             parked_listing_limit,
             resume,
+            controlled_recovery: None,
             probe,
         }
     }
@@ -454,6 +470,15 @@ fn immediate_decision(
         descriptor,
     )?
     .ok()?;
+    Some(decide_listed(shared, parent, descriptor, metadata))
+}
+
+fn decide_listed(
+    shared: &Shared,
+    parent: &DirectoryWork,
+    descriptor: &SourceDescriptor,
+    metadata: MetadataObservations,
+) -> (TraversalDecision, MetadataObservations) {
     let candidate = candidate_of(
         &shared.request.root,
         &descriptor.path,
@@ -461,14 +486,14 @@ fn immediate_decision(
         descriptor.size,
         &metadata,
     );
-    Some((
+    (
         shared.policy.decide(parent.filter_children, &candidate),
         metadata,
-    ))
+    )
 }
 
 /// Whether a deferred child can be descended into at all, so its decision fills a slot.
-fn awaits_slot(request: &TraversalRequest, deferred: Deferred) -> bool {
+fn awaits_slot(request: &TraversalRequest, deferred: &Deferred) -> bool {
     deferred.kind == EntryKind::Directory && request.admits_depth(deferred.depth)
 }
 
@@ -504,6 +529,7 @@ fn descend_outcome(
         child_depth: depth.saturating_add(1),
         filter_children: decision.filter_children,
         hint: None,
+        origin: None,
     })
 }
 
@@ -511,7 +537,7 @@ fn descend_outcome(
 /// whether the settled decision produced work.
 fn deferred_descent(
     request: &TraversalRequest,
-    deferred: Deferred,
+    deferred: &Deferred,
     descending: bool,
 ) -> Option<ChildDescent> {
     if deferred.kind != EntryKind::Directory {
@@ -554,7 +580,7 @@ struct ResolutionError {
 fn resolve(
     shared: &Shared,
     result: Result<Box<ObservedEntry>, observe::ObservationError>,
-    deferred: Option<Deferred>,
+    deferred: Option<&Deferred>,
 ) -> Result<Resolved, ResolutionError> {
     let (result, observations) = match result {
         Ok(entry) => (Ok(entry), Vec::new()),
@@ -591,7 +617,7 @@ fn resolve(
 /// the failure item and keeps a complete enumeration below it.
 fn settle_failure(
     error: EntryOperationFailure,
-    deferred: Option<Deferred>,
+    deferred: Option<&Deferred>,
     observations: Vec<super::ObservationFailure>,
 ) -> (ChildItem, Option<DirectoryWork>) {
     let descend = deferred
@@ -601,6 +627,7 @@ fn settle_failure(
             child_depth: deferred.depth.saturating_add(1),
             filter_children: true,
             hint: None,
+            origin: deferred.origin.clone(),
         });
     let failure = Box::new(ScanFailure::child(error));
     let item = if observations.is_empty() {
@@ -650,7 +677,7 @@ fn candidate_of<'a>(
 fn settle_entry(
     shared: &Shared,
     entry: Box<ObservedEntry>,
-    deferred: Option<Deferred>,
+    deferred: Option<&Deferred>,
 ) -> (ChildItem, Option<DirectoryWork>) {
     let Some(deferred) = deferred else {
         return (ChildItem::Item(TraversalItem::Entry(entry)), None);
@@ -663,6 +690,7 @@ fn settle_entry(
         child_depth: deferred.depth.saturating_add(1),
         filter_children: decision.filter_children,
         hint: None,
+        origin: deferred.origin.clone(),
     });
     let item = if decision.emit {
         ChildItem::Item(TraversalItem::Entry(entry))

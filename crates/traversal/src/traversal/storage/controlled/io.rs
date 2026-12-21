@@ -9,7 +9,8 @@ use super::super::Shared;
 use super::super::stream::{self, Arrival};
 use super::arena::Key;
 use super::resources::PageCharge;
-use super::{Boundary, Node, source_failure};
+use super::{ListingState, Node, source_failure};
+use crate::model::FailureClass;
 use crate::storage::StorageRoleFailure;
 use crate::traversal::consumer::ConsumerState;
 use crate::traversal::{ScanFailure, TraversalItem, TraversalTerminalFailure};
@@ -32,23 +33,51 @@ pub(super) fn page(
     async move {
         let result = async {
             let next = match &mut node.boundary {
-                Boundary::Listing(stream) => tokio::select! {
+                ListingState::Listing(stream) => tokio::select! {
                     biased;
                     () = consumer.stopped.cancelled() => return Ok(false),
-                    next = stream.next() => next,
+                    next = stream.next() => next.transpose().map(|page| page.map(|page| (page, None))),
                 },
-                Boundary::PolicyBoundary => return Ok(true),
+                ListingState::Recovering(stream) => {
+                    let mut rejected = None;
+                    let next = stream.next_accounted(&mut |page, cause| {
+                        if let Err(error) = charge.resize(super::resources::page_bytes(page)) {
+                            consumer.record_failure(error);
+                            return false;
+                        }
+                        if let Some(cause) = cause {
+                            let terminal = TraversalTerminalFailure::ConsumerSource(Box::new(cause.clone()));
+                            let diagnostics = page.failures.iter()
+                                .filter(|child| !child.is_vanished())
+                                .map(|child| TraversalItem::Failure(Box::new(ScanFailure::child(child.failure.clone()))))
+                                .collect();
+                            consumer.record_observation(diagnostics, Some(terminal.clone()));
+                            rejected = Some(terminal);
+                        }
+                        true
+                    }).await;
+                    // The failure belongs to the children, not to the directory listing.
+                    if let Some(terminal) = rejected {
+                        return Err(terminal);
+                    }
+                    next.map(|page| page.map(|(page, generation)| (page, Some(generation))))
+                }
+                ListingState::PolicyBoundary => return Ok(true),
             };
             match next {
-                Some(Ok(page)) => {
+                Ok(Some((page, generation))) => {
                     node.page =
-                        super::page::prepare(&shared, &budget, &consumer, &mut node, page, charge)
+                        super::page::prepare(&shared, &budget, &consumer, &mut node, page, generation.as_ref(), charge)
                             .await?;
                     Ok(false)
                 }
-                Some(Err(failure)) => Err(record_listing_failure(&consumer, &node, failure)),
-                None => {
-                    node.boundary = Boundary::PolicyBoundary;
+                Err(failure) if consumer.stopped.is_cancelled() && match &failure {
+                    StorageRoleFailure::Entry(error) => error.class() == FailureClass::Cancelled,
+                    StorageRoleFailure::Session(error) => error.class() == FailureClass::Cancelled,
+                } => Ok(false),
+                Err(failure) => Err(record_listing_failure(&consumer, &node, failure)),
+                Ok(None) => {
+                    node.boundary = ListingState::PolicyBoundary;
                     Ok(true)
                 }
             }

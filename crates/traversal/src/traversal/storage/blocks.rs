@@ -320,7 +320,7 @@ fn settle(
     observed: Observed,
 ) -> Result<(), TraversalTerminalFailure> {
     let (sequence, result, deferred, kind) = observed;
-    let resolved = match resolve(runtime.shared, result, deferred) {
+    let resolved = match resolve(runtime.shared, result, deferred.as_ref()) {
         Ok(resolved) => resolved,
         Err(error) => {
             state
