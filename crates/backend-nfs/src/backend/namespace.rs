@@ -849,24 +849,25 @@ mod tests {
         assert!(failures[0].diagnostic().contains("omitted its attributes"));
     }
 
-    /// An undecodable name produces a directory-scoped child failure with the original bytes.
+    /// An undecodable name under a literal backslash directory preserves its parent and raw bytes.
     #[tokio::test]
-    async fn an_undecodable_name_is_an_unnamed_failure() {
+    async fn an_undecodable_name_in_a_backslash_directory_is_an_unnamed_failure() {
         let namespace = adapter(Listing(Some(|| {
             vec![
-                Ok(observed("d/a")),
-                Err(super::unnamed_child(&path("d"), b"bad\xffname")),
+                Ok(observed(r"d\b/a")),
+                Err(super::unnamed_child(&path(r"d\b"), b"bad\xffname")),
             ]
         })));
-        let page = list(&namespace, "d")
+        let page = list(&namespace, r"d\b")
             .await
             .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(page.children.len(), 1);
+        assert_eq!(page.children[0].name(), "a");
         assert_eq!(page.failures.len(), 1);
         let unnamed = &page.failures[0];
         assert_eq!(unnamed.name, None);
         assert_eq!(unnamed.raw_name.as_deref(), Some(b"bad\xffname".as_slice()));
-        assert_eq!(unnamed.failure.path(), &path("d"));
+        assert_eq!(unnamed.failure.path(), &path(r"d\b"));
         assert_eq!(unnamed.failure.class(), FailureClass::Unsupported);
         assert!(unnamed.failure.identity().is_some());
     }
