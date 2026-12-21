@@ -119,6 +119,7 @@ pub struct MemoryS3State {
     pub complete_commits_then_fails: Mutex<bool>,
     /// Written to the key right after that lost completion (a later writer).
     pub written_after_lost_completion: Mutex<Option<Bytes>>,
+    pub completing: tokio::sync::Notify,
     /// The next `complete_multipart` fails with this, completing nothing.
     pub complete_failure: Mutex<Option<S3ProtocolFailure>>,
     /// The next `complete_multipart` that stores its object reports this `ETag` instead of the
@@ -645,6 +646,7 @@ impl S3Protocol for MemoryS3 {
     ) -> S3Result<S3WriteFacts> {
         let id = bare_upload_id(id);
         let id = id.as_str();
+        self.completing.notify_one();
         if let Some(failure) = self.complete_failure.lock().await.take() {
             return Err(failure);
         }

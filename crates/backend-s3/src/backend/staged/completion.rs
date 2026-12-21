@@ -1,9 +1,75 @@
 //! Settling a `CompleteMultipartUpload` whose reply was lost (ADR-0006 C17): is the object at the
 //! final key the one the completion would make, and which version is it?
 
-use super::super::{S3Protocol, S3VersionFacts, S3WriteFacts, is_real_version_id};
-use super::single::same_etag;
-use crate::model::StoragePath;
+use std::time::Duration;
+
+use tokio::time::{Instant, timeout_at};
+
+use super::super::source::classified_entry;
+use super::super::{
+    S3Protocol, S3ProtocolFailure, S3VersionFacts, S3WriteFacts, is_real_version_id,
+};
+use super::single::{self, same_etag};
+use crate::model::{FailureClass, Operation, StoragePath, Transience};
+use crate::storage::StorageRoleFailure;
+
+/// 取消后，写入端的 Abort 与上层策略清理共用同一截止时间。
+pub(super) fn cancel_cleanup_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(2)
+}
+
+pub(super) async fn cleanup_until(
+    path: &StoragePath,
+    deadline: Option<Instant>,
+    cleanup: impl Future<Output = Result<(), StorageRoleFailure>>,
+) -> Result<(), StorageRoleFailure> {
+    let Some(deadline) = deadline else {
+        return cleanup.await;
+    };
+    if Instant::now() < deadline
+        && let Ok(result) = timeout_at(deadline, cleanup).await
+    {
+        return result;
+    }
+    Err(classified_entry(
+        path,
+        Operation::Namespace,
+        FailureClass::Timeout,
+        Transience::Unknown,
+        "S3 multipart cleanup after cancellation is unconfirmed",
+    ))
+}
+
+pub(super) fn is_not_found(failure: &S3ProtocolFailure) -> bool {
+    matches!(
+        failure,
+        S3ProtocolFailure::Entry {
+            class: FailureClass::NotFound,
+            ..
+        }
+    )
+}
+
+pub(super) enum CompletionFailure {
+    Refused,
+    Reported,
+    Uncertain,
+}
+
+pub(super) fn classify_completion(failure: &S3ProtocolFailure) -> CompletionFailure {
+    // 404 也可能来自已成功的合并，不能据此授权回滚。
+    if single::definite_refusal(failure) && !is_not_found(failure) {
+        return CompletionFailure::Refused;
+    }
+    match failure {
+        // 合并已返回错误，但不能断言目标未变。不能认领旧对象，也不能授权回滚。
+        S3ProtocolFailure::Entry {
+            class: FailureClass::Protocol | FailureClass::Timeout | FailureClass::Throttled,
+            ..
+        } => CompletionFailure::Reported,
+        _ => CompletionFailure::Uncertain,
+    }
+}
 
 /// 重读得到的版本只作读取锚点，不能冒充本次修改响应中的创建版本回执。
 pub(super) fn observed_facts(etag: String, version_id: Option<String>) -> S3WriteFacts {

@@ -1,21 +1,97 @@
 //! Multipart requests of the role protocol (ADR-0006 C15a): parts carry `Content-MD5`, a
 //! completion reports what it wrote, and the uploads in progress on one key can be listed.
 
+use std::error::Error;
+use std::time::Duration;
+
+use aws_sdk_s3::config::timeout::TimeoutConfig;
+use aws_sdk_s3::config::{Builder, StalledStreamProtectionConfig};
+use aws_sdk_s3::operation::complete_multipart_upload::CompleteMultipartUploadError;
 use aws_sdk_s3::operation::list_multipart_uploads::ListMultipartUploadsOutput;
 use aws_sdk_s3::types::CompletedMultipartUpload;
+
+use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
+use aws_smithy_runtime_api::client::result::SdkError;
+use aws_smithy_types::error::ErrorMetadata;
 
 use super::hints;
 use super::{
     CompletedPart, ProvideErrorMetadata, S3ProtocolFailure, S3Result, S3Storage, S3WriteFacts,
     s3_role_entry, s3_role_remote_failure,
 };
-use crate::model::FailureClass;
+use crate::model::{FailureClass, Transience};
 
 /// Where the next page of a truncated `ListMultipartUploads` starts: (key marker, upload id
 /// marker).
 type UploadsMarker = (Option<String>, Option<String>);
 
+fn complete_failure(
+    error: &SdkError<CompleteMultipartUploadError, HttpResponse>,
+) -> S3ProtocolFailure {
+    let failure = classify_sdk!(error, "S3 CompleteMultipartUpload request failed");
+    // SDK 将已解析的 Error 和成功正文的解码错误都包装为 ServiceError。
+    // 前者以 ErrorMetadata 为原因（Code 可缺失），后者仍须核验发布结果。
+    let reported = error
+        .as_service_error()
+        .and_then(Error::source)
+        .is_some_and(<dyn Error>::is::<ErrorMetadata>);
+    if reported
+        && error
+            .raw_response()
+            .is_some_and(|r| r.status().as_u16() == 200)
+    {
+        embedded_failure(failure)
+    } else {
+        failure
+    }
+}
+
+// HTTP 200 中已解析的错误 XML 是本次合并的失败回复。不能像断连一样用旧对象消除此错误。
+// 保留已知的拒绝类型。正文里的 NoSuchUpload 也不能当作事后查询得到的 404。
+fn embedded_failure(failure: S3ProtocolFailure) -> S3ProtocolFailure {
+    match failure {
+        S3ProtocolFailure::Session {
+            class: FailureClass::Authentication,
+            ..
+        } => failure,
+        S3ProtocolFailure::Session {
+            class,
+            transience,
+            diagnostic,
+        } => S3ProtocolFailure::entry(class, transience, diagnostic),
+        S3ProtocolFailure::Entry {
+            class: FailureClass::NotFound,
+            diagnostic,
+            ..
+        } => S3ProtocolFailure::entry(FailureClass::Protocol, Transience::Unknown, diagnostic),
+        other @ S3ProtocolFailure::Entry { .. } => other,
+    }
+}
+
+pub(super) enum CompletionMode {
+    Publication,
+    Rename,
+}
+
 impl S3Storage {
+    // 网关可能先回 200，再静默合并分片。只放宽此请求的正文等待，最终结果仍由 SDK 解析。
+    fn complete_config(&self) -> Builder {
+        let client = self.client.config();
+        let timeout = client
+            .timeout_config()
+            .map_or_else(TimeoutConfig::builder, TimeoutConfig::to_builder)
+            .operation_timeout(self.complete_timeout)
+            .build();
+        // SDK 运行时默认宽限期是 5 秒，直接使用 enabled() 构造器则会变成 20 秒。
+        let protection = client.stalled_stream_protection().cloned().map_or_else(
+            || StalledStreamProtectionConfig::enabled().grace_period(Duration::from_secs(5)),
+            Into::into,
+        );
+        Builder::default()
+            .timeout_config(timeout)
+            .stalled_stream_protection(protection.download_enabled(false).build())
+    }
+
     pub(super) async fn role_upload_part(
         &self,
         key: &str,
@@ -54,7 +130,16 @@ impl S3Storage {
         key: &str,
         upload_id: &str,
         parts: &[(i32, String)],
+        mode: CompletionMode,
     ) -> S3Result<S3WriteFacts> {
+        // The request that stores the object: never on a directory object (P7 D13), even for an
+        // upload this process did not begin.
+        if self.build_full_key(key).ends_with('/') {
+            return Err(s3_role_entry(
+                FailureClass::Unsupported,
+                "an S3 directory object (a key ending in '/') is never a multipart upload",
+            ));
+        }
         let completed: Vec<CompletedPart> = parts
             .iter()
             .map(|(number, etag)| {
@@ -67,16 +152,22 @@ impl S3Storage {
         let upload = CompletedMultipartUpload::builder()
             .set_parts(Some(completed))
             .build();
-        let response = self
+        let request = self
             .client
             .complete_multipart_upload()
             .bucket(&self.bucket_name)
             .key(self.build_full_key(key))
             .upload_id(upload_id)
             .multipart_upload(upload)
-            .send()
-            .await
-            .map_err(|error| classify_sdk!(error, "S3 CompleteMultipartUpload request failed"))?;
+            .customize();
+        let response = match mode {
+            CompletionMode::Publication => request.config_override(self.complete_config()),
+            // 同桶改名没有取消令牌，保持普通操作的停滞保护与总时限。
+            CompletionMode::Rename => request,
+        }
+        .send()
+        .await
+        .map_err(|error| complete_failure(&error))?;
         // The object was written; only the response is malformed.
         let etag = response.e_tag().ok_or_else(|| {
             S3ProtocolFailure::protocol("S3 CompleteMultipartUpload response omitted ETag")
@@ -148,7 +239,52 @@ mod tests {
     use aws_sdk_s3::types::MultipartUpload;
 
     use super::*;
-    use crate::model::Transience;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn complete_only_relaxes_response_stalls_and_total_duration() {
+        let mut storage = crate::backend::client::tests::make_test_storage(None);
+        let client = storage
+            .client
+            .config()
+            .to_builder()
+            .timeout_config(
+                crate::backend::client::s3_timeout_config_from_values(
+                    Some("9"),
+                    Some("31"),
+                    Some("17"),
+                )
+                .ordinary,
+            )
+            .stalled_stream_protection(
+                StalledStreamProtectionConfig::enabled()
+                    .grace_period(Duration::from_secs(7))
+                    .build(),
+            )
+            .build();
+        storage.client = aws_sdk_s3::Client::from_conf(client);
+        storage.complete_timeout = Duration::from_secs(91);
+        let config = storage.complete_config().build();
+        let timeouts = config.timeout_config().unwrap();
+        assert_eq!(timeouts.operation_timeout(), Some(Duration::from_secs(91)));
+        assert_eq!(timeouts.connect_timeout(), Some(Duration::from_secs(9)));
+        assert_eq!(timeouts.read_timeout(), Some(Duration::from_secs(17)));
+        let protection = config.stalled_stream_protection().unwrap();
+        assert!(protection.upload_enabled());
+        assert!(!protection.download_enabled());
+        assert_eq!(protection.grace_period(), Duration::from_secs(7));
+        let original = storage.client.config();
+        assert!(
+            original
+                .stalled_stream_protection()
+                .unwrap()
+                .download_enabled()
+        );
+        assert_eq!(
+            original.timeout_config().unwrap().operation_timeout(),
+            Some(Duration::from_secs(31))
+        );
+    }
 
     /// A part list the upload does not hold, or out of order, is a permanent `Conflict` of the
     /// entry; a part below the minimum size a permanent `Corruption` — whatever the status.
