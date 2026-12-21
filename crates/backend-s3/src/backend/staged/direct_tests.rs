@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::super::DEFAULT_SINGLE_PUT_THRESHOLD;
 use super::*;
+use crate::backend::client::complete_tests::embedded_error;
 use crate::model::{EntryKind, IdentityStrength, SourceIdentity};
 use crate::storage::backends::s3::tests::{MemoryS3, Versioning, identity};
 use crate::storage::{
@@ -417,6 +418,105 @@ async fn the_default_threshold_is_where_direct_switches_to_multipart() -> TestRe
             .await?;
         assert_eq!(single::of(&stage).is_some(), single, "{size:?}");
         assert_eq!(upload_of(&stage).is_some(), !single, "{size:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancel_during_direct_complete_aborts_the_owned_upload() -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    let destination = destination(&protocol);
+    let cancel = CancellationToken::new();
+    let stage = destination
+        .prepare_direct(prepare_request(None)?, cancel.clone())
+        .await?;
+    let held = protocol.complete_failure.lock().await;
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(
+            destination.write(&stage, chunks(&Bytes::from_static(b"body"))),
+            async {
+                protocol.completing.notified().await;
+                cancel.cancel();
+            }
+        )
+    })
+    .await?;
+    assert!(
+        matches!(result, Err(StorageRoleFailure::Entry(e)) if e.class() == FailureClass::Cancelled)
+    );
+    drop(held);
+    assert!(protocol.uploads.lock().await.is_empty());
+    assert!(protocol.objects.lock().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_complete_bounds_stalled_abort_including_policy_cleanup() -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    let destination = destination(&protocol);
+    let cancel = CancellationToken::new();
+    let stage = destination
+        .prepare_direct(prepare_request(None)?, cancel.clone())
+        .await?;
+    let _held = protocol.complete_failure.lock().await;
+    let _abort = protocol.abort_failure.lock().await;
+    let body = Bytes::from_static(b"body");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let (result, ()) = tokio::join!(destination.write(&stage, chunks(&body)), async {
+            protocol.completing.notified().await;
+            cancel.cancel();
+        });
+        assert!(matches!(result, Err(StorageRoleFailure::Entry(e)) if e.class() == FailureClass::Cancelled));
+        assert!(matches!(destination.remove_failed_direct(stage).await,
+            Err(StorageRoleFailure::Entry(e)) if e.class() == FailureClass::Timeout));
+    }).await?;
+    assert_eq!(protocol.uploads.lock().await.len(), 1);
+    assert!(protocol.objects.lock().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_complete_refusal_cannot_be_hidden_by_identical_old_content() -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    let destination = destination(&protocol);
+    let body = Bytes::from_static(b"identical");
+    let first = prepared(&destination, None).await?;
+    destination.write(&first, chunks(&body)).await?;
+    *protocol.complete_failure.lock().await = Some(S3ProtocolFailure::entry(
+        FailureClass::Conflict,
+        Transience::Permanent,
+        "InvalidPart",
+    ));
+    let next = prepared(&destination, None).await?;
+    let result = destination.write(&next, chunks(&body)).await;
+    assert!(
+        matches!(result, Err(StorageRoleFailure::Entry(e)) if e.class() == FailureClass::Conflict)
+    );
+    assert_eq!(protocol.objects.lock().await.get("dir/final"), Some(&body));
+    assert!(protocol.uploads.lock().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn embedded_error_cannot_publish_identical_old_content() -> TestResult {
+    for key in ["error", "no-code"] {
+        let protocol = Arc::new(MemoryS3::default());
+        let destination = destination(&protocol);
+        let body = Bytes::from_static(b"identical");
+        let first = prepared(&destination, None).await?;
+        destination.write(&first, chunks(&body)).await?;
+        publish_and_verify(&destination, &first, &body).await?;
+        let sdk_error = embedded_error(key).await;
+        *protocol.complete_failure.lock().await = Some(sdk_error);
+        let next = prepared(&destination, None).await?;
+        let result = destination.write(&next, chunks(&body)).await;
+        assert!(
+            matches!(result, Err(StorageRoleFailure::Entry(e)) if e.class() == FailureClass::Protocol)
+        );
+        assert_eq!(*protocol.completes.lock().await, 1);
+        assert_eq!(*protocol.aborts.lock().await, 1);
+        assert!(protocol.uploads.lock().await.is_empty());
+        assert_eq!(protocol.objects.lock().await.get("dir/final"), Some(&body));
     }
     Ok(())
 }

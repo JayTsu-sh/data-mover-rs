@@ -3,7 +3,9 @@ use std::time::Duration;
 use aws_smithy_types::byte_stream::AggregatedBytes;
 use bytes::Bytes;
 
-use super::{CompletedPart, ProvideErrorMetadata, S3Storage, build_copy_source, transport};
+use super::{
+    CompletedPart, ProvideErrorMetadata, S3Storage, TimeoutConfig, build_copy_source, transport,
+};
 
 use crate::model::{FailureClass, SourceVersion, Transience};
 use crate::storage::backends::s3::{
@@ -298,8 +300,10 @@ impl crate::storage::backends::s3::S3Protocol for S3Storage {
     }
 
     fn stall_timeout(&self) -> Duration {
-        super::s3_timeout_config()
-            .read_timeout()
+        self.client
+            .config()
+            .timeout_config()
+            .and_then(TimeoutConfig::read_timeout)
             .unwrap_or(Duration::from_secs(super::DEFAULT_S3_READ_TIMEOUT_SECS))
     }
 
@@ -363,15 +367,13 @@ impl crate::storage::backends::s3::S3Protocol for S3Storage {
         upload_id: &str,
         parts: &[(i32, String)],
     ) -> S3Result<S3WriteFacts> {
-        // The request that stores the object: never on a directory object (P7 D13), even for an
-        // upload this process did not begin.
-        if self.build_full_key(key).ends_with('/') {
-            return Err(s3_role_entry(
-                FailureClass::Unsupported,
-                "an S3 directory object (a key ending in '/') is never a multipart upload",
-            ));
-        }
-        self.role_complete_multipart(key, upload_id, parts).await
+        self.role_complete_multipart(
+            key,
+            upload_id,
+            parts,
+            multipart::CompletionMode::Publication,
+        )
+        .await
     }
 
     async fn list_uploads(&self, key: &str) -> S3Result<Vec<String>> {

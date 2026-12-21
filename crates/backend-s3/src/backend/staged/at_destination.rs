@@ -37,7 +37,9 @@ use super::super::source::{cancelled, classified_entry, entry, role_failure};
 use super::super::{
     S3Protocol, S3ProtocolFailure, S3WriteFacts, composite_etag, is_real_version_id,
 };
-use super::completion::completed_object;
+use super::completion::{
+    CompletionFailure, cancel_cleanup_deadline, classify_completion, completed_object, is_not_found,
+};
 use super::direct::is_composite;
 use super::final_upload::FinalUpload;
 pub(super) use super::final_upload::of;
@@ -85,22 +87,6 @@ pub(super) fn taken_over(path: &StoragePath, operation: Operation) -> StorageRol
         Transience::Permanent,
         "another writer took the S3 upload over",
     )
-}
-
-fn is_not_found(failure: &S3ProtocolFailure) -> bool {
-    matches!(
-        failure,
-        S3ProtocolFailure::Entry {
-            class: FailureClass::NotFound,
-            ..
-        }
-    )
-}
-
-/// A completion the service refused before it could commit anything. `NoSuchUpload` is not one:
-/// it is also how a retried completion that already committed is answered.
-fn refused_before_commit(failure: &S3ProtocolFailure) -> bool {
-    single::definite_refusal(failure) && !is_not_found(failure)
 }
 
 fn unchanged(error: StorageRoleFailure) -> PublicationFailure {
@@ -571,9 +557,18 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
         let Fence::Ours { pointer } = self.fence(upload).await.map_err(unchanged)? else {
             return Err(unchanged(taken_over(path, Operation::Publish)));
         };
-        let facts = self
-            .complete_final_upload(path, upload, &parts, md5_etags, request.expected_size)
-            .await?;
+        // fence 也可能等待网络。发送前取消可确认未变，发送后取消则不能排除已提交。
+        if request.cancel.is_cancelled() {
+            return Err(unchanged(cancelled(path, Operation::Publish)));
+        }
+        let facts = tokio::select! {
+            biased;
+            result = self.complete_final_upload(path, upload, &parts, md5_etags, request.expected_size) => result?,
+            () = request.cancel.cancelled() => {
+                upload.lock().cleanup_deadline = Some(cancel_cleanup_deadline());
+                return Err(changed(cancelled(path, Operation::Publish)));
+            }
+        };
         upload.lock().published = Some(facts.clone());
         self.finish_published(path, upload, tags, pointer && !stage.checkpoint_enabled())
             .await?;
@@ -673,8 +668,14 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
         expected: Option<&str>,
         error: S3ProtocolFailure,
     ) -> Result<S3WriteFacts, PublicationFailure> {
-        if refused_before_commit(&error) {
-            return Err(unchanged(role_failure(path, Operation::Publish, error)));
+        match classify_completion(&error) {
+            CompletionFailure::Refused => {
+                return Err(unchanged(role_failure(path, Operation::Publish, error)));
+            }
+            CompletionFailure::Reported => {
+                return Err(changed(role_failure(path, Operation::Publish, error)));
+            }
+            CompletionFailure::Uncertain => {}
         }
         let key = path.as_str();
         match self.protocol.list_parts(key, &upload.upload_id).await {

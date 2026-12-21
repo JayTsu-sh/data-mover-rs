@@ -103,6 +103,7 @@ async fn source_qos_reuses_the_metadata_and_payload_connection_pool()
         let storage = S3Storage {
             client,
             http_client_capture,
+            complete_timeout: crate::backend::client::DEFAULT_COMPLETE_TIMEOUT,
             single_attempt_client: std::sync::OnceLock::new(),
             transfer_concurrency: crate::transfer_concurrency::TransferConcurrency::defaults(4, 4),
             read_chunk_bytes: 8 * 1024 * 1024,

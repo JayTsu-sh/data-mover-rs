@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 use super::super::upload_discovery::contiguous_prefix;
 use super::super::upload_pointer::UploadRecord;
 use super::*;
+use crate::backend::client::complete_tests::embedded_error;
 use crate::model::{EntryKind, IdentityStrength, ObjectTag, SourceIdentity};
 use crate::storage::artifacts::{ArtifactKind, artifact_name};
 use crate::storage::backends::s3::S3PartFacts;
@@ -822,3 +823,72 @@ fn only_a_last_part_that_ends_at_the_source_size_may_be_short() {
 
 #[path = "versioning_tests.rs"]
 mod versioning;
+
+#[tokio::test]
+async fn cancel_during_complete_reports_unknown_publication() -> TestResult {
+    cancel_complete(false).await?;
+    cancel_complete(true).await
+}
+
+async fn cancel_complete(stall_abort: bool) -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    let data = payload(PART + 1);
+    let (destination, stage) = written_stage(&protocol, &data).await?;
+    let cancel = CancellationToken::new();
+    let held = protocol.complete_failure.lock().await;
+    let request = PublishRequest {
+        expected_size: data.len() as u64,
+        expected_blake3: None,
+        cancel: cancel.clone(),
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(destination.publish(&stage, request), async {
+            protocol.completing.notified().await;
+            cancel.cancel();
+        })
+    })
+    .await?;
+    let failure = result.err().ok_or("cancelled completion published")?;
+    assert!(failure.final_destination_changed);
+    assert_eq!(class(&failure.error), Some(FailureClass::Cancelled));
+    drop(held);
+    if stall_abort {
+        let _abort = protocol.abort_failure.lock().await;
+        let cleanup = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            destination.discard(stage),
+        )
+        .await?;
+        let failure = cleanup.err().ok_or("stalled abort reported success")?;
+        assert_eq!(class(&failure), Some(FailureClass::Timeout));
+        assert_eq!(uploads(&protocol).await?.len(), 1);
+        return Ok(());
+    }
+    destination.discard(stage).await?;
+    assert!(uploads(&protocol).await?.is_empty());
+    assert!(pointer(&protocol).await.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn embedded_error_cannot_recover_identical_old_content_after_upload_disappears() -> TestResult
+{
+    for key in ["error", "no-code"] {
+        let protocol = Arc::new(MemoryS3::default());
+        let data = payload(PART + 1);
+        let (destination, first) = written_stage(&protocol, &data).await?;
+        publish_and_verify(&destination, &first, &data).await?;
+        let (destination, next) = written_stage(&protocol, &data).await?;
+        *protocol.complete_failure.lock().await = Some(embedded_error(key).await);
+        protocol.uploads.lock().await.clear();
+        let failure = publish(&destination, &next, &data)
+            .await
+            .err()
+            .ok_or("the previous object must not mask an embedded error")?;
+        assert!(failure.final_destination_changed);
+        assert_eq!(class(&failure.error), Some(FailureClass::Protocol));
+        assert_eq!(*protocol.completes.lock().await, 1);
+        assert_eq!(protocol.objects.lock().await.get(FINAL), Some(&data));
+    }
+    Ok(())
+}
