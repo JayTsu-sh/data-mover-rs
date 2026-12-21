@@ -52,7 +52,7 @@ pub(in crate::traversal::storage) async fn observation(
     let mut result = run(
         connection,
         &descriptor.path,
-        Some((&descriptor, origin)),
+        Some((&descriptor, origin, facts)),
         cancel,
         |error: &ObservationError| &error.failure,
         |source| {
@@ -125,7 +125,7 @@ pub(in crate::traversal::storage) async fn dependencies(
     run(
         connection,
         &descriptor.path,
-        Some((descriptor, Some(origin))),
+        Some((descriptor, Some(origin), facts)),
         &facts.consumer.stopped,
         |error| error,
         |source| async move {
@@ -148,7 +148,7 @@ pub(in crate::traversal::storage) async fn dependencies(
 async fn run<T, E, F, Read>(
     connection: &Connection,
     path: &StoragePath,
-    expected: Option<(&SourceDescriptor, Option<&LeaseGeneration>)>,
+    expected: Option<(&SourceDescriptor, Option<&LeaseGeneration>, ChildFacts<'_>)>,
     cancel: &CancellationToken,
     cause: impl Fn(&E) -> &StorageRoleFailure,
     read: F,
@@ -167,7 +167,7 @@ where
         )
         .map_err(|_| StorageRoleFailure::Entry(entry_failure(path, FailureClass::Unsupported)))?;
         let attempt = async {
-            if let Some((expected, _)) = expected.filter(|(_, origin)| {
+            if let Some((expected, _, _)) = expected.filter(|(_, origin, _)| {
                 retry.is_some()
                     || origin.is_some_and(|generation| *generation != lease.generation())
             }) {
@@ -191,14 +191,17 @@ where
             } => result,
         };
         if let Some(failure) = guard.failure() {
-            if let Some(reason) = guard.mixed_metadata_failure() {
+            if let Some((reason, diagnostics)) = guard.mixed_metadata_failure() {
+                if let Some((_, _, facts)) = expected {
+                    facts.record(diagnostics);
+                }
                 let terminal = match &retry {
                     Some(active) => connection.refuse(active, reason),
                     None => connection.reject(&lease, failure, Some(reason)),
                 };
                 return Err(terminal.into());
             }
-            if expected.is_some_and(|(entry, _)| {
+            if expected.is_some_and(|(entry, _, _)| {
                 entry.source_identity.strength() != IdentityStrength::StableWithinBackend
             }) {
                 return Err(connection.reject(&lease, failure, None).into());

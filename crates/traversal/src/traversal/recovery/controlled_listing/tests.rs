@@ -175,6 +175,10 @@ impl Metadata for Fixture {
                         class: FailureClass::PermissionDenied,
                         transience: Transience::Permanent,
                     },
+                    xattrs: crate::model::MetadataObservation::Failed {
+                        class: FailureClass::Unsupported,
+                        transience: Transience::Permanent,
+                    },
                     timestamps: crate::model::MetadataObservation::Failed {
                         class: FailureClass::Timeout,
                         transience: Transience::Transient,
@@ -739,6 +743,7 @@ async fn a_metadata_timeout_does_not_hide_an_independent_permission_failure() {
     let mut request = TraversalRequest::new(StoragePath::root()).observation_plan(
         ObservationPlan::default()
             .with_acl(ObservationMode::BestEffort)
+            .with_xattrs(ObservationMode::BestEffort)
             .with_timestamps(ObservationMode::BestEffort),
     );
     request.consumer_completion_budget = NonZeroUsize::new(1024 * 1024);
@@ -749,12 +754,21 @@ async fn a_metadata_timeout_does_not_hide_an_independent_permission_failure() {
         Arc::new(|| Box::pin(async { Ok(fixture(vec![], None).0) })),
     )
     .unwrap();
+    let mut families = Vec::new();
     while let Some(item) = session.next_item(&mut Vec::new()).await {
-        assert!(matches!(
-            item,
-            TraversalItem::Failure(_) | TraversalItem::ObservationFailure(_)
-        ));
+        let TraversalItem::ObservationFailure(fact) = item else {
+            panic!("unexpected {item:?}")
+        };
+        assert_eq!(fact.path.as_str(), "file");
+        families.push(fact.family);
     }
+    assert_eq!(
+        families,
+        [
+            crate::model::MetadataFamily::Acl,
+            crate::model::MetadataFamily::Xattrs
+        ]
+    );
     assert!(
         matches!(session.finish().await,Err(TraversalTerminalFailure::Session(reason)) if reason.class()==FailureClass::PermissionDenied)
     );

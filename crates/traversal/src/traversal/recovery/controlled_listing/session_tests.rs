@@ -367,3 +367,52 @@ async fn recovered_acl_is_retained_once_even_when_post_stat_refuses_the_file() {
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn newer_lease_first_page_registers_failures_before_post_stat() {
+    for class in [FailureClass::PermissionDenied, FailureClass::Connectivity] {
+        let (initial, _) = fixture(vec![], None);
+        let mut raw = page(&["file"]);
+        let denied = EntryOperationFailure::new(
+            StoragePath::new("denied").unwrap(),
+            Operation::Traverse,
+            class,
+            Transience::Permanent,
+            "denied child",
+        )
+        .unwrap();
+        raw.push_failure(crate::storage::listing::ChildFailure::from_failure(
+            &StoragePath::root(),
+            denied.clone(),
+        ));
+        if class == FailureClass::Connectivity {
+            let second = EntryOperationFailure::new(
+                StoragePath::new("other").unwrap(),
+                Operation::Traverse,
+                FailureClass::Timeout,
+                Transience::Transient,
+                "second failure",
+            )
+            .unwrap();
+            raw.push_failure(crate::storage::listing::ChildFailure::from_failure(
+                &StoragePath::root(),
+                second,
+            ));
+        }
+        let (new, _) = fixture(vec![Ok(raw)], Some(1));
+        let (mut listing, _, _) = setup(&initial, new);
+        let previous = listing.connection.lease();
+        let fault = listing.retryable(&previous, network_failure()).unwrap();
+        let retry = listing.connection.retry(&previous, fault).await.unwrap();
+        listing.connection.verified(&retry).unwrap();
+        let mut registered = None;
+        let result = listing
+            .next_accounted(&mut |_, cause| {
+                registered = cause.cloned();
+                true
+            })
+            .await;
+        assert_eq!(registered, Some(denied));
+        assert!(result.is_err());
+    }
+}

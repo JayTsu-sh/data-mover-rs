@@ -85,7 +85,7 @@ impl ControlledListing {
             Position::Open(attempt) => {
                 let lease = attempt.lease.clone();
                 let result = self
-                    .read_page(account, &attempt, None)
+                    .read_page(account, &attempt, None, false)
                     .await
                     .map(|page| (attempt, page));
                 (lease, result)
@@ -135,7 +135,9 @@ impl ControlledListing {
             Some(expected)
         };
         let attempt = self.open(lease.clone(), request)?;
-        let page = self.read_page(account, &attempt, None).await?;
+        let page = self
+            .read_page(account, &attempt, None, expected.is_some())
+            .await?;
         if let Some(expected) = expected {
             self.verify_directory(lease, expected, None).await?;
         }
@@ -231,7 +233,7 @@ impl ControlledListing {
         let mut replay = Prefix::default();
         while replay.children < self.prefix.children || replay.hidden < self.prefix.hidden {
             let mut page = self
-                .read_page(account, attempt, deadline)
+                .read_page(account, attempt, deadline, true)
                 .await?
                 .ok_or_else(|| {
                     self.refusal("directory ended before the previously delivered prefix")
@@ -261,7 +263,7 @@ impl ControlledListing {
         }
         self.verify_prefix(&replay)?;
         // Consume the original failed read, including an authoritative EOF if reached.
-        self.read_page(account, attempt, deadline).await
+        self.read_page(account, attempt, deadline, true).await
     }
 
     fn verify_prefix(&self, replay: &Prefix) -> Result<(), StorageRoleFailure> {
@@ -305,6 +307,7 @@ impl ControlledListing {
         account: &mut AccountPage<'_>,
         attempt: &Attempt,
         deadline: Option<Instant>,
+        verifying: bool,
     ) -> Result<Option<ListingPage>, StorageRoleFailure> {
         let page = attempt.stream.clone();
         let result = timed_read(
@@ -318,31 +321,44 @@ impl ControlledListing {
         .await?;
         // Account the complete native page before trimming the verified prefix,
         // including a page that is fully discarded or held across a fresh stat.
-        if let Some(page) = &result {
-            let rejected = deadline.and_then(|_| {
-                page.failures
-                    .iter()
-                    .find(|item| {
-                        !item.is_vanished() && network_kind(item.failure.class()).is_none()
-                    })
-                    .map(|item| &item.failure)
-            });
-            // A rejected replay never reaches page admission. Hand off its child
-            // diagnostics atomically with the budget check, before returning the cause.
-            if !account(page, rejected) {
-                return Err(self.refusal("listing exceeds the consumer page budget"));
-            }
-            if let Some(failure) = rejected {
-                return Err(StorageRoleFailure::Entry(failure.clone()));
-            }
-        }
-        if let Some(failure) = result.as_ref().and_then(|page| {
+        let Some(page) = result.as_ref() else {
+            return Ok(None);
+        };
+        let network = page
+            .failures
+            .iter()
+            .find(|item| network_kind(item.failure.class()).is_some())
+            .map(|item| &item.failure);
+        let reject_multiple = deadline.is_none() && page.failures.len() > 1;
+        let rejected = if verifying {
             page.failures
                 .iter()
-                .find(|failure| network_kind(failure.failure.class()).is_some())
-        }) {
-            let error = StorageRoleFailure::Entry(failure.failure.clone());
-            if deadline.is_none() && result.as_ref().is_some_and(|page| page.failures.len() > 1) {
+                .find(|item| !item.is_vanished() && network_kind(item.failure.class()).is_none())
+                .map(|item| &item.failure)
+                .or(if reject_multiple { network } else { None })
+        } else {
+            None
+        };
+        // A rejected page never reaches admission. Commit child diagnostics
+        // before any post-listing verification can suspend or discard the page.
+        if !account(page, rejected) {
+            return Err(self.refusal("listing exceeds the consumer page budget"));
+        }
+        if let Some(failure) = rejected {
+            let cause = StorageRoleFailure::Entry(failure.clone());
+            if deadline.is_none()
+                && let Some(error) = network
+            {
+                let fault =
+                    self.retryable(&attempt.lease, StorageRoleFailure::Entry(error.clone()))?;
+                self.connection
+                    .reject(&attempt.lease, fault, Some(cause.clone()));
+            }
+            return Err(cause);
+        }
+        if let Some(failure) = network {
+            let error = StorageRoleFailure::Entry(failure.clone());
+            if reject_multiple {
                 // Keep the complete diagnostic page. Replaying it could erase independent errors.
                 let network = self.retryable(&attempt.lease, error.clone())?;
                 self.connection.reject(&attempt.lease, network, Some(error));
