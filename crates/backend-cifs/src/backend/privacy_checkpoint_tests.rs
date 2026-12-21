@@ -15,6 +15,7 @@ impl CifsMetadataWriter for RecordingMetadata {
         path: &StoragePath,
         _: MetadataMutation,
         _: tokio_util::sync::CancellationToken,
+        _: Option<&StoragePath>,
     ) -> Result<(), MetadataWriteFailure> {
         self.paths
             .lock()

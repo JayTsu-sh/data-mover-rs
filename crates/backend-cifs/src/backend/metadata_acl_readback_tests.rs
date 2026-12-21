@@ -95,6 +95,45 @@ async fn apply(metadata: &CifsMetadata) -> std::result::Result<(), StorageRoleFa
 }
 
 #[tokio::test]
+async fn checkpoint_acl_update_protects_current_payload_users() -> Result {
+    let (metadata, protocol) = adapter(Readback::Applied)?;
+    let inherited_user = ace("S-1-5-21-1-2-3-1001", true)?;
+    *protocol
+        .current
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        descriptor(vec![inherited_user.clone()], false);
+    let explicit_user = ace("S-1-5-21-1-2-3-1002", false)?;
+    let source = descriptor(vec![explicit_user.clone()], false);
+    let mut encoded = Cursor::new(Vec::new());
+    source.write_le(&mut encoded)?;
+    let mutation = MetadataMutation::Acl(AclMetadata::new(
+        AclEncoding::WindowsSecurityDescriptor,
+        encoded.into_inner(),
+    )?);
+    metadata
+        .apply_checked(
+            &StoragePath::new("pointer")?,
+            mutation,
+            CancellationToken::new(),
+            Some(&StoragePath::new("payload")?),
+        )
+        .await
+        .map_err(|_| "checkpoint ACL update failed")?;
+    let mut frozen_user = inherited_user;
+    frozen_user.ace_flags = frozen_user.ace_flags.with_inherited(false);
+    let expected = descriptor(vec![explicit_user, frozen_user], true);
+    let actual = protocol
+        .current
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(actual.control.dacl_protected());
+    assert_eq!(actual.dacl, expected.dacl);
+    assert_eq!(protocol.writes.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn acknowledged_fallback_set_must_not_succeed_when_server_keeps_grants() -> Result {
     let (metadata, protocol) = adapter(Readback::Value(descriptor(
         vec![ace("S-1-1-0", true)?],

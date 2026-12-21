@@ -210,7 +210,7 @@ impl CifsStagedDestination {
             .await?;
         }
         metadata
-            .apply_checked(&path, mutation, cancel.clone())
+            .apply_checked(&path, mutation, cancel.clone(), None)
             .await?;
         if checkpoint_acl {
             super::checkpoint_acl::refresh(self, stage, &path)
