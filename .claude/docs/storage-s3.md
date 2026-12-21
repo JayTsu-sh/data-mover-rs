@@ -399,15 +399,12 @@ MinIO 2023 不支持条件创建，对新 key 也回 404 NoSuchKey → 映射成
 - **最终 key 从不发普通 DELETE**：审计过所有路径，只有 artifact（指针；C19 前还有 temp key）会被普通删除。`MemoryS3` 记录每个
   普通删除，`plain_deletes_of_final_keys()` 在所有版本化测试里断言为空（`the_fake_records_plain_deletes_of_final_keys`
   证明这个断言有效）。
-- **Complete 结果不明**（`staged/completion.rs`）：最终 key 分段上传 —— 不是提交前的明确拒绝、`ListParts` 回
-  `NoSuchUpload`（调用约定下 = 已提交）→ ListObjectVersions，**最新**条目是版本（不是删除标记）且大小 + 复合 ETag
-  对上 → 认领它的版本作 `destination_version`（未开版本的桶列成 `"null"` → 不认领；列不出版本或列表为空 → 退回
-  HEAD，不认领；残余风险：任何在完成前 abort 了我们上传的东西 —— 桶的 lifecycle 规则、另一个写者 prepare 时的
-  `abort_uploads` —— 也回 `NoSuchUpload`，若最新版本恰是内容相同的旧对象，会认领那个旧版本；另一个写者随后写入的
-  相同内容也会被认领 —— 字节仍相同，只是版本未必是我们的 Complete 产生的）；
-  否则 `Conflict`、最终 key 已变。C15c 的 `final_destination_changed` 规则不变。`Direct`：先 abort —— 回
-  `NoSuchUpload`（已完成）→ 同上认领；abort 成功（我们的没完成）或失败 → 仍按 C14c 只 HEAD 比对，相同的旧对象算写成，
-  但**不认领版本**。
+- **Complete 结果不明**（`staged/completion.rs`）。暂存发布在丢失回复且 `ListParts` 返回
+  `NoSuchUpload` 后，核验最新对象的大小和复合 ETag。最新版本不能是删除标记。
+  无法列版本时按现有规则回退到 HEAD。上传消失也可能来自中止或生命周期清理。
+  匹配的版本只能用作读取锚点，`reported_version` 为 `None`，不认领为本次创建版本。
+  `Direct` 先中止上传。返回 `NoSuchUpload` 时同样核验，其他结果按 C14c 用 HEAD 比对。
+  同内容旧对象可满足丢回复后的写入条件，但不能抵消已经解析的错误 XML。
 - 暂停版本：PUT 回 `x-amz-version-id: null`（RustFS 不回，见上），MinIO 的 Complete 不回版本头 → `destination_version` 都是 `None`。
 - **原生 S3→S3 的 temp key 路径**（历史：C18 起只在开关关掉时可达，C19 已删，下面的 `delete_temp_key` 随之删除）：temp key 按 key 名只属于这个 stage，删除改为 `publication::delete_temp_key`
   —— 列出它的每个条目（版本、删除标记、`"null"` 版本都算）逐个按 id 删（版本化桶里普通删除会把整份对象留在删除标记
