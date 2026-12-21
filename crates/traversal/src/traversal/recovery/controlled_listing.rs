@@ -22,7 +22,7 @@ use crate::storage::{
     StorageRoleFailure,
 };
 use crate::traversal::RemoteScanFailure;
-use crate::traversal::scan::{RetainedOperation, network_kind};
+use crate::traversal::scan::network_kind;
 
 /// Comparable evidence and the connection that originally reported the directory.
 #[derive(Clone, Debug)]
@@ -287,7 +287,7 @@ impl ControlledListing {
             &self.request.path,
             Operation::Traverse,
             &self.request.cancel,
-            self.connection.operation_timeout(),
+            &self.connection,
             deadline,
         )
         .await?;
@@ -315,7 +315,7 @@ impl ControlledListing {
             &self.request.path,
             Operation::Traverse,
             &self.request.cancel,
-            self.connection.operation_timeout(),
+            &self.connection,
             deadline,
         )
         .await?;
@@ -409,39 +409,37 @@ struct Attempt {
     _stop: DropGuard,
 }
 
-pub(in crate::traversal) async fn timed_read<T: Send + 'static>(
+async fn timed_read<T: Send + 'static>(
     work: impl Future<Output = Result<T, StorageRoleFailure>> + Send + 'static,
     path: &StoragePath,
     operation: Operation,
     cancel: &CancellationToken,
-    operation_timeout: Option<Duration>,
+    connection: &Connection,
     deadline: Option<Instant>,
 ) -> Result<T, StorageRoleFailure> {
-    let native = operation_timeout.and_then(|limit| Instant::now().checked_add(limit));
-    let cutoff = match (native, deadline) {
-        (Some(native), Some(deadline)) => Some(native.min(deadline)),
-        (native, deadline) => native.or(deadline),
-    };
-    // Construct the retained task only if the native branch is actually polled.
-    let mut retained = None;
-    tokio::select! {
+    let result = tokio::select! {
         biased;
-        () = cancel.cancelled() => Err(cancelled(path)),
+        () = cancel.cancelled() => return Err(cancelled(path)),
         () = async {
-            if let Some(cutoff) = cutoff {
+            if let Some(cutoff) = deadline {
                 sleep_until(cutoff).await;
             } else {
                 pending::<()>().await;
             }
-        } => Err(StorageRoleFailure::Session(
+        } => None,
+        result = connection.retained_read(work) => result,
+    };
+    result.unwrap_or_else(|| {
+        Err(StorageRoleFailure::Session(
             BackendSessionFailure::new(
-                operation, FailureClass::Timeout, Transience::Transient,
+                operation,
+                FailureClass::Timeout,
+                Transience::Transient,
                 "controlled traversal read exceeded its deadline",
             )
-            .unwrap_or_else(|_| unreachable!("static read deadline diagnostic"))
-        )),
-        value = async { retained.insert(RetainedOperation::new(work)).wait().await } => value,
-    }
+            .unwrap_or_else(|_| unreachable!("static read deadline diagnostic")),
+        ))
+    })
 }
 
 fn retryable(

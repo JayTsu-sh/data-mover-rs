@@ -201,6 +201,13 @@ impl Connection {
         guard
     }
 
+    pub(super) async fn retained_read<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> Option<T> {
+        self.0.failure.retained_read(work).await
+    }
+
     pub(in crate::traversal) fn operation_timeout(&self) -> Option<Duration> {
         self.0.policy.operation_timeout
     }

@@ -416,3 +416,83 @@ async fn newer_lease_first_page_registers_failures_before_post_stat() {
         assert!(result.is_err());
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn stalled_page_and_replay_stats_hold_the_native_slot_until_cleanup() {
+    for stalled_listing in [true, false] {
+        let (initial, before) = fixture(vec![Err(network_failure())], None);
+        before.stall.store(stalled_listing, Ordering::Relaxed);
+        let (new, after) = fixture(vec![], None);
+        after.stall.store(true, Ordering::Relaxed);
+        let mut request =
+            TraversalRequest::new(StoragePath::root()).max_inflight_operations(NonZeroUsize::MIN);
+        request.consumer_completion_budget = NonZeroUsize::new(1024 * 1024);
+        let start = Instant::now();
+        let (mut session, status) = recoverable_traversal(
+            &initial,
+            request,
+            policy(),
+            Arc::new(move || {
+                let new = new.clone();
+                Box::pin(async move { Ok(new) })
+            }),
+        )
+        .unwrap();
+        while let Some(item) = session.next_item(&mut Vec::new()).await {
+            assert!(matches!(item, TraversalItem::Failure(_)));
+        }
+        assert!(session.finish().await.is_err());
+        assert!(status.failure_signal().failure().is_some());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(
+            after.fresh_stats.load(Ordering::Relaxed),
+            usize::from(!stalled_listing)
+        );
+        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            after.fresh_stats.load(Ordering::Relaxed),
+            usize::from(!stalled_listing)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn admission_wait_is_outside_the_native_timeout_but_inside_recovery() {
+    let (initial, _) = fixture(vec![], None);
+    let (listing, _, _) = setup(&initial, initial.clone());
+    let gate = listing
+        .connection
+        .read_guard(&initial)
+        .native_limit
+        .unwrap();
+    for limited in [false, true] {
+        let permit = gate.clone().acquire_owned().await.unwrap();
+        let deadline = limited.then(|| Instant::now() + Duration::from_millis(250));
+        let started = Arc::new(AtomicBool::new(false));
+        let read = started.clone();
+        let work = async move {
+            read.store(true, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok(())
+        };
+        let cancel = CancellationToken::new();
+        let path = StoragePath::root();
+        let (result, ()) = tokio::join!(
+            timed_read(
+                work,
+                &path,
+                Operation::Traverse,
+                &cancel,
+                &listing.connection,
+                deadline
+            ),
+            async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                drop(permit);
+            }
+        );
+        assert_eq!(result.is_ok(), !limited);
+        assert_eq!(started.load(Ordering::Relaxed), !limited);
+    }
+}

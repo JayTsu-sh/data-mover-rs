@@ -408,6 +408,28 @@ impl ScanFailureSignal {
         Ok(observations)
     }
 
+    pub(super) async fn retained_read<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> Option<T> {
+        // A detached backend read still owns its slot until native cleanup completes.
+        // Waiting for admission must not start a read after the deadline.
+        let permit = match &self.native_limit {
+            Some(limit) => Some(limit.clone().acquire_owned().await.ok()?),
+            None => None,
+        };
+        let mut work = RetainedOperation::new(async move {
+            let _permit = permit;
+            work.await
+        });
+        // The recovery deadline bounds admission. Only native I/O consumes
+        // the per-operation timeout, so healthy queued work cannot fake a fault.
+        match self.limit {
+            Some(limit) => timeout(limit, work.wait()).await.ok(),
+            None => Some(work.wait().await),
+        }
+    }
+
     async fn operation<T: Send + 'static>(
         &self,
         read: &ScanRead,
@@ -421,25 +443,7 @@ impl ScanFailureSignal {
             .recovery_target
             .get()
             .filter(|recovery| recovery.target.matches(read, path, false));
-        let read_with_permit = async {
-            // A detached backend read still owns its slot until native cleanup completes.
-            // Waiting for admission must not start a read after the deadline.
-            let permit = match &self.native_limit {
-                Some(limit) => Some(limit.clone().acquire_owned().await.ok()?),
-                None => None,
-            };
-            let mut work = RetainedOperation::new(async move {
-                let _permit = permit;
-                work.await
-            });
-            Some(work.wait().await)
-        };
-        let native = async {
-            match self.limit {
-                Some(limit) => timeout(limit, read_with_permit).await.ok().flatten(),
-                None => read_with_permit.await,
-            }
-        };
+        let native = self.retained_read(work);
         let result = if let Some(recovery) = recovery {
             tokio::select! {
                 biased;

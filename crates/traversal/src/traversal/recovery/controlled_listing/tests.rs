@@ -30,6 +30,7 @@ struct Fixture {
     deny_acl: AtomicBool,
     reset_post_stat: AtomicBool,
     slow_link: AtomicBool,
+    stall: AtomicBool,
     link_metadata: AtomicUsize,
     missing: AtomicBool,
     stats: AtomicUsize,
@@ -47,6 +48,9 @@ impl Namespace for Fixture {
     ) -> Result<SourceDescriptor, StorageRoleFailure> {
         if fresh {
             self.fresh_stats.fetch_add(1, Ordering::Relaxed);
+            if self.stall.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
             if self.missing.load(Ordering::Relaxed) {
                 return Err(StorageRoleFailure::Entry(
                     EntryOperationFailure::new(
@@ -96,6 +100,11 @@ impl Namespace for Fixture {
 
     fn list(&self, request: ListRequest) -> ListingStream {
         self.listings.fetch_add(1, Ordering::Relaxed);
+        if self.stall.load(Ordering::Relaxed) {
+            return ListingStream::from_producer(request.path, |_| async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+        }
         if request.descent_hint.is_some() {
             self.hints.fetch_add(1, Ordering::Relaxed);
         }
@@ -234,6 +243,7 @@ fn fixture(
         deny_acl: AtomicBool::new(false),
         reset_post_stat: AtomicBool::new(false),
         slow_link: AtomicBool::new(false),
+        stall: AtomicBool::new(false),
         link_metadata: AtomicUsize::new(0),
         missing: AtomicBool::new(false),
         stats: AtomicUsize::new(0),
@@ -288,7 +298,8 @@ fn setup(
 ) -> (ControlledListing, ScanFailureSignal, Arc<RecoveryCounters>) {
     let policy = policy();
     let (state, _) = watch::channel(TraversalRecoveryState::Running { recoveries: 0 });
-    let failure = ScanFailureSignal::new(initial.kind(), policy.operation_timeout);
+    let mut failure = ScanFailureSignal::new(initial.kind(), policy.operation_timeout);
+    failure.native_limit = Some(Arc::new(tokio::sync::Semaphore::new(1)));
     let counters = Arc::new(RecoveryCounters::default());
     let cancel = CancellationToken::new();
     let connection = Connection::new(
@@ -386,6 +397,8 @@ async fn pre_cancelled_read_never_starts_native_work() {
     let started = Arc::new(AtomicUsize::new(0));
     let read = started.clone();
     cancel.cancel();
+    let (storage, _) = fixture(vec![], None);
+    let (listing, _, _) = setup(&storage, storage.clone());
     let result = timed_read(
         async move {
             read.fetch_add(1, Ordering::Relaxed);
@@ -394,7 +407,7 @@ async fn pre_cancelled_read_never_starts_native_work() {
         &StoragePath::root(),
         Operation::Traverse,
         &cancel,
-        None,
+        &listing.connection,
         None,
     )
     .await;
