@@ -347,10 +347,10 @@ pub enum VerificationPoint {
 /// Destination role owning prepare, write, checkpoint, verify, publish, and discard.
 #[async_trait]
 pub trait StagedDestination: Send + Sync {
-    /// Optional maximum duration of a slow publication request in this destination.
+    /// Optional maximum duration of a slow publication request for a payload of this size.
     /// Callers may use this hint to budget waiting for an in-flight file, but it is
     /// not publication evidence and does not include verification or cleanup.
-    fn publication_wait_budget(&self) -> Option<Duration> {
+    fn publication_wait_budget(&self, _source_size: u64) -> Option<Duration> {
         None
     }
 

@@ -228,8 +228,12 @@ fn cleanup_result(
 
 #[async_trait]
 impl<P: S3Protocol + 'static> StagedDestination for S3StagedDestination<P> {
-    fn publication_wait_budget(&self) -> Option<Duration> {
-        if self.protocol.bucket_capabilities().multipart {
+    fn publication_wait_budget(&self, source_size: u64) -> Option<Duration> {
+        if self.protocol.bucket_capabilities().multipart
+            && self
+                .single_put_threshold
+                .is_none_or(|threshold| source_size > threshold)
+        {
             self.protocol.publication_wait_budget()
         } else {
             None
