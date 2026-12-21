@@ -664,7 +664,7 @@ async fn hidden_topology_is_charged_even_without_raw_or_consumer_events() {
 }
 
 #[tokio::test]
-async fn object_namespace_and_automatic_replay_are_refused_before_source_io() {
+async fn object_namespace_and_checkpoint_recovery_are_refused_before_source_io() {
     let root = tempfile::tempdir().assert_value("controlled traversal fixture");
     let (storage, namespace, metadata) =
         test_traversal_storage(root.path(), "controlled-unsupported")
@@ -683,7 +683,7 @@ async fn object_namespace_and_automatic_replay_are_refused_before_source_io() {
     );
     assert!(namespace.calls.lock().is_empty());
     let policy = crate::traversal::TraversalRecoveryPolicy {
-        resume: crate::traversal::TraversalRecoveryResume::RestartRoot,
+        resume: crate::traversal::TraversalRecoveryResume::Checkpoint,
         operation_timeout: None,
         recovery_window: Duration::from_secs(3),
     };

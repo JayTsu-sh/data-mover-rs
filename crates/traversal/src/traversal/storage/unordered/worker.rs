@@ -282,7 +282,7 @@ impl Worker {
                 }
                 Settled::Pending(_, _) => return Err(TraversalTerminalFailure::Internal),
             };
-            let resolved = match resolve(&self.shared, result, deferred) {
+            let resolved = match resolve(&self.shared, result, deferred.as_ref()) {
                 Ok(resolved) => resolved,
                 Err(error) => return Err(self.failed_page(error, settled, batch)),
             };
@@ -353,8 +353,7 @@ impl Worker {
         if !jobs.is_empty() {
             let expected = jobs.len();
             let done =
-                page_io::observe_page(&self.shared, &self.budget, &self.stop, jobs, None, None)
-                    .await?;
+                page_io::observe_page(&self.shared, &self.budget, &self.stop, jobs, None).await?;
             let Some(done) = done else { return Ok(None) };
             if done.len() != expected {
                 // Observations are skipped only once the traversal halted; anything else short
@@ -372,7 +371,7 @@ impl Worker {
                 let Settled::Pending(deferred, kind) = slot else {
                     return Err(TraversalTerminalFailure::Internal);
                 };
-                *slot = Settled::Observed(result, *deferred, *kind);
+                *slot = Settled::Observed(result, deferred.take(), *kind);
             }
         }
         Ok(Some(settled))

@@ -220,13 +220,22 @@ impl ConsumerState {
         if ledger.closed {
             return;
         }
+        // Several waiters can wake with the same entry failure from a shared reconnect.
+        // Keep their independent metadata facts, but publish the terminal child only once.
         let failed = failure.is_some();
+        let another_failure = failed && ledger.failure.is_some();
         if let Some(failure) = failure {
             ledger.failure.get_or_insert(failure);
         }
-        ledger
-            .diagnostics
-            .extend(diagnostics.into_iter().filter(is_diagnostic));
+        for item in diagnostics.into_iter().filter(is_diagnostic) {
+            if another_failure
+                && matches!(&item, TraversalItem::Failure(_))
+                && ledger.diagnostics.contains(&item)
+            {
+                continue;
+            }
+            ledger.diagnostics.push_back(item);
+        }
         drop(ledger);
         if failed {
             self.failure_changed.notify_one();

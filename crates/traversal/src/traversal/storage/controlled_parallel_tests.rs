@@ -711,7 +711,7 @@ async fn ten_thousand_reused_subtrees_retain_concurrent_high_water_not_scan_hist
         );
         assert_eq!(
             runner.resources.held(),
-            Runner::node_bytes(&root_work(&request), None)
+            runner.node_bytes(&root_work(&request), None)
         );
     }
     assert_eq!(completed, 10_000);
