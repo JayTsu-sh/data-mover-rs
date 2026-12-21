@@ -25,7 +25,7 @@ use url_options::{S3BucketType, S3Compatibility, S3UrlOptions};
 mod architecture;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod complete_tests;
+pub(in crate::backend) mod complete_tests;
 mod copy_request;
 #[cfg(test)]
 mod credential_log_tests;

@@ -38,7 +38,7 @@ use super::super::{
     S3Protocol, S3ProtocolFailure, S3WriteFacts, composite_etag, is_real_version_id,
 };
 use super::completion::{
-    cancel_cleanup_deadline, completed_object, is_not_found, refused_before_commit,
+    cancel_cleanup_deadline, completed_object, failed_response, is_not_found, refused_before_commit,
 };
 use super::direct::is_composite;
 use super::final_upload::FinalUpload;
@@ -670,6 +670,9 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
     ) -> Result<S3WriteFacts, PublicationFailure> {
         if refused_before_commit(&error) {
             return Err(unchanged(role_failure(path, Operation::Publish, error)));
+        }
+        if failed_response(&error) {
+            return Err(changed(role_failure(path, Operation::Publish, error)));
         }
         let key = path.as_str();
         match self.protocol.list_parts(key, &upload.upload_id).await {

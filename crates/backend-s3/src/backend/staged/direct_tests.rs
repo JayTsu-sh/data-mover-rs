@@ -495,3 +495,25 @@ async fn explicit_complete_refusal_cannot_be_hidden_by_identical_old_content() -
     assert!(protocol.uploads.lock().await.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn embedded_error_cannot_publish_identical_old_content() -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    let destination = destination(&protocol);
+    let body = Bytes::from_static(b"identical");
+    let first = prepared(&destination, None).await?;
+    destination.write(&first, chunks(&body)).await?;
+    publish_and_verify(&destination, &first, &body).await?;
+    let sdk_error = crate::backend::client::complete_tests::embedded_error().await;
+    *protocol.complete_failure.lock().await = Some(sdk_error);
+    let next = prepared(&destination, None).await?;
+    let result = destination.write(&next, chunks(&body)).await;
+    assert!(
+        matches!(result, Err(StorageRoleFailure::Entry(e)) if e.class() == FailureClass::Protocol)
+    );
+    assert_eq!(*protocol.completes.lock().await, 1);
+    assert_eq!(*protocol.aborts.lock().await, 1);
+    assert!(protocol.uploads.lock().await.is_empty());
+    assert_eq!(protocol.objects.lock().await.get("dir/final"), Some(&body));
+    Ok(())
+}

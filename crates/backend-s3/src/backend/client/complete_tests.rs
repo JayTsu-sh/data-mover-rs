@@ -125,15 +125,9 @@ async fn complete_waits_for_xml_without_relaxing_other_requests() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn complete_timeout_and_embedded_error_are_not_replayed() {
+async fn complete_timeout_is_not_replayed() {
     let (storage, calls) = gateway();
     let parts = [(1, "part".to_owned())];
-    assert!(
-        storage
-            .complete_multipart("error", "id", &parts)
-            .await
-            .is_err()
-    );
     let start = Instant::now();
     let failure = storage
         .complete_multipart("silent", "id", &parts)
@@ -150,7 +144,7 @@ async fn complete_timeout_and_embedded_error_are_not_replayed() {
         "{failure:?}"
     );
     assert!((300..302).contains(&start.elapsed().as_secs()));
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
 
 // SDK 以系统时钟取吞吐样本，暂停 Tokio 时间无法验证实际的停滞保护。
@@ -187,4 +181,23 @@ async fn get_and_put_still_detect_stalled_responses_before_the_operation_timeout
         start.elapsed()
     );
     assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+pub(in crate::backend) async fn embedded_error() -> S3ProtocolFailure {
+    let (storage, calls) = gateway();
+    let parts = [(1, "part".to_owned())];
+    let failure = storage
+        .complete_multipart("error", "id", &parts)
+        .await
+        .unwrap_err();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(
+        matches!(
+            &failure,
+            S3ProtocolFailure::Entry { class: FailureClass::Protocol, diagnostic, .. }
+            if diagnostic.contains("code=InternalError")
+        ),
+        "{failure:?}"
+    );
+    failure
 }

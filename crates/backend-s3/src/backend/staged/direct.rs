@@ -19,7 +19,8 @@ use tokio_util::sync::CancellationToken;
 use super::super::source::{cancelled, classified_entry, entry, role_failure};
 use super::super::{S3Protocol, S3ProtocolFailure, S3WriteFacts, composite_etag};
 use super::completion::{
-    cancel_cleanup_deadline, cleanup_until, completed_object, refused_before_commit,
+    cancel_cleanup_deadline, cleanup_until, completed_object, failed_response,
+    refused_before_commit,
 };
 use super::direct_cleanup::DirectCleanup;
 use super::parts::{PartTarget, UploadedParts};
@@ -343,6 +344,9 @@ impl<P: S3Protocol + 'static> S3StagedDestination<P> {
                 if refused_before_commit(&failure) {
                     // 明确拒绝不能由内容相同的旧对象抵消。
                     upload.cleanup.refused();
+                    return Err(role_failure(path, Operation::Write, failure));
+                }
+                if failed_response(&failure) {
                     return Err(role_failure(path, Operation::Write, failure));
                 }
                 self.settle_direct_completion(path, upload_id, size, expected.as_deref(), failure)

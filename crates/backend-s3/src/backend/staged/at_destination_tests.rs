@@ -868,3 +868,25 @@ async fn cancel_complete(stall_abort: bool) -> TestResult {
     assert!(pointer(&protocol).await.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn embedded_error_cannot_recover_identical_old_content_after_upload_disappears() -> TestResult
+{
+    let protocol = Arc::new(MemoryS3::default());
+    let data = payload(PART + 1);
+    let (destination, first) = written_stage(&protocol, &data).await?;
+    publish_and_verify(&destination, &first, &data).await?;
+    let (destination, next) = written_stage(&protocol, &data).await?;
+    *protocol.complete_failure.lock().await =
+        Some(crate::backend::client::complete_tests::embedded_error().await);
+    protocol.uploads.lock().await.clear();
+    let failure = publish(&destination, &next, &data)
+        .await
+        .err()
+        .ok_or("the previous object must not mask an embedded error")?;
+    assert!(failure.final_destination_changed);
+    assert_eq!(class(&failure.error), Some(FailureClass::Protocol));
+    assert_eq!(*protocol.completes.lock().await, 1);
+    assert_eq!(protocol.objects.lock().await.get(FINAL), Some(&data));
+    Ok(())
+}

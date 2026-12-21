@@ -13,11 +13,33 @@ use super::{
     CompletedPart, ProvideErrorMetadata, S3ProtocolFailure, S3Result, S3Storage, S3WriteFacts,
     s3_role_entry, s3_role_remote_failure,
 };
-use crate::model::FailureClass;
+use crate::model::{FailureClass, Transience};
 
 /// Where the next page of a truncated `ListMultipartUploads` starts: (key marker, upload id
 /// marker).
 type UploadsMarker = (Option<String>, Option<String>);
+
+// HTTP 200 中已解析的错误 XML 是本次合并的失败回复。不能像断连一样用旧对象消除此错误。
+// 保留已知的拒绝类型。正文里的 NoSuchUpload 也不能当作事后查询得到的 404。
+fn embedded_failure(failure: S3ProtocolFailure) -> S3ProtocolFailure {
+    match failure {
+        S3ProtocolFailure::Session {
+            class: FailureClass::Authentication,
+            ..
+        } => failure,
+        S3ProtocolFailure::Session {
+            class,
+            transience,
+            diagnostic,
+        } => S3ProtocolFailure::entry(class, transience, diagnostic),
+        S3ProtocolFailure::Entry {
+            class: FailureClass::NotFound,
+            diagnostic,
+            ..
+        } => S3ProtocolFailure::entry(FailureClass::Protocol, Transience::Unknown, diagnostic),
+        other => other,
+    }
+}
 
 impl S3Storage {
     // 网关可能先回 200，再静默合并分片。只放宽此请求的正文等待，最终结果仍由 SDK 解析。
@@ -100,7 +122,21 @@ impl S3Storage {
             .config_override(self.complete_config())
             .send()
             .await
-            .map_err(|error| classify_sdk!(error, "S3 CompleteMultipartUpload request failed"))?;
+            .map_err(|error| {
+                let failure = classify_sdk!(error, "S3 CompleteMultipartUpload request failed");
+                if error
+                    .raw_response()
+                    .is_some_and(|r| r.status().as_u16() == 200)
+                    && error
+                        .as_service_error()
+                        .and_then(ProvideErrorMetadata::code)
+                        .is_some()
+                {
+                    embedded_failure(failure)
+                } else {
+                    failure
+                }
+            })?;
         // The object was written; only the response is malformed.
         let etag = response.e_tag().ok_or_else(|| {
             S3ProtocolFailure::protocol("S3 CompleteMultipartUpload response omitted ETag")
@@ -172,7 +208,6 @@ mod tests {
     use aws_sdk_s3::types::MultipartUpload;
 
     use super::*;
-    use crate::model::Transience;
 
     #[test]
     #[allow(clippy::unwrap_used)]
