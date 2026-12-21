@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::super::DEFAULT_SINGLE_PUT_THRESHOLD;
 use super::*;
+use crate::backend::client::complete_tests::embedded_error;
 use crate::model::{EntryKind, IdentityStrength, SourceIdentity};
 use crate::storage::backends::s3::tests::{MemoryS3, Versioning, identity};
 use crate::storage::{
@@ -505,7 +506,7 @@ async fn embedded_error_cannot_publish_identical_old_content() -> TestResult {
         let first = prepared(&destination, None).await?;
         destination.write(&first, chunks(&body)).await?;
         publish_and_verify(&destination, &first, &body).await?;
-        let sdk_error = crate::backend::client::complete_tests::embedded_error(key).await;
+        let sdk_error = embedded_error(key).await;
         *protocol.complete_failure.lock().await = Some(sdk_error);
         let next = prepared(&destination, None).await?;
         let result = destination.write(&next, chunks(&body)).await;

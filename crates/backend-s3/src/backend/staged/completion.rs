@@ -50,21 +50,25 @@ pub(super) fn is_not_found(failure: &S3ProtocolFailure) -> bool {
     )
 }
 
-/// 合并返回了明确的条目错误，但不能断言目标未变。既不能认领旧对象，也不能授权回滚。
-pub(super) fn failed_response(failure: &S3ProtocolFailure) -> bool {
-    matches!(
-        failure,
+pub(super) enum CompletionFailure {
+    Refused,
+    Reported,
+    Uncertain,
+}
+
+pub(super) fn classify_completion(failure: &S3ProtocolFailure) -> CompletionFailure {
+    // 404 也可能来自已成功的合并，不能据此授权回滚。
+    if single::definite_refusal(failure) && !is_not_found(failure) {
+        return CompletionFailure::Refused;
+    }
+    match failure {
+        // 合并已返回错误，但不能断言目标未变。不能认领旧对象，也不能授权回滚。
         S3ProtocolFailure::Entry {
             class: FailureClass::Protocol | FailureClass::Timeout | FailureClass::Throttled,
             ..
-        }
-    )
-}
-
-/// A completion the service refused before it could commit anything. `NoSuchUpload` is not one:
-/// it is also how a retried completion that already committed is answered.
-pub(super) fn refused_before_commit(failure: &S3ProtocolFailure) -> bool {
-    single::definite_refusal(failure) && !is_not_found(failure)
+        } => CompletionFailure::Reported,
+        _ => CompletionFailure::Uncertain,
+    }
 }
 
 /// 重读得到的版本只作读取锚点，不能冒充本次修改响应中的创建版本回执。

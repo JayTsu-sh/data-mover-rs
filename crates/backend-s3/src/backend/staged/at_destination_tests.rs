@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 use super::super::upload_discovery::contiguous_prefix;
 use super::super::upload_pointer::UploadRecord;
 use super::*;
+use crate::backend::client::complete_tests::embedded_error;
 use crate::model::{EntryKind, IdentityStrength, ObjectTag, SourceIdentity};
 use crate::storage::artifacts::{ArtifactKind, artifact_name};
 use crate::storage::backends::s3::S3PartFacts;
@@ -878,8 +879,7 @@ async fn embedded_error_cannot_recover_identical_old_content_after_upload_disapp
         let (destination, first) = written_stage(&protocol, &data).await?;
         publish_and_verify(&destination, &first, &data).await?;
         let (destination, next) = written_stage(&protocol, &data).await?;
-        *protocol.complete_failure.lock().await =
-            Some(crate::backend::client::complete_tests::embedded_error(key).await);
+        *protocol.complete_failure.lock().await = Some(embedded_error(key).await);
         protocol.uploads.lock().await.clear();
         let failure = publish(&destination, &next, &data)
             .await
