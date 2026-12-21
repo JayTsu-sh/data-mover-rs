@@ -16,15 +16,15 @@ use tokio::sync::{Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::super::Shared;
+use super::super::controlled::diagnostics::record_observation;
 use super::super::controlled::read;
 use super::super::controlled::resources::PageCharge;
 use super::super::observe::{ObservationError, observe};
-use super::super::output::observation_failures;
-use crate::model::{FailureClass, ObservedEntry};
-use crate::storage::{SourceDescriptor, StorageRoleFailure};
+use crate::model::ObservedEntry;
+use crate::storage::SourceDescriptor;
+use crate::traversal::TraversalTerminalFailure;
 use crate::traversal::consumer::ConsumerState;
 use crate::traversal::recovery::controlled_connection::LeaseGeneration;
-use crate::traversal::{ScanFailure, TraversalItem, TraversalTerminalFailure};
 
 /// One child to observe, by its place in the page.
 pub(super) type Job = (usize, Box<SourceDescriptor>);
@@ -117,7 +117,9 @@ async fn run(
                 }
             };
             if let Some(controlled) = controlled {
-                record_observation(&controlled.consumer, result.as_ref());
+                if shared.controlled_recovery.is_none() {
+                    record_observation(&controlled.consumer, result.as_ref());
+                }
                 if let Err(failure) = controlled.charge.observation(result.as_ref()) {
                     controlled.consumer.record_failure(failure);
                     return None;
@@ -133,49 +135,4 @@ async fn run(
     }
     // The worker is gone once the traversal halted: the results are simply dropped.
     let _ = results.send(done);
-}
-
-/// Commit a returned cause before cancellation can win the page aggregation select.
-pub(in crate::traversal::storage) fn record_observation(
-    consumer: &ConsumerState,
-    result: Result<&ObservedEntry, &ObservationError>,
-) {
-    let Err(error) = result else {
-        if let Ok(entry) = result {
-            consumer.record_observation(
-                observation_failures(entry)
-                    .into_iter()
-                    .map(|failure| TraversalItem::ObservationFailure(Box::new(failure)))
-                    .collect(),
-                None,
-            );
-        }
-        return;
-    };
-    let mut diagnostics: Vec<_> = error
-        .observations
-        .iter()
-        .cloned()
-        .map(|failure| TraversalItem::ObservationFailure(Box::new(failure)))
-        .collect();
-    let terminal = match &error.failure {
-        StorageRoleFailure::Entry(failure)
-            if !matches!(
-                failure.class(),
-                FailureClass::NotFound | FailureClass::Cancelled
-            ) =>
-        {
-            diagnostics.push(TraversalItem::Failure(Box::new(ScanFailure::child(
-                failure.clone(),
-            ))));
-            Some(TraversalTerminalFailure::ConsumerSource(Box::new(
-                failure.clone(),
-            )))
-        }
-        StorageRoleFailure::Session(failure) if failure.class() != FailureClass::Cancelled => {
-            Some(TraversalTerminalFailure::Session(failure.clone()))
-        }
-        _ => None,
-    };
-    consumer.record_observation(diagnostics, terminal);
 }

@@ -487,6 +487,9 @@ async fn admit_page(
                 &consumer.stopped,
             )
             .await
+            .inspect_err(|error| {
+                super::diagnostics::record_role_failure(consumer, error, Vec::new());
+            })
             .map_err(super::source_failure)?
             .map(|metadata| decide_listed(shared, work, &descriptor, metadata)),
             _ => immediate_decision(shared, work, &descriptor),
@@ -516,7 +519,7 @@ fn register_child(consumer: &ConsumerState, child: &Child) {
             listed: Listed::Observed(result),
             ..
         } => {
-            page_io::record_observation(consumer, result.as_ref().map(Box::as_ref));
+            super::diagnostics::record_observation(consumer, result.as_ref().map(Box::as_ref));
         }
         Child::Observe {
             listed: Listed::Unobserved(_),

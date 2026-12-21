@@ -110,6 +110,21 @@ impl Metadata for Fixture {
         descriptor: &SourceDescriptor,
         _: ObservationPlan,
     ) -> Option<Result<MetadataObservations, StorageRoleFailure>> {
+        if descriptor.path.as_str() == "other" {
+            return Some(Err(network_failure()));
+        }
+        if descriptor.path.as_str() == "unsupported" {
+            return Some(Err(StorageRoleFailure::Entry(
+                EntryOperationFailure::new(
+                    descriptor.path.clone(),
+                    Operation::Observe,
+                    FailureClass::Unsupported,
+                    Transience::Permanent,
+                    "unsupported metadata",
+                )
+                .unwrap(),
+            )));
+        }
         if descriptor.path.as_str() == "link" {
             self.link_metadata.fetch_add(1, Ordering::Relaxed);
             if self.fail_inline.load(Ordering::Relaxed) {

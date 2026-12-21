@@ -395,13 +395,18 @@ pub(super) async fn observe(
     observe_entry(namespace, metadata_role, descriptor, plan, consumer, None).await
 }
 
+pub(super) struct LinkSnapshot<'a> {
+    pub(super) metadata: OnceCell<MetadataObservations>,
+    pub(super) register: &'a (dyn Fn(Vec<ObservationFailure>) + Sync),
+}
+
 pub(super) async fn observe_entry(
     namespace: &dyn Namespace,
     metadata_role: &dyn Metadata,
     descriptor: SourceDescriptor,
     plan: ObservationPlan,
     consumer: Option<MetadataRequirements>,
-    cached: Option<&OnceCell<MetadataObservations>>,
+    cached: Option<&LinkSnapshot<'_>>,
 ) -> Result<ObservedEntry, ObservationError> {
     match observe_io(
         namespace,
@@ -428,11 +433,25 @@ async fn observe_io(
     descriptor: &SourceDescriptor,
     plan: ObservationPlan,
     consumer: Option<MetadataRequirements>,
-    cached: Option<&OnceCell<MetadataObservations>>,
+    cached: Option<&LinkSnapshot<'_>>,
 ) -> Result<(MetadataObservations, Option<SymlinkTarget>), ObservationError> {
     let read = || observe_metadata(metadata_role, descriptor, plan, consumer);
     let metadata = match cached {
-        Some(snapshot) => snapshot.get_or_try_init(read).await?.clone(),
+        Some(snapshot) => snapshot
+            .metadata
+            .get_or_try_init(|| async {
+                let values = read().await?;
+                // Commit these facts once, before read_link or reconnect can suspend.
+                let failures = super::output::metadata_failures(
+                    &descriptor.path,
+                    descriptor.version(),
+                    &values,
+                );
+                (snapshot.register)(failures);
+                Ok::<_, ObservationError>(values)
+            })
+            .await?
+            .clone(),
         None => read().await?,
     };
     let scoped = |failure| throttling_scoped_to(&descriptor.path, Operation::Observe, failure);

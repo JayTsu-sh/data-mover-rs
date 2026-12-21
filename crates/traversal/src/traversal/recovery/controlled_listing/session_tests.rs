@@ -160,3 +160,98 @@ async fn missing_link_attribute_is_not_a_missing_link() {
         matches!(session.finish().await,Err(TraversalTerminalFailure::ConsumerSource(f)) if f.class()==FailureClass::Conflict)
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_link_retry_drains_prior_acl_once() {
+    let link = ListedChild::new("link", EntryKind::Symlink, None, source("link")).unwrap();
+    let (initial, before) = fixture(vec![Ok(ListingPage::new(vec![link], vec![], 0))], None);
+    before.slow_link.store(true, Ordering::Relaxed);
+    let mut request = TraversalRequest::new(StoragePath::root())
+        .observation_plan(ObservationPlan::default().with_acl(ObservationMode::BestEffort));
+    request.consumer_completion_budget = NonZeroUsize::new(1024 * 1024);
+    let cancel = request.cancel.clone();
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let started = waiting.clone();
+    let (mut session, status) = recoverable_traversal(
+        &initial,
+        request,
+        policy(),
+        Arc::new(move || {
+            started.notify_one();
+            Box::pin(pending())
+        }),
+    )
+    .unwrap();
+    waiting.notified().await;
+    cancel.cancel();
+    assert!(matches!(
+        session.next_item(&mut Vec::new()).await,
+        Some(TraversalItem::ObservationFailure(_))
+    ));
+    assert!(session.next_item(&mut Vec::new()).await.is_none());
+    assert!(matches!(
+        session.finish().await,
+        Ok(TraversalOutcome::Cancelled)
+    ));
+    assert!(status.failure_signal().failure().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn inline_filter_error_drains_child_once() {
+    let (initial, _) = fixture(vec![Ok(page(&["unsupported"]))], None);
+    let mut request = TraversalRequest::new(StoragePath::root())
+        .filter(Arc::new(NeedsAcl))
+        .observation_plan(ObservationPlan::default().with_acl(ObservationMode::BestEffort));
+    request.consumer_completion_budget = NonZeroUsize::new(1024 * 1024);
+    let (mut session, _) = recoverable_traversal(
+        &initial,
+        request,
+        policy(),
+        Arc::new(|| Box::pin(pending())),
+    )
+    .unwrap();
+    assert!(
+        matches!(session.next_item(&mut Vec::new()).await, Some(TraversalItem::Failure(f)) if f.path.as_str()=="unsupported")
+    );
+    assert!(session.next_item(&mut Vec::new()).await.is_none());
+    assert!(
+        matches!(session.finish().await,Err(TraversalTerminalFailure::ConsumerSource(f)) if f.class()==FailureClass::Unsupported)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_waiters_emit_shared_conflict_once() {
+    let (initial, before) = fixture(vec![Ok(page(&["file", "other"]))], None);
+    before.fail_inline.store(true, Ordering::Relaxed);
+    let (new, after) = fixture(vec![], None);
+    after.replace_child.store(true, Ordering::Relaxed);
+    let mut request = TraversalRequest::new(StoragePath::root())
+        .max_inflight_operations(NonZeroUsize::new(2).unwrap())
+        .observation_plan(ObservationPlan::default().with_acl(ObservationMode::BestEffort));
+    request.consumer_completion_budget = NonZeroUsize::new(1024 * 1024);
+    let (mut session, status) = recoverable_traversal(
+        &initial,
+        request,
+        policy(),
+        Arc::new(move || {
+            let new = new.clone();
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                Ok(new)
+            })
+        }),
+    )
+    .unwrap();
+    let mut failures = Vec::new();
+    while let Some(item) = session.next_item(&mut Vec::new()).await {
+        match item {
+            TraversalItem::Failure(f) => failures.push(f.path),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(
+        matches!(session.finish().await,Err(TraversalTerminalFailure::ConsumerSource(f)) if f.class()==FailureClass::Conflict)
+    );
+    assert_eq!(status.counters().network_faults, 1);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+}

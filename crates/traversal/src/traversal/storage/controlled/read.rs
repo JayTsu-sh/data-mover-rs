@@ -5,7 +5,9 @@ use tokio::sync::OnceCell;
 
 use tokio_util::sync::CancellationToken;
 
-use super::super::observe::{ObservationError, dependency_without_io, observe, observe_entry};
+use super::super::observe::{
+    LinkSnapshot, ObservationError, dependency_without_io, observe, observe_entry,
+};
 use super::super::output::metadata_failures;
 use super::super::{Shared, StorageTraversalSource, entry_failure};
 use crate::model::{
@@ -42,7 +44,18 @@ pub(in crate::traversal::storage) async fn observation(
     let cancel = &consumer.stopped;
     // Link data and metadata are separate reads. A failed read_link must not
     // overwrite an already observed ACL or ask the metadata role a second time.
-    let metadata = OnceCell::new();
+    let snapshot = LinkSnapshot {
+        metadata: OnceCell::new(),
+        register: &|failures| {
+            consumer.record_observation(
+                failures
+                    .into_iter()
+                    .map(|f| crate::traversal::TraversalItem::ObservationFailure(Box::new(f)))
+                    .collect(),
+                None,
+            );
+        },
+    };
     let mut result = run(
         connection,
         &descriptor.path,
@@ -50,7 +63,7 @@ pub(in crate::traversal::storage) async fn observation(
         cancel,
         |error: &ObservationError| &error.failure,
         |source| {
-            let metadata = &metadata;
+            let metadata = &snapshot;
             let plan = shared.policy.observation_plan_for(&descriptor);
             let descriptor = descriptor.clone();
             async move {
@@ -80,7 +93,7 @@ pub(in crate::traversal::storage) async fn observation(
     )
     .await
     .map(|(entry, _)| entry);
-    if let (Err(error), Some(snapshot)) = (&mut result, metadata.get())
+    if let (Err(error), Some(snapshot)) = (&mut result, snapshot.metadata.get())
         && error.observations.is_empty()
     {
         error.observations = metadata_failures(&descriptor.path, descriptor.version(), snapshot);
@@ -92,6 +105,14 @@ pub(in crate::traversal::storage) async fn observation(
         // A new lease has to prove identity. A missing object here is not a
         // routine disappearance on the original listing connection.
         consumer.record_failure(super::source_failure(error.failure.clone()));
+    }
+    // Snapshot diagnostics already have a ledger entry. Only register the final role failure.
+    if snapshot.metadata.get().is_some() {
+        if let Err(error) = &result {
+            super::diagnostics::record_role_failure(consumer, &error.failure, Vec::new());
+        }
+    } else {
+        super::diagnostics::record_observation(consumer, result.as_ref());
     }
     result
 }

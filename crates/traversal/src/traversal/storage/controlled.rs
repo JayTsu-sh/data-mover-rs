@@ -27,6 +27,7 @@ use crate::traversal::{
 
 mod admission;
 mod arena;
+pub(super) mod diagnostics;
 mod io;
 mod page;
 mod publish;
