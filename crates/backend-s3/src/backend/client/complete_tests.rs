@@ -78,9 +78,12 @@ impl HttpConnector for Gateway {
 }
 
 fn gateway() -> (S3Storage, Arc<AtomicUsize>) {
-    let mut storage = make_test_storage(None);
     let calls = Arc::new(AtomicUsize::new(0));
-    let gateway = Gateway(calls.clone());
+    (with_gateway(Gateway(calls.clone())), calls)
+}
+
+fn with_gateway(gateway: impl HttpConnector + Clone + 'static) -> S3Storage {
+    let mut storage = make_test_storage(None);
     let sdk = super::SdkConfig::builder()
         .behavior_version(super::BehaviorVersion::latest())
         .credentials_provider(super::SharedCredentialsProvider::new(
@@ -94,7 +97,7 @@ fn gateway() -> (S3Storage, Arc<AtomicUsize>) {
         }))
         .build();
     storage.client = Client::from_conf(build_s3_config(&sdk, S3Compatibility::Standard));
-    (storage, calls)
+    storage
 }
 
 #[tokio::test(start_paused = true)]
@@ -200,4 +203,63 @@ pub(in crate::backend) async fn embedded_error() -> S3ProtocolFailure {
         "{failure:?}"
     );
     failure
+}
+
+#[derive(Clone, Debug, Default)]
+struct RenameGateway {
+    completions: Arc<AtomicUsize>,
+    aborts: Arc<AtomicUsize>,
+    deletes: Arc<AtomicUsize>,
+}
+
+impl HttpConnector for RenameGateway {
+    fn call(&self, req: HttpRequest) -> HttpConnectorFuture {
+        let body = match req.method() {
+            "HEAD" => "",
+            "GET" => "<Tagging><TagSet/></Tagging>",
+            "POST" if req.uri().contains("uploadId=") => {
+                return Gateway(self.completions.clone()).call(req);
+            }
+            "POST" => {
+                "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>"
+            }
+            "PUT" => "<CopyPartResult><ETag>part</ETag></CopyPartResult>",
+            "DELETE" => {
+                let counter = if req.uri().contains("uploadId=") {
+                    &self.aborts
+                } else {
+                    &self.deletes
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+                ""
+            }
+            other => panic!("unexpected method {other}"),
+        };
+        let mut res = HttpResponse::new(StatusCode::try_from(200).unwrap(), SdkBody::from(body));
+        if req.method() == "HEAD" {
+            res.headers_mut().insert("content-length", "10");
+            res.headers_mut().insert("etag", "\"source\"");
+        }
+        HttpConnectorFuture::ready(Ok(res))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn multipart_rename_retains_ordinary_deadline_and_preserves_source() {
+    let gateway = RenameGateway::default();
+    let storage = with_gateway(gateway.clone());
+    let start = Instant::now();
+    let result = super::role_protocol::rename::rename_with_limits(
+        &storage,
+        "from",
+        "slow",
+        1,
+        5 * 1024 * 1024,
+    )
+    .await;
+    assert_eq!(gateway.completions.load(Ordering::Relaxed), 1, "{result:?}");
+    assert!(result.is_err(), "{result:?}");
+    assert!(start.elapsed() < Duration::from_secs(31));
+    assert_eq!(gateway.aborts.load(Ordering::Relaxed), 1);
+    assert_eq!(gateway.deletes.load(Ordering::Relaxed), 0);
 }

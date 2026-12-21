@@ -363,15 +363,13 @@ impl crate::storage::backends::s3::S3Protocol for S3Storage {
         upload_id: &str,
         parts: &[(i32, String)],
     ) -> S3Result<S3WriteFacts> {
-        // The request that stores the object: never on a directory object (P7 D13), even for an
-        // upload this process did not begin.
-        if self.build_full_key(key).ends_with('/') {
-            return Err(s3_role_entry(
-                FailureClass::Unsupported,
-                "an S3 directory object (a key ending in '/') is never a multipart upload",
-            ));
-        }
-        self.role_complete_multipart(key, upload_id, parts).await
+        self.role_complete_multipart(
+            key,
+            upload_id,
+            parts,
+            multipart::CompletionMode::Publication,
+        )
+        .await
     }
 
     async fn list_uploads(&self, key: &str) -> S3Result<Vec<String>> {

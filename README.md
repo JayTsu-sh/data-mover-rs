@@ -84,19 +84,19 @@ Unset, invalid, or zero values use the documented defaults.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `S3_CONNECT_TIMEOUT` | `10` | Connection establishment timeout in seconds |
-| `S3_OPERATION_TIMEOUT` | `30` | Total seconds per operation. CompleteMultipartUpload defaults to 300 s. An explicit positive value applies to both |
+| `S3_OPERATION_TIMEOUT` | `30` | Total seconds per operation. Cancellable multipart publication defaults to 300 s. An explicit positive value applies to both |
 | `S3_READ_TIMEOUT` | `20` | Time to receive the initial response in seconds |
 
 Some gateways send HTTP 200 before merging the parts and remain silent until
-the final XML. Only CompleteMultipartUpload disables response stall detection.
+the final XML. Only Direct and staged multipart publication disable response stall detection.
 Its total deadline still applies. Upload protection, connection and initial
 response timeouts remain in force. A cancelled or timed-out completion can
 already have committed. Do not infer success from the status line or replay it
-blindly. After cancellation during multipart completion, Direct and staged
+blindly. A parsed S3 error in HTTP 200 must fail the write even if an old
+object matches the intended size and composite ETag. After cancellation during multipart completion, Direct and staged
 writes allow two seconds for cleanup. A cleanup timeout leaves the upload
-unconfirmed and does not authorize deleting the final object. The same
-completion timeout applies to same-bucket multipart rename, whose API has
-no cancellation token. Other operations retain their existing stall detection.
+unconfirmed and does not authorize deleting the final object. Same-bucket multipart rename has no cancellation token. Its Complete request
+keeps the ordinary timeout and response stall detection. Other operations retain their existing stall detection.
 
 ### Transfer concurrency
 

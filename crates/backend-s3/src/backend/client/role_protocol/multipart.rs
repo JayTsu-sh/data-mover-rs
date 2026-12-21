@@ -41,6 +41,11 @@ fn embedded_failure(failure: S3ProtocolFailure) -> S3ProtocolFailure {
     }
 }
 
+pub(super) enum CompletionMode {
+    Publication,
+    Rename,
+}
+
 impl S3Storage {
     // 网关可能先回 200，再静默合并分片。只放宽此请求的正文等待，最终结果仍由 SDK 解析。
     fn complete_config(&self) -> Builder {
@@ -98,7 +103,16 @@ impl S3Storage {
         key: &str,
         upload_id: &str,
         parts: &[(i32, String)],
+        mode: CompletionMode,
     ) -> S3Result<S3WriteFacts> {
+        // The request that stores the object: never on a directory object (P7 D13), even for an
+        // upload this process did not begin.
+        if self.build_full_key(key).ends_with('/') {
+            return Err(s3_role_entry(
+                FailureClass::Unsupported,
+                "an S3 directory object (a key ending in '/') is never a multipart upload",
+            ));
+        }
         let completed: Vec<CompletedPart> = parts
             .iter()
             .map(|(number, etag)| {
@@ -111,32 +125,36 @@ impl S3Storage {
         let upload = CompletedMultipartUpload::builder()
             .set_parts(Some(completed))
             .build();
-        let response = self
+        let request = self
             .client
             .complete_multipart_upload()
             .bucket(&self.bucket_name)
             .key(self.build_full_key(key))
             .upload_id(upload_id)
             .multipart_upload(upload)
-            .customize()
-            .config_override(self.complete_config())
-            .send()
-            .await
-            .map_err(|error| {
-                let failure = classify_sdk!(error, "S3 CompleteMultipartUpload request failed");
-                if error
-                    .raw_response()
-                    .is_some_and(|r| r.status().as_u16() == 200)
-                    && error
-                        .as_service_error()
-                        .and_then(ProvideErrorMetadata::code)
-                        .is_some()
-                {
-                    embedded_failure(failure)
-                } else {
-                    failure
-                }
-            })?;
+            .customize();
+        let response = match mode {
+            CompletionMode::Publication => request.config_override(self.complete_config()),
+            // 同桶改名没有取消令牌，保持普通操作的停滞保护与总时限。
+            CompletionMode::Rename => request,
+        }
+        .send()
+        .await
+        .map_err(|error| {
+            let failure = classify_sdk!(error, "S3 CompleteMultipartUpload request failed");
+            if error
+                .raw_response()
+                .is_some_and(|r| r.status().as_u16() == 200)
+                && error
+                    .as_service_error()
+                    .and_then(ProvideErrorMetadata::code)
+                    .is_some()
+            {
+                embedded_failure(failure)
+            } else {
+                failure
+            }
+        })?;
         // The object was written; only the response is malformed.
         let etag = response.e_tag().ok_or_else(|| {
             S3ProtocolFailure::protocol("S3 CompleteMultipartUpload response omitted ETag")
