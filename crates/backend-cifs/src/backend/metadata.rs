@@ -70,6 +70,7 @@ pub(super) trait CifsMetadataWriter: Send + Sync {
         path: &StoragePath,
         mutation: MetadataMutation,
         cancel: CancellationToken,
+        checkpoint_payload: Option<&StoragePath>,
     ) -> Result<(), MetadataWriteFailure>;
 }
 
@@ -122,6 +123,14 @@ impl CifsMetadata {
         let Some(expected) = merge_dacl(&source, target) else {
             return Ok(());
         };
+        self.set_verified_acl(path, expected).await
+    }
+
+    async fn set_verified_acl(
+        &self,
+        path: &StoragePath,
+        expected: smb_domain::SecurityDescriptor,
+    ) -> Result<(), StorageRoleFailure> {
         self.protocol
             .set_acl(path, expected.clone())
             .await
@@ -237,7 +246,36 @@ impl CifsMetadataWriter for CifsMetadata {
         path: &StoragePath,
         mutation: MetadataMutation,
         cancel: CancellationToken,
+        checkpoint_payload: Option<&StoragePath>,
     ) -> Result<(), MetadataWriteFailure> {
+        if let Some(payload) = checkpoint_payload {
+            if cancel.is_cancelled() {
+                return Err(MetadataWriteFailure::Refused(entry_failure(
+                    path,
+                    Operation::Metadata,
+                    FailureClass::Cancelled,
+                )));
+            }
+            let MetadataMutation::Acl(value) = mutation else {
+                return Err(MetadataWriteFailure::Refused(entry_failure(
+                    path,
+                    Operation::Metadata,
+                    FailureClass::InvalidInput,
+                )));
+            };
+            let source = decode_acl(path, &value).map_err(MetadataWriteFailure::Refused)?;
+            let current = self.protocol.get_acl(payload).await.map_err(|error| {
+                MetadataWriteFailure::Refused(classify(payload, Operation::Metadata, &error))
+            })?;
+            // Use the payload's inherited ACL to predict its resulting access.
+            // The pointer stays protected throughout the metadata update.
+            let mut expected = merge_dacl(&source, current.clone()).unwrap_or(current);
+            super::checkpoint_acl::freeze_dacl(&mut expected);
+            return self
+                .set_verified_acl(path, expected)
+                .await
+                .map_err(MetadataWriteFailure::Unconfirmed);
+        }
         self.apply_mutation(path, mutation, cancel).await
     }
 }

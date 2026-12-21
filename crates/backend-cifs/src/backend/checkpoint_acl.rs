@@ -9,9 +9,12 @@
 
 use super::{
     at_destination,
-    metadata::{CifsMetadataProtocol, CifsMetadataWriter, MetadataWriteFailure},
+    metadata::{CifsMetadataProtocol, CifsMetadataWriter},
 };
-use super::{source::classify, staged::CifsStagedDestination};
+use super::{
+    source::classify,
+    staged::{CifsStagedDestination, StageMetadataFailure},
+};
 use crate::model::{Operation, StoragePath};
 use crate::storage::artifacts::ArtifactKind;
 use crate::storage::{MetadataMutation, PreparedStage, StorageRoleFailure};
@@ -22,15 +25,29 @@ pub(super) async fn copy<P: CifsMetadataProtocol + ?Sized>(
     payload: &StoragePath,
 ) -> smb_domain::Result<()> {
     let mut expected = CifsMetadataProtocol::get_acl(protocol, payload).await?;
-    expected.control = expected.control.with_dacl_protected(true);
+    freeze_dacl(&mut expected);
     CifsMetadataProtocol::set_acl(protocol, pointer, expected.clone()).await?;
     let actual = CifsMetadataProtocol::get_acl(protocol, pointer).await?;
-    if !actual.control.dacl_protected() || actual.dacl != expected.dacl {
+    if !actual.control.dacl_protected()
+        || actual.control.dacl_present() != expected.control.dacl_present()
+        || actual.dacl != expected.dacl
+    {
         return Err(smb_domain::Error::UnsupportedOperation(
             "server did not preserve the protected checkpoint DACL".into(),
         ));
     }
     Ok(())
+}
+
+/// Preserve the existing trustees, masks and ACE order while stopping inheritance.
+/// A previously inherited grant becomes explicit when the DACL is protected.
+pub(super) fn freeze_dacl(descriptor: &mut smb_domain::SecurityDescriptor) {
+    if let Some(dacl) = descriptor.dacl.as_mut() {
+        for ace in &mut dacl.ace {
+            ace.ace_flags = ace.ace_flags.with_inherited(false);
+        }
+    }
+    descriptor.control = descriptor.control.with_dacl_protected(true);
 }
 
 pub(super) async fn before_payload_acl(
@@ -39,20 +56,24 @@ pub(super) async fn before_payload_acl(
     metadata: &dyn CifsMetadataWriter,
     mutation: &MetadataMutation,
     cancel: tokio_util::sync::CancellationToken,
-) -> Result<(), MetadataWriteFailure> {
+) -> Result<(), StageMetadataFailure> {
     let _guard = stage.checkpoint_guard().await;
     at_destination::before_publication(adapter, stage)
         .await
-        .map_err(MetadataWriteFailure::Refused)?;
+        .map_err(StageMetadataFailure::CheckpointFence)?;
     let pointer = at_destination::artifact_path(
         stage.final_destination().path(),
         ArtifactKind::Pointer,
         false,
     )
-    .map_err(MetadataWriteFailure::Refused)?;
+    .map_err(StageMetadataFailure::CheckpointFence)?;
+    let payload = adapter
+        .stage_path(stage)
+        .map_err(StageMetadataFailure::CheckpointFence)?;
     metadata
-        .apply_checked(&pointer, mutation.clone(), cancel)
-        .await
+        .apply_checked(&pointer, mutation.clone(), cancel, Some(&payload))
+        .await?;
+    Ok(())
 }
 
 pub(super) async fn refresh(

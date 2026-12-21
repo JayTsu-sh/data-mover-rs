@@ -90,7 +90,9 @@ pub(super) struct CifsStagedDestination {
     pub(super) write_inflight: usize,
 }
 
-enum StageMetadataFailure {
+pub(super) enum StageMetadataFailure {
+    // A lost checkpoint fence applies to all mutations, including those not yet attempted.
+    CheckpointFence(StorageRoleFailure),
     // Preserve the per-mutation result through preparation and the mutation itself.
     BeforePersistence(StorageRoleFailure),
     UnconfirmedMutation(StorageRoleFailure),
@@ -208,7 +210,7 @@ impl CifsStagedDestination {
             .await?;
         }
         metadata
-            .apply_checked(&path, mutation, cancel.clone())
+            .apply_checked(&path, mutation, cancel.clone(), None)
             .await?;
         if checkpoint_acl {
             super::checkpoint_acl::refresh(self, stage, &path)
@@ -526,7 +528,8 @@ impl StagedDestination for CifsStagedDestination {
         self.apply_stage_metadata(stage, mutation, cancel)
             .await
             .map_err(|failure| match failure {
-                StageMetadataFailure::BeforePersistence(error)
+                StageMetadataFailure::CheckpointFence(error)
+                | StageMetadataFailure::BeforePersistence(error)
                 | StageMetadataFailure::UnconfirmedMutation(error)
                 | StageMetadataFailure::Persistence(error) => error,
             })
@@ -553,6 +556,13 @@ impl StagedDestination for CifsStagedDestination {
                 .await
             {
                 Ok(()) => {}
+                Err(StageMetadataFailure::CheckpointFence(error)) => {
+                    return Err(MetadataBatchFailure::whole_batch(
+                        len,
+                        completed,
+                        Some(error),
+                    ));
+                }
                 Err(StageMetadataFailure::BeforePersistence(error)) => {
                     return Err(MetadataBatchFailure {
                         failed_index: completed,
