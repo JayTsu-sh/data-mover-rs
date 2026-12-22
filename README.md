@@ -635,12 +635,20 @@ list of exact Kerberos `service/host@REALM` principals. This requires client-sco
 credentials. The backend generates Hadoop's existing NameNode principal settings and disables
 SIMPLE fallback. For HA, the generated pattern contains only the supplied exact alternatives.
 The native client authenticates each newly connected NameNode against this constraint. Guarded
-HA accepts the standard configured-failover and observer-read providers; federation routers
-and unknown providers are rejected. The
-caller must establish that the registered principals and credentials are exclusive to the intended
+HA accepts the standard configured-failover and observer-read configuration; federation routers
+and unknown providers are rejected. The caller must establish that the registered principals and credentials are exclusive to the intended
 cluster, and must invalidate its registration when the cluster or credentials are replaced. The
 constraint authenticates the NameNode service identity; it does not identify a Block Pool or
 establish ownership of a path. Ordinary clients may leave this field unset.
+
+For the selected HDFS NameService, data-mover normalizes `ObserverReadProxyProvider` to
+`ConfiguredFailoverProxyProvider` in the effective client settings and emits a warning. The
+upstream Observer client only synchronizes once, so later changes by another client may not
+appear in observations used for source identity, publication or cleanup. Configured failover
+retains HA membership, authentication and the configured retry budget. The original Hadoop
+configuration and settings for other nameservices are preserved. Observer routing requires
+an upstream mechanism for explicitly synchronized observations before it can be used safely
+by these storage roles.
 
 `traversal::recoverable_traversal` starts an explicitly selected wall-clock window at
 first fault detection. Ordinary listing and traversal do not enable recovery implicitly;

@@ -130,6 +130,17 @@ fn hdfs_client_overrides(
     let mut settings = config.settings()?;
     let failovers = if location.kind() == HdfsEndpointKind::NameService {
         let service = location.endpoint().trim_start_matches("hdfs://");
+        // Observer reads only synchronize a new upstream client once. An external writer can
+        // therefore leave later metadata observations behind the active namespace. All storage
+        // roles rely on those observations for source identity, publication and cleanup.
+        // Normalize the selected nameservice until the upstream client supports fresh msync.
+        let provider_key = format!("dfs.client.failover.proxy.provider.{service}");
+        if let Some(provider) = settings.get_mut(&provider_key)
+            && provider == "org.apache.hadoop.hdfs.server.namenode.ha.ObserverReadProxyProvider"
+        {
+            "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider".clone_into(provider);
+            tracing::warn!("HDFS ObserverReadProxyProvider normalized to ConfiguredFailoverProxyProvider for consistent storage observations");
+        }
         settings.get(&format!("dfs.ha.namenodes.{service}"))
             .map_or(0, |members| members.split(',').filter(|member| !member.trim().is_empty()).count().saturating_sub(1))
     } else {
