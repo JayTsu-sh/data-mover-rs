@@ -26,6 +26,10 @@ pub struct HdfsConfig {
     pub config_dir: Option<PathBuf>,
     pub overrides: HashMap<String, String>,
     pub kerberos_credentials: Option<HdfsKerberosCredentials>,
+    /// Optional administrator-verified exact `NameNode` Kerberos service principals.
+    /// `Some` requires explicit Kerberos credentials and rejects SIMPLE fallback.
+    /// For HA, include every trusted `NameNode` principal; wildcard values are rejected.
+    pub expected_namenode_principals: Option<Vec<String>>,
 }
 
 /// Kerberos credential material scoped to one HDFS backend instance.
@@ -72,6 +76,10 @@ impl fmt::Debug for HdfsConfig {
             .field("config_dir", &self.config_dir)
             .field("overrides", &overrides)
             .field("kerberos_credentials", &self.kerberos_credentials)
+            .field(
+                "expected_namenode_principals",
+                &self.expected_namenode_principals.as_ref().map(Vec::len),
+            )
             .finish()
     }
 }
@@ -118,6 +126,21 @@ impl HdfsLocation {
                 HdfsEndpointKind::NameService,
             ),
         };
+        if config.expected_namenode_principals.is_some() && kind == HdfsEndpointKind::NameService {
+            let service = endpoint.trim_start_matches("hdfs://");
+            let provider = format!("dfs.client.failover.proxy.provider.{service}");
+            if settings.get(&provider).is_some_and(|value| {
+                !matches!(
+                    value.as_str(),
+                    "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider"
+                        | "org.apache.hadoop.hdfs.server.namenode.ha.ObserverReadProxyProvider"
+                )
+            }) {
+                return Err(config_error(
+                    "NameNode principal binding requires a direct HDFS HA provider",
+                ));
+            }
+        }
         let root = normalize_root(url.path())?;
 
         Ok(Self {
@@ -194,8 +217,57 @@ impl HdfsConfig {
             }
         }
         settings.extend(self.overrides.clone());
+        if let Some(principals) = &self.expected_namenode_principals {
+            if self.kerberos_credentials.is_none() {
+                return Err(config_error(
+                    "NameNode principal binding requires client-scoped Kerberos credentials",
+                ));
+            }
+            validate_authentication(&settings, self.kerberos_credentials.as_ref())?;
+            if principals.is_empty()
+                || principals
+                    .iter()
+                    .any(|principal| !exact_namenode_principal(principal))
+            {
+                return Err(config_error(
+                    "NameNode binding requires nonempty exact service/host@REALM principals",
+                ));
+            }
+            settings.insert("hadoop.security.authentication".into(), "kerberos".into());
+            settings.insert(
+                "ipc.client.fallback-to-simple-auth-allowed".into(),
+                "false".into(),
+            );
+            if let [principal] = principals.as_slice() {
+                settings.insert("dfs.namenode.kerberos.principal".into(), principal.clone());
+            } else {
+                // The upstream Hadoop glob supports brace alternatives. Only validated literal
+                // principals enter it, so a new connection can authenticate any registered HA member.
+                settings.insert("dfs.namenode.kerberos.principal".into(), String::new());
+                settings.insert(
+                    "dfs.namenode.kerberos.principal.pattern".into(),
+                    format!("{{{}}}", principals.join(",")),
+                );
+            }
+        }
         Ok(settings)
     }
+}
+
+fn exact_namenode_principal(principal: &str) -> bool {
+    let Some((service, host_and_realm)) = principal.split_once('/') else {
+        return false;
+    };
+    let Some((host, realm)) = host_and_realm.split_once('@') else {
+        return false;
+    };
+    !host.eq_ignore_ascii_case("_HOST")
+        && [service, host, realm].into_iter().all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        })
 }
 
 #[derive(Deserialize)]
