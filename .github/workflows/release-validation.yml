@@ -55,6 +55,7 @@ jobs:
       - name: DM-STORAGEGRID-REQUEST-CONTRACT
         run: python3 tests/run_cargo_test.py storage::backends::s3::client::storagegrid::tests
       - name: Rolling hdfs-native contract and real HDFS lab
+        id: hdfs_smoke
         run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_TUNNEL" python3 tests/hdfs_upstream_contract.py --nightly --run-id "$RUN_ID"
       - name: ArchitectureReady standard S3 contract
         run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-s3-architecture-contract.sh "$RUN_ID"
@@ -108,10 +109,12 @@ jobs:
           name: qos-e2e-release-${{ github.run_id }}
           path: qos-*.csv
       - name: HDFS 1 GiB to 24 GiB bounded-memory gate
+        if: ${{ !cancelled() && steps.hdfs_smoke.outcome == 'success' }}
         env:
           HDFS_MEMORY_SCALE_GIB: "24"
         run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_TUNNEL" tests/lab/run-hdfs-memory-e2e.sh "$RUN_ID" hdfs-memory.csv
       - name: HDFS client connection fault recovery
+        if: ${{ !cancelled() && steps.hdfs_smoke.outcome == 'success' }}
         run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_TUNNEL" --client-faults tests/lab/run-hdfs-fault-e2e.sh "$RUN_ID" hdfs-fault.log
       - uses: actions/upload-artifact@v6
         if: always()
