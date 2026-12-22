@@ -611,6 +611,63 @@ mod tests {
     }
 
     #[test]
+    fn guarded_namenode_principals_use_standard_kerberos_configuration() -> Result<(), StorageError> {
+        let first = "nn/primary.example.test@EXAMPLE.TEST".to_string();
+        let second = "nn/standby.example.test@EXAMPLE.TEST".to_string();
+        let mut config = HdfsConfig {
+            kerberos_credentials: Some(HdfsKerberosCredentials {
+                keytab: Some("/test/credentials.keytab".into()),
+                ..Default::default()
+            }),
+            expected_namenode_principals: Some(vec![first.clone()]),
+            overrides: HashMap::from([
+                ("dfs.namenode.kerberos.principal".into(), "nn/_HOST@EXAMPLE.TEST".into()),
+                ("dfs.namenode.kerberos.principal.pattern".into(), "*".into()),
+                ("ipc.client.fallback-to-simple-auth-allowed".into(), "true".into()),
+            ]),
+            ..Default::default()
+        };
+        let settings = config.settings()?;
+        assert_eq!(settings["dfs.namenode.kerberos.principal"], first);
+        assert_eq!(settings["hadoop.security.authentication"], "kerberos");
+        assert_eq!(settings["ipc.client.fallback-to-simple-auth-allowed"], "false");
+        config.expected_namenode_principals = Some(vec![first.clone(), second.clone()]);
+        let settings = config.settings()?;
+        assert!(settings["dfs.namenode.kerberos.principal"].is_empty());
+        assert_eq!(settings["dfs.namenode.kerberos.principal.pattern"], format!("{{{first},{second}}}"));
+        assert!(build_hdfs_client("hdfs://source@namenode:9000/root", &config).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_namenode_principals_fail_closed_for_incomplete_or_wildcard_identity() {
+        let mut config = HdfsConfig {
+            kerberos_credentials: Some(HdfsKerberosCredentials {
+                keytab: Some("/test/credentials.keytab".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for principals in [
+            vec![],
+            vec!["nn/_HOST@EXAMPLE.TEST"],
+            vec!["nn/*@EXAMPLE.TEST"],
+            vec!["nn/{one,two}@EXAMPLE.TEST"],
+            vec!["nn/host"],
+            vec!["nn/host@EXAMPLE.TEST", "nn/other?@EXAMPLE.TEST"],
+        ] {
+            config.expected_namenode_principals = Some(principals.into_iter().map(str::to_owned).collect());
+            assert!(build_hdfs_client("hdfs://source@namenode:9000/root", &config).is_err());
+        }
+        config.expected_namenode_principals = Some(vec!["nn/host@EXAMPLE.TEST".into()]);
+        config.overrides.insert("hadoop.security.authentication".into(), "simple".into());
+        assert!(config.settings().is_err());
+        config.overrides.clear();
+        config.kerberos_credentials = None;
+        assert!(config.settings().is_err());
+    }
+
+    #[test]
     fn kerberos_keytab_uses_url_principal_and_redacts_secret_path() {
         let config = HdfsConfig {
             kerberos_credentials: Some(HdfsKerberosCredentials {

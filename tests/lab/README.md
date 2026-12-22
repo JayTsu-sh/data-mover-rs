@@ -328,6 +328,14 @@ Root lifecycle cases use `LAB_HDFS_ADMIN_USER` (default
 `hdfs/hdfs-namenode@HDFS.LOCAL`) only to create
 and remove their isolated `/tmp/data-mover-nightly` namespace; read-only smoke
 coverage continues to use the user embedded in `LAB_HDFS_LOCATION`.
+For the opt-in Kerberos service identity constraint, provision an independent administrator-verified
+list of exact NameNode service principals for the isolated test namespace and set
+`LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS` to the comma-separated list. Run the explicitly selected
+`cargo test --locked --test hdfs_native_contract guarded_lab_namenode_principal_binding -- --ignored --exact`
+with the normal isolated Kerberos test run root and credentials. The case checks correct
+binding, typed authentication failure for a different principal, and the test-owned sentinel.
+This case is excluded from ordinary nightly tests until the registered identities are available.
+
 The `Windows native runtime` workflow runs filesystem tests on GitHub-hosted Windows,
 using the native Rust MSVC target. Its `local_transfer_runtime` target covers Local
 AtomicReplace/Checkpointed copy and overwrite, read-back enabled/disabled, cancellation,

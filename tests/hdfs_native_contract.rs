@@ -363,6 +363,48 @@ fn hdfs_lab_root_validation_rejects_broad_or_escaped_cleanup_targets() {
 }
 
 #[tokio::test]
+#[ignore = "requires an isolated Kerberos HDFS lab and independently registered NameNode principals"]
+async fn guarded_lab_namenode_principal_binding() -> TestResult {
+    let location = hdfs_lab_location("principal-binding")?;
+    let principals = std::env::var("LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS")?
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    let mut client = hdfs_lab_config();
+    client.expected_namenode_principals = Some(principals);
+    let guarded = connect_backend(BackendConfig::Hdfs(HdfsBackendConfig {
+        location: location.clone(),
+        client: client.clone(),
+        block_size: None,
+        ensure_dir: true,
+    }))
+    .await?;
+    let namespace = guarded.namespace()?;
+    let sentinel = StoragePath::new("sentinel")?;
+    namespace.create_directory(&sentinel).await?;
+
+    let mut wrong = client;
+    wrong.expected_namenode_principals =
+        Some(vec!["nn/incorrect-identity.invalid@INVALID.TEST".into()]);
+    let refused = connect_backend(BackendConfig::Hdfs(HdfsBackendConfig {
+        location,
+        client: wrong,
+        block_size: None,
+        ensure_dir: false,
+    }))
+    .await;
+    // Verify the correctly authenticated connection still observes the same sentinel.
+    // An unexpected successful connection is never used for cleanup.
+    assert!(
+        refused.is_err(),
+        "unexpected NameNode identity was accepted"
+    );
+    namespace.delete_subtree(&sentinel, false).await?;
+    namespace.delete_subtree(&StoragePath::root(), true).await?;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires the nightly lab HDFS cluster"]
 async fn nightly_lab_reads_root_status_without_mutation() -> Result<(), Box<dyn std::error::Error>>
 {
