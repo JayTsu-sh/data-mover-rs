@@ -26,9 +26,9 @@ pub struct HdfsConfig {
     pub config_dir: Option<PathBuf>,
     pub overrides: HashMap<String, String>,
     pub kerberos_credentials: Option<HdfsKerberosCredentials>,
-    /// Optional administrator-verified exact NameNode Kerberos service principals.
+    /// Optional administrator-verified exact `NameNode` Kerberos service principals.
     /// `Some` requires explicit Kerberos credentials and rejects SIMPLE fallback.
-    /// For HA, include every trusted NameNode principal; wildcard values are rejected.
+    /// For HA, include every trusted `NameNode` principal; wildcard values are rejected.
     pub expected_namenode_principals: Option<Vec<String>>,
 }
 
