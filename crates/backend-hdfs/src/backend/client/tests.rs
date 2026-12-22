@@ -23,7 +23,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn ordinary_reads_surface_network_faults_without_adapter_backoff() {
         for operation in ["get storage root", "get metadata", "open file", "read range"] {
-            for kind in [ErrorKind::ConnectionReset, ErrorKind::TimedOut] {
+            for kind in [ErrorKind::ConnectionReset, ErrorKind::TimedOut, ErrorKind::UnexpectedEof] {
                 let attempts = Arc::new(AtomicUsize::new(0));
                 let observed = attempts.clone();
                 let started = Instant::now();
@@ -387,6 +387,7 @@ mod tests {
             (ErrorKind::TimedOut, FailureClass::Timeout),
             (ErrorKind::ConnectionReset, FailureClass::Connectivity),
             (ErrorKind::BrokenPipe, FailureClass::Connectivity),
+            (ErrorKind::UnexpectedEof, FailureClass::Connectivity),
             (ErrorKind::NetworkUnreachable, FailureClass::Connectivity),
         ] {
             let error =
