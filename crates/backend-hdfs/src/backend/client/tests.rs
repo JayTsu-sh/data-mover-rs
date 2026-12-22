@@ -633,7 +633,7 @@ mod tests {
         assert_eq!(settings["ipc.client.fallback-to-simple-auth-allowed"], "false");
         config.expected_namenode_principals = Some(vec![first.clone(), second.clone()]);
         let settings = config.settings()?;
-        assert!(settings["dfs.namenode.kerberos.principal"].is_empty());
+        assert_eq!(settings["dfs.namenode.kerberos.principal"], "");
         assert_eq!(settings["dfs.namenode.kerberos.principal.pattern"], format!("{{{first},{second}}}"));
         assert!(build_hdfs_client("hdfs://source@namenode:9000/root", &config).is_ok());
         Ok(())
