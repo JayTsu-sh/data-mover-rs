@@ -371,6 +371,11 @@ pub struct S3NativeCopyEvidence {
 
 #[async_trait]
 pub trait S3Protocol: Send + Sync {
+    /// Effective operation deadline for multipart publication, when configured.
+    fn publication_wait_budget(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     fn read_concurrency(&self) -> usize {
         super::DEFAULT_READ_CONCURRENCY
     }
