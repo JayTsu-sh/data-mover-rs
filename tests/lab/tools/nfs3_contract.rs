@@ -6,8 +6,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use clap::{Parser, ValueEnum};
 use data_mover::model::{
-    FailureClass, MetadataObservation, ObservationMode, ObservationPlan, OwnershipMode,
-    StoragePath, Transience,
+    AclEncoding, FailureClass, MetadataFamily, MetadataObservation, ObservationMode,
+    ObservationPlan, ObservationSupport, OwnershipMode, StoragePath, Transience,
 };
 use data_mover::storage::{
     BackendConfig, ByteStream, DestinationPrepareRequest, FinalDestination, MetadataMutation,
@@ -297,23 +297,32 @@ async fn connect_destination(url: &str) -> ContractResult<Storage> {
 }
 
 fn validate_fixture_metadata(
-    dialect: ContractDialect,
+    expected_acl: Option<AclEncoding>,
+    xattr_support: ObservationSupport,
     acl: &MetadataObservation<data_mover::model::AclMetadata>,
     xattrs: &MetadataObservation<Vec<data_mover::model::ExtendedAttribute>>,
 ) -> ContractResult {
-    match dialect {
-        ContractDialect::Nfs3 if !matches!(acl, MetadataObservation::Unsupported) => {
-            return Err(format!("NFSv3 ACL was not typed unsupported: {acl:?}").into());
-        }
-        ContractDialect::Nfs40 | ContractDialect::Nfs41
-            if !matches!(acl, MetadataObservation::Value { .. }) =>
-        {
-            return Err(format!("NFSv4 GETACL did not return a value: {acl:?}").into());
-        }
-        _ => {}
+    let acl_matches = match (expected_acl, acl) {
+        (None, MetadataObservation::Unsupported) => true,
+        (Some(expected), MetadataObservation::Value { value, .. }) => value.encoding() == expected,
+        _ => false,
+    };
+    if !acl_matches {
+        return Err(format!("NFS ACL observation did not match {expected_acl:?}: {acl:?}").into());
     }
-    if !matches!(xattrs, MetadataObservation::Unsupported) {
-        return Err(format!("NFS named attributes were not typed unsupported: {xattrs:?}").into());
+    if !matches!(
+        (xattr_support, xattrs),
+        (
+            ObservationSupport::Unsupported,
+            MetadataObservation::Unsupported
+        ) | (
+            ObservationSupport::Supported,
+            MetadataObservation::Value { .. }
+        )
+    ) {
+        return Err(
+            format!("NFS xattr observation did not match {xattr_support:?}: {xattrs:?}").into(),
+        );
     }
     Ok(())
 }
@@ -321,17 +330,22 @@ fn validate_fixture_metadata(
 async fn validate_traversal(source: &Storage, dialect: ContractDialect) -> ContractResult {
     let mut traversal_completed = Vec::new();
     let traversal = StorageTraversalSource::new(source)?;
-    let acl_mode = match dialect {
-        ContractDialect::Nfs3 => ObservationMode::Required,
-        ContractDialect::Nfs40 | ContractDialect::Nfs41 => ObservationMode::BestEffort,
+    let capabilities = source.metadata()?.observation_capabilities();
+    let acl_support = capabilities.support(MetadataFamily::Acl);
+    let xattr_support = capabilities.support(MetadataFamily::Xattrs);
+    eprintln!("traversal {dialect:?}: ACL={acl_support:?}, xattrs={xattr_support:?}");
+    let expected_acl = match dialect {
+        ContractDialect::Nfs3 if acl_support == ObservationSupport::Unsupported => None,
+        ContractDialect::Nfs3 => Some(AclEncoding::Posix),
+        ContractDialect::Nfs40 | ContractDialect::Nfs41 => Some(AclEncoding::NfsV4),
     };
     let mut session = traversal.traverse(
         TraversalRequest::new(StoragePath::root())
             .max_inflight_operations(nonzero(4)?)
             .observation_plan(
                 ObservationPlan::default()
-                    .with_acl(acl_mode)
-                    .with_xattrs(ObservationMode::Required)
+                    .with_acl(ObservationMode::BestEffort)
+                    .with_xattrs(ObservationMode::BestEffort)
                     .with_ownership_mode(ObservationMode::InlineOnly)
                     .with_timestamps(ObservationMode::InlineOnly),
             )
@@ -350,14 +364,22 @@ async fn validate_traversal(source: &Storage, dialect: ContractDialect) -> Contr
         saw_fixture |= entry.path().as_str() == "fixture.bin";
         saw_link |= entry.path().as_str() == "fixture.link" && entry.symlink_target().is_some();
         if entry.path().as_str() == "fixture.bin" {
-            validate_fixture_metadata(dialect, entry.metadata().acl(), entry.metadata().xattrs())?;
+            validate_fixture_metadata(
+                expected_acl,
+                xattr_support,
+                entry.metadata().acl(),
+                entry.metadata().xattrs(),
+            )?;
         }
     }
-    assert!(saw_fixture && saw_link);
     assert!(matches!(
         session.finish().await?,
         TraversalOutcome::Completed(_)
     ));
+    assert!(
+        saw_fixture && saw_link,
+        "expected file and symlink in traversal: saw_fixture={saw_fixture}, saw_link={saw_link}"
+    );
     Ok(())
 }
 
@@ -730,6 +752,36 @@ mod cancellation_contract_tests {
 #[cfg(test)]
 mod acl_contract_tests {
     use super::*;
+
+    #[test]
+    fn optional_metadata_still_requires_the_advertised_observations() -> ContractResult {
+        use MetadataObservation::{Failed, Unsupported, Value};
+        use data_mover::model::{AclMetadata, MetadataProvenance};
+
+        let provenance = MetadataProvenance::AdditionalCall;
+        let posix = Value {
+            value: AclMetadata::new(AclEncoding::Posix, vec![1])?,
+            provenance,
+        };
+        let empty = Value {
+            value: Vec::new(),
+            provenance,
+        };
+        let failed = Failed {
+            class: FailureClass::PermissionDenied,
+            transience: Transience::Permanent,
+        };
+        let supported = ObservationSupport::Supported;
+        let unsupported = ObservationSupport::Unsupported;
+        validate_fixture_metadata(None, unsupported, &Unsupported, &Unsupported)?;
+        validate_fixture_metadata(Some(AclEncoding::Posix), supported, &posix, &empty)?;
+        assert!(
+            validate_fixture_metadata(Some(AclEncoding::NfsV4), supported, &posix, &empty).is_err()
+        );
+        assert!(validate_fixture_metadata(None, supported, &Unsupported, &Unsupported).is_err());
+        assert!(validate_fixture_metadata(None, unsupported, &Unsupported, &failed).is_err());
+        Ok(())
+    }
 
     #[test]
     fn acl_read_back_rejects_changed_or_missing_aces() {
