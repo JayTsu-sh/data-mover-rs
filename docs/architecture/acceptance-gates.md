@@ -163,8 +163,9 @@ Additional fixtures:
 - overwrite targets smaller than, equal to, and larger than the source;
 - metadata values that are preserved, mapped, dropped, unsupported, and fail to apply.
 
-Heavy 1 GiB and 100 GiB fixtures belong to scheduled performance gates, not every functional
-matrix cell.
+The HDFS memory gate uses 1 GiB and 24 GiB fixtures in scheduled validation.
+The 100 GiB HDFS profile runs on demand with enough capacity. Functional matrix
+cells use their own smaller fixtures.
 
 ## 6. Backend/profile gates
 

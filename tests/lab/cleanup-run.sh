@@ -4,15 +4,25 @@ source "$(dirname "$0")/common.sh"
 
 run_id="${1:?run id required}"
 validate_run_id "$run_id"
-prepare_hdfs_kerberos "$run_id"
-export LAB_HDFS_RUN_ROOT
-LAB_HDFS_RUN_ROOT="$(hdfs_run_root "$run_id")"
-
-# EXIT traps cannot survive the runner killing the whole fault process tree.
-# Ordinary runs must not gain authority to restart or fail over HDFS services.
+scope="${2:-}"
+case "$scope" in
+  ''|--hdfs-only|--non-hdfs) ;;
+  *) echo 'Unexpected cleanup option' >&2; exit 2 ;;
+esac
 if [[ -f "/tmp/data-mover-lab/$run_id/hdfs-fault/restore-required" ]]; then
-  source "$(dirname "$0")/hdfs-fault-common.sh"
-  RUN_ID="$run_id" restore_hdfs_services
+  echo 'An earlier service fault run needs operator reconciliation before cleanup' >&2
+  exit 1
+fi
+if [[ "$scope" != --non-hdfs ]]; then
+  prepare_hdfs_kerberos "$run_id"
+  export LAB_HDFS_RUN_ROOT
+  LAB_HDFS_RUN_ROOT="$(hdfs_run_root "$run_id")"
+fi
+
+if [[ "$scope" == --hdfs-only ]]; then
+  cargo test --test hdfs_native_contract nightly_lab_cleanup_confined_run_root -- \
+    --ignored --exact --test-threads=1
+  exit 0
 fi
 
 for host in "$LAB_SOURCE_MGMT" "$LAB_DEST_MGMT" "$LAB_WORKER_MGMT"; do
@@ -32,8 +42,10 @@ fi
 
 rm -rf -- "/tmp/data-mover-lab/$run_id"
 
-cargo test --test hdfs_native_contract nightly_lab_cleanup_confined_run_root -- \
-  --ignored --exact --test-threads=1
+if [[ "$scope" != --non-hdfs ]]; then
+  cargo test --test hdfs_native_contract nightly_lab_cleanup_confined_run_root -- \
+    --ignored --exact --test-threads=1
+fi
 
 for host in "$LAB_SOURCE_MGMT" "$LAB_DEST_MGMT"; do
   ssh_lab_root "$host" \
