@@ -29,8 +29,8 @@ class Nfs40ContractTest(unittest.TestCase):
 
     def test_endpoint_has_explicit_defaults(self):
         common = (ROOT / "tests/lab/common.sh").read_text()
-        self.assertIn('LAB_NFS40_DATA="${LAB_NFS40_DATA:-10.131.7.201}"', common)
-        self.assertIn('LAB_NFS40_EXPORT="${LAB_NFS40_EXPORT:-/jay_nfs}"', common)
+        self.assertIn('LAB_NFS40_DATA="${LAB_NFS40_DATA:-10.128.135.141}"', common)
+        self.assertIn('LAB_NFS40_EXPORT="${LAB_NFS40_EXPORT:-/labenv-nfs}"', common)
 
     def test_contract_exercises_acl_operations_and_typed_unsupported(self):
         contract = (ROOT / "tests/lab/tools/nfs3_contract.rs").read_text()

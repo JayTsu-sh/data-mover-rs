@@ -395,12 +395,13 @@ overwrite publication, and recovery
 of a remotely re-observed durable prefix after a fresh mount.
 
 `run-nfs40-contract.sh <run-id>` is the independent `DM-NFS40-CONTRACT` gate against the
-DXN `10.131.7.201:/jay_nfs` fixture using the exact `version=4.0` selector. It seeds an isolated
+DXN `10.128.135.141:/labenv-nfs` fixture using the exact `version=4.0` selector. The runner must be
+allowed by the export client allowlist. It seeds an isolated
 run root through NFSv4.0, then validates the production role seam for traversal, stateful file
 handles, streaming copy, source-only QoS accounting, reconnect recovery, and atomic recovery
 claims. ACL operations are exercised rather than inferred from a capability bit: DXN GETACL is
 observed and SETACL must succeed with identical ACL read-back, both through raw `nfs-rs` and
-through a fresh production role connection. The current fixture supports this round-trip;
+through a fresh production role connection. The fixture must support this round-trip;
 `--expect-setacl-unsupported` is reserved for explicitly unsupported fixtures, not selected by
 the nightly runner. Typed permanent `Unsupported` mapping is covered by a cluster-free
 metadata-adapter test. Named attributes are also typed `Unsupported`.
