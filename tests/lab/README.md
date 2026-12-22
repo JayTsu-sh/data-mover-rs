@@ -333,7 +333,11 @@ list of exact NameNode service principals for the isolated test namespace and se
 `LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS` to the comma-separated list. Run the explicitly selected
 `cargo test --locked --test hdfs_native_contract guarded_lab_namenode_principal_binding -- --ignored --exact`
 with the normal isolated Kerberos test run root and credentials. The case checks correct
-binding, typed authentication failure for a different principal, and the test-owned sentinel.
+binding, typed authentication failure for different exact principals or lists, and the test-owned sentinel.
+For an isolated MiniDFS HA fixture, `MINIDFS_TEST_FAILOVER_DIR` can point to a private control
+folder. The test writes `request` after the initial authenticated operations. The fixture switches
+the active NameNode, stops the former active node and writes `complete`; the test then checks and
+cleans the sentinel using the same storage instance. The wait is bounded at 60 seconds.
 This case is excluded from ordinary nightly tests until the registered identities are available.
 
 The `Windows native runtime` workflow runs filesystem tests on GitHub-hosted Windows,

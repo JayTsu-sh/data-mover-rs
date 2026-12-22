@@ -4,11 +4,11 @@ use bytes::Bytes as RoleBytes;
 
 use crate::error::HdfsErrorKind as RoleHdfsErrorKind;
 use crate::model::{
-    EntryKind as RoleEntryKind, EntryOperationFailure as RoleEntryFailure,
+    BackendKind, BackendSessionFailure, EntryKind as RoleEntryKind, EntryOperationFailure as RoleEntryFailure,
     FailureClass as RoleFailureClass, Operation as RoleOperation, StoragePath as RoleStoragePath,
     Transience as RoleTransience,
 };
-use crate::storage::StorageRoleFailure as RoleFailure;
+use crate::storage::{BackendConnectError, StorageRoleFailure as RoleFailure};
 use super::super::DEFAULT_FILE_MODE;
 use crate::storage::backends::hdfs::protocol::{
     HdfsEntryFacts as RoleHdfsEntryFacts, HdfsListedChild as RoleHdfsListedChild,
@@ -475,6 +475,20 @@ fn hdfs_role_entry(
     transience: RoleTransience,
 ) -> RoleFailure {
     role_entry_failure(path, operation, class, transience)
+}
+
+pub(super) fn hdfs_connect_error(error: StorageError) -> BackendConnectError {
+    let (class, transience, session) = hdfs_role_classify(&error);
+    if session {
+        let failure = BackendSessionFailure::new(RoleOperation::Connect, class, transience, error)
+            .unwrap_or_else(|_| {
+                BackendSessionFailure::new(RoleOperation::Connect, class, transience, "HDFS session validation failed")
+                    .unwrap_or_else(|_| unreachable!("static HDFS connection diagnostic is valid"))
+            });
+        BackendConnectError::from_roles(BackendKind::Hdfs, &failure)
+    } else {
+        BackendConnectError::new(BackendKind::Hdfs, error)
+    }
 }
 
 fn hdfs_role_classify(error: &StorageError) -> (RoleFailureClass, RoleTransience, bool) {

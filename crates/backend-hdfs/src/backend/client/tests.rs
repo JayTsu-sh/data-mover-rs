@@ -367,6 +367,21 @@ mod tests {
     }
 
     #[test]
+    fn backend_connection_preserves_permanent_authentication_failure() {
+        let error = super::hdfs_operation_error(
+            "get storage root",
+            None,
+            &HdfsError::SASLError("unexpected service principal".into()),
+        );
+        let error = super::hdfs_connect_error(error);
+        assert!(error.session_failure().is_some_and(|failure| {
+            failure.class() == FailureClass::Authentication
+                && failure.transience() == Transience::Permanent
+                && failure.operation() == crate::model::Operation::Connect
+        }), "{error:?}");
+    }
+
+    #[test]
     fn native_io_timeout_is_not_reported_as_a_disconnected_connection() {
         for (kind, expected) in [
             (ErrorKind::TimedOut, FailureClass::Timeout),

@@ -383,22 +383,48 @@ async fn guarded_lab_namenode_principal_binding() -> TestResult {
     let sentinel = StoragePath::new("sentinel")?;
     namespace.create_directory(&sentinel).await?;
 
-    let mut wrong = client;
-    wrong.expected_namenode_principals =
-        Some(vec!["nn/incorrect-identity.invalid@INVALID.TEST".into()]);
-    let refused = connect_backend(BackendConfig::Hdfs(HdfsBackendConfig {
-        location,
-        client: wrong,
-        block_size: None,
-        ensure_dir: false,
-    }))
-    .await;
-    // Verify the correctly authenticated connection still observes the same sentinel.
-    // An unexpected successful connection is never used for cleanup.
-    assert!(
-        refused.is_err(),
-        "unexpected NameNode identity was accepted"
-    );
+    let realm = client
+        .expected_namenode_principals
+        .as_ref()
+        .and_then(|principals| principals.first())
+        .and_then(|principal| principal.rsplit_once('@'))
+        .map(|(_, realm)| realm)
+        .ok_or("missing registered NameNode realm")?;
+    let incorrect = format!("nn/incorrect-identity.invalid@{realm}");
+    let other = format!("nn/another-incorrect-identity.invalid@{realm}");
+    for principals in [vec![incorrect.clone()], vec![incorrect, other]] {
+        let mut wrong = client.clone();
+        wrong.expected_namenode_principals = Some(principals);
+        let refused = connect_backend(BackendConfig::Hdfs(HdfsBackendConfig {
+            location: location.clone(),
+            client: wrong,
+            block_size: None,
+            ensure_dir: false,
+        }))
+        .await;
+        let Err(error) = refused else {
+            return Err("unexpected NameNode identity was accepted".into());
+        };
+        assert!(
+            error
+                .session_failure()
+                .is_some_and(|failure| failure.class() == FailureClass::Authentication),
+            "expected authentication failure, got {error:?}"
+        );
+        namespace.stat(&sentinel, true).await?;
+    }
+    if let Some(control) = std::env::var_os("MINIDFS_TEST_FAILOVER_DIR") {
+        // Only the isolated MiniDFS fixture supplies this control directory.
+        let control = std::path::PathBuf::from(control);
+        std::fs::write(control.join("request"), b"switch active NameNode")?;
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while !control.join("complete").is_file() {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await?;
+        namespace.stat(&sentinel, true).await?;
+    }
     namespace.delete_subtree(&sentinel, false).await?;
     namespace.delete_subtree(&StoragePath::root(), true).await?;
     Ok(())
