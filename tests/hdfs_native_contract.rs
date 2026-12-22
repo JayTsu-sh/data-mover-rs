@@ -711,6 +711,47 @@ async fn nightly_lab_reads_positional_ranges_and_common_stream() -> TestResult {
             data[usize::try_from(offset)?..usize::try_from(offset + length)?]
         );
     }
+    // Changes made by a separate HDFS client must be visible to the existing storage
+    // instance. In particular, a stale descriptor cannot authorize reading replaced bytes.
+    let replacement = bytes::Bytes::from_static(b"external writer replacement");
+    create_hdfs_file(&raw, "file", replacement.clone()).await?;
+    let observed = source.describe(&descriptor.path).await?;
+    assert_eq!(observed.size, Some(replacement.len() as u64));
+    assert_ne!(observed.source_identity, descriptor.source_identity);
+    let request = ReadRequest {
+        path: descriptor.path.clone(),
+        range: None,
+        expected_source: Some(descriptor.source_identity),
+        maximum_chunk_bytes: 64 * 1024,
+        read_inflight: 2,
+        read_budget: None,
+        source_qos: None,
+        version: data_mover::model::SourceVersion::Current,
+        cancel: CancellationToken::new(),
+    };
+    assert!(
+        matches!(source.read(request).await, Err(StorageRoleFailure::Entry(error)) if error.class() == FailureClass::Conflict)
+    );
+    let current = source
+        .read(ReadRequest {
+            path: observed.path.clone(),
+            range: None,
+            expected_source: Some(observed.source_identity),
+            maximum_chunk_bytes: 64 * 1024,
+            read_inflight: 2,
+            read_budget: None,
+            source_qos: None,
+            version: data_mover::model::SourceVersion::Current,
+            cancel: CancellationToken::new(),
+        })
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    assert_eq!(current.concat(), replacement);
+    assert!(raw.client.delete(&raw.path("file"), false).await?);
+    assert!(
+        matches!(storage.namespace()?.stat(&observed.path, true).await, Err(StorageRoleFailure::Entry(error)) if error.class() == FailureClass::NotFound)
+    );
     raw.cleanup().await
 }
 

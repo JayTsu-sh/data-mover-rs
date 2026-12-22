@@ -328,6 +328,12 @@ Root lifecycle cases use `LAB_HDFS_ADMIN_USER` (default
 `hdfs/hdfs-namenode@HDFS.LOCAL`) only to create
 and remove their isolated `/tmp/data-mover-nightly` namespace; read-only smoke
 coverage continues to use the user embedded in `LAB_HDFS_LOCATION`.
+The position-read contract `nightly_lab_reads_positional_ranges_and_common_stream` checks
+external writes and deletes through a second client, including rejection of an outdated source
+identity. Run it using a Hadoop configuration selecting `ObserverReadProxyProvider` to exercise
+normalization to the consistent ConfiguredFailover path. The existing read and cleanup
+preconditions remain in force.
+
 For the opt-in Kerberos service identity constraint, provision an independent administrator-verified
 list of exact NameNode service principals for the isolated test namespace and set
 `LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS` to the comma-separated list. Run the explicitly selected

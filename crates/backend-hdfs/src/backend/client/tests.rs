@@ -61,6 +61,35 @@ mod tests {
     }
 
     #[test]
+    fn observer_provider_is_normalized_for_the_selected_nameservice() -> Result<(), StorageError> {
+        let observer = "org.apache.hadoop.hdfs.server.namenode.ha.ObserverReadProxyProvider";
+        let configured = "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider";
+        let provider_key = "dfs.client.failover.proxy.provider.cluster";
+        let unrelated_key = "dfs.client.failover.proxy.provider.other";
+        let mut config = HdfsConfig {
+            overrides: HashMap::from([
+                ("dfs.ha.namenodes.cluster".into(), "nn1,nn2".into()),
+                ("dfs.namenode.rpc-address.cluster.nn1".into(), "one:9000".into()),
+                ("dfs.namenode.rpc-address.cluster.nn2".into(), "two:9000".into()),
+                (provider_key.into(), observer.into()),
+                (unrelated_key.into(), observer.into()),
+            ]),
+            ..Default::default()
+        };
+        let ha = HdfsLocation::parse("hdfs://user@cluster/root", &config)?;
+        let settings = super::hdfs_client_overrides(&ha, &config)?;
+        assert_eq!(settings[provider_key], configured);
+        assert_eq!(settings[unrelated_key], observer);
+        assert_eq!(settings["dfs.client.failover.max.attempts"], "1");
+        assert_eq!(config.overrides[provider_key], observer);
+        let direct = HdfsLocation::parse("hdfs://user@one:9000/root", &config)?;
+        assert_eq!(super::hdfs_client_overrides(&direct, &config)?[provider_key], observer);
+        config.overrides.insert(provider_key.into(), configured.into());
+        assert_eq!(super::hdfs_client_overrides(&ha, &config)?[provider_key], configured);
+        Ok(())
+    }
+
+    #[test]
     fn append_open_waits_only_for_a_bounded_lease_recovery_window() {
         let lease = hdfs_native::HdfsError::AlreadyExists("lease is still owned".to_string());
         assert_eq!(
