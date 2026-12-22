@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_DEPENDENCY = {
     "git": "https://github.com/kimahriman/hdfs-native",
-    "rev": "8c6e841af4d5c94c7e247c37bb665f574937d12a",
+    "rev": "fff40c1b310c2035ef25343c9d67ea7616906d54",
 }
 LOCK_SOURCE = re.compile(
     re.escape(f"git+{EXPECTED_DEPENDENCY['git']}?rev={EXPECTED_DEPENDENCY['rev']}#")
