@@ -126,6 +126,21 @@ impl HdfsLocation {
                 HdfsEndpointKind::NameService,
             ),
         };
+        if config.expected_namenode_principals.is_some() && kind == HdfsEndpointKind::NameService {
+            let service = endpoint.trim_start_matches("hdfs://");
+            let provider = format!("dfs.client.failover.proxy.provider.{service}");
+            if settings.get(&provider).is_some_and(|value| {
+                !matches!(
+                    value.as_str(),
+                    "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider"
+                        | "org.apache.hadoop.hdfs.server.namenode.ha.ObserverReadProxyProvider"
+                )
+            }) {
+                return Err(config_error(
+                    "NameNode principal binding requires a direct HDFS HA provider",
+                ));
+            }
+        }
         let root = normalize_root(url.path())?;
 
         Ok(Self {

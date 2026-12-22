@@ -634,7 +634,9 @@ HDFS clients may set `HdfsConfig::expected_namenode_principals` to an administra
 list of exact Kerberos `service/host@REALM` principals. This requires client-scoped Kerberos
 credentials. The backend generates Hadoop's existing NameNode principal settings and disables
 SIMPLE fallback. For HA, the generated pattern contains only the supplied exact alternatives.
-The native client authenticates each newly connected NameNode against this constraint. The
+The native client authenticates each newly connected NameNode against this constraint. Guarded
+HA accepts the standard configured-failover and observer-read providers; federation routers
+and unknown providers are rejected. The
 caller must establish that the registered principals and credentials are exclusive to the intended
 cluster, and must invalidate its registration when the cluster or credentials are replaced. The
 constraint authenticates the NameNode service identity; it does not identify a Block Pool or

@@ -640,6 +640,34 @@ mod tests {
     }
 
     #[test]
+    fn guarded_namenode_principals_reject_federated_router_and_unknown_failover_provider() {
+        let mut config = HdfsConfig {
+            kerberos_credentials: Some(HdfsKerberosCredentials {
+                keytab: Some("/test/credentials.keytab".into()),
+                ..Default::default()
+            }),
+            expected_namenode_principals: Some(vec!["nn/host@EXAMPLE.TEST".into()]),
+            overrides: HashMap::from([
+                ("dfs.ha.namenodes.analytics".into(), "nn1,nn2".into()),
+                ("dfs.namenode.rpc-address.analytics.nn1".into(), "one:9000".into()),
+                ("dfs.namenode.rpc-address.analytics.nn2".into(), "two:9000".into()),
+            ]),
+            ..Default::default()
+        };
+        let location = "hdfs://source@analytics/root";
+        assert!(HdfsLocation::parse(location, &config).is_ok());
+        for provider in [
+            "org.apache.hadoop.hdfs.server.namenode.ha.RouterObserverReadConfiguredFailoverProxyProvider",
+            "example.UnknownProxyProvider",
+        ] {
+            config.overrides.insert("dfs.client.failover.proxy.provider.analytics".into(), provider.into());
+            assert!(HdfsLocation::parse(location, &config).is_err());
+        }
+        config.expected_namenode_principals = None;
+        assert!(HdfsLocation::parse(location, &config).is_ok());
+    }
+
+    #[test]
     fn guarded_namenode_principals_fail_closed_for_incomplete_or_wildcard_identity() {
         let mut config = HdfsConfig {
             kerberos_credentials: Some(HdfsKerberosCredentials {
