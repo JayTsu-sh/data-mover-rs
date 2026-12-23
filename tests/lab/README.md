@@ -335,6 +335,11 @@ Each `data-mover` run writes under `data-mover-nightly/<run-id>/hdfs` or
 `data-mover-release/<run-id>/hdfs` beneath that base. The cleanup check binds
 the shared base to the `hdfscluster` nameservice and validates the run ID and
 directory shape before deleting the run root.
+NFSv4.0 contract setup records its export and AUTH_SYS identity under the local run
+directory. Non-HDFS cleanup checks that record, removes only `data-mover-ci/<run-id>`
+through NFSv4.0 and checks that the directory is absent. A mismatch or failed
+verification fails cleanup and retains the local receipt for retry.
+
 The client connection fault gate uses the same cluster with isolated forwarding.
 Actual NameNode role switches are exercised in the manual HA maintenance workflow.
 
@@ -852,7 +857,10 @@ in `--client-faults` mode. The proxy controls only this run's NameNode and DataN
 connections. The gate interrupts an active replica read and verifies unchanged
 content, checks bounded failures when every path to a role is unavailable,
 and cancels a read whose DataNode connections accept requests without answering.
-Each recovery uses an independent content check. All fixtures stay inside the
+The inspector must return exit code 1 and the expected typed scope, operation,
+class and transience. After the proxy confirms a stalled connection, the inspector
+cancels its read token and waits up to two seconds for that read to return Cancelled.
+SIGTERM tests process termination separately. Each recovery uses an independent content check. All fixtures stay inside the
 confined run root. A fresh tunnel can remove that root after interruption.
 The client still uses its normal Kerberos identity. The fault proxy leaves the
 KDC path and cluster services available for other clients.
@@ -882,7 +890,8 @@ maintenance window. After the step reports the active NameNode and the observer
 is ready, a cluster operator performs the planned role switch. The runner polls
 the existing read-only capacity identity for both NameNode states. It requires
 an active/standby pair before and after the switch, continuous metadata access
-through the logical nameservice, and an unchanged payload digest. The observer
+through the logical nameservice, and an unchanged payload digest. The initial role sample follows observer readiness. The same client performs
+a final stat after detection and the runner confirms the new role again. The observer
 waits up to six minutes for the switch and deletes its confined fixture on
 exit. The cluster operator owns service changes and any rollback.
 

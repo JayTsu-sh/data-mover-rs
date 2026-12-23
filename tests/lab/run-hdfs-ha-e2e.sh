@@ -40,7 +40,6 @@ active_namenode() {
     "${LAB_HDFS_MEMORY_CAPACITY_SSH_DIR:-$HOME/.local/share/terrasync-hdfs-ci}"
 }
 
-before="$(active_namenode)"
 timeout --kill-after=1s 60s "$probe" "${args[@]}" --action seed
 expected="$(timeout --kill-after=1s 60s "$probe" "${args[@]}" --action inspect)"
 timeout --kill-after=1s 8m "$probe" "${args[@]}" --action metadata-loop \
@@ -53,6 +52,7 @@ for _ in {1..100}; do
 done
 [[ -f "$ready" ]] || { echo 'HDFS HA metadata observer did not start' >&2; exit 1; }
 
+before="$(active_namenode)"
 echo "HDFS HA observer ready. Active NameNode is $before. Operator may now perform the planned switch."
 deadline=$((SECONDS + 360))
 after=
@@ -70,5 +70,6 @@ actual="$(timeout --kill-after=1s 60s "$probe" "${args[@]}" --action inspect)"
 [[ "$(active_namenode)" == "$after" ]]
 : >"$stop"
 wait "$observer_pid"
+[[ "$(active_namenode)" == "$after" ]]
 observer_pid=
 echo "HDFS HA switch $before to $after verified with continuous metadata and unchanged content"

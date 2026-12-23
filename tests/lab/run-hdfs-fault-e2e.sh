@@ -74,7 +74,8 @@ redact_log() {
 
 run_expect_failure() {
   local label="$1" timeout_seconds="$2" log_file="$3" status
-  shift 3
+  local expected="$4"
+  shift 4
   set +e
   timeout --kill-after=1s "${timeout_seconds}s" "$@" >"$log_file" 2>&1
   status=$?
@@ -85,6 +86,11 @@ run_expect_failure() {
   fi
   if (( status == 124 || status == 137 )); then
     echo "$label did not return within ${timeout_seconds}s" >&2
+    redact_log "$log_file" >&2
+    return 1
+  fi
+  if (( status != 1 )) || ! grep -Exq "FAULT ($expected)" "$log_file"; then
+    echo "$label unexpected termination or failure classification (status $status)" >&2
     redact_log "$log_file" >&2
     return 1
   fi
@@ -255,7 +261,12 @@ fault clear >/dev/null
 
 for role in datanodes namenodes; do
   fault down "$role" >/dev/null
-  run_expect_failure "$role unavailable to client" 45 "$local_root/$role.log" \
+  # BlocksMissing/DataTransfer is mapped to transient entry corruption by HDFS.
+  expected_failure='Entry Read Corruption Transient|Session Read (Connectivity|Timeout) Transient'
+  if [[ "$role" == namenodes ]]; then
+    expected_failure='Session (Connect|Observe) (Connectivity|Timeout) Transient'
+  fi
+  run_expect_failure "$role unavailable to client" 45 "$local_root/$role.log" "$expected_failure" \
     "$inspect_binary" --storage "$hdfs_storage" --path replicated.bin
   require_fault_hit
   fault clear >/dev/null
@@ -266,13 +277,32 @@ for role in datanodes namenodes; do
 done
 
 fault stall datanodes >/dev/null
-run_expect_failure 'silent DataNode connections' 25 "$local_root/stalled.log" \
+run_expect_failure 'silent DataNode connections' 25 "$local_root/stalled.log" 'Session Read Timeout Transient'  \
   "$inspect_binary" --storage "$hdfs_storage" --path replicated.bin
-grep -Fq 'class: Timeout' "$local_root/stalled.log"
+
 require_fault_hit
 fault clear >/dev/null
 [[ "$(wait_for_inspect replicated.bin)" == "$expected" ]]
 echo "silent DataNode connections: bounded failure and readback verified" >>"$artifact"
+
+fault stall datanodes >/dev/null
+cancel_file="$(mktemp -d "$local_root/cancel.XXXXXXXX")/trigger"
+run_expect_failure 'cancel stalled read' 12 "$local_root/token-read.log" 'Entry Read Cancelled Transient' \
+  "$inspect_binary" --storage "$hdfs_storage" --path replicated.bin --cancel-file "$cancel_file" &
+child_pid=$!
+for _ in {1..100}; do
+  if require_fault_hit 2>/dev/null; then break; fi
+  kill -0 "$child_pid" 2>/dev/null || break
+  sleep 0.025
+done
+require_fault_hit
+: >"$cancel_file"
+wait "$child_pid"
+child_pid=
+grep -Eq '^cancel_elapsed_ms=[0-9]+$' "$local_root/token-read.log"
+fault clear >/dev/null
+[[ "$(wait_for_inspect replicated.bin)" == "$expected" ]]
+echo "silent DataNode connection: token cancellation and readback verified" >>"$artifact"
 
 fault stall datanodes >/dev/null
 "$inspect_binary" --storage "$hdfs_storage" --path replicated.bin \
@@ -291,10 +321,10 @@ child_pid=
 [[ "$status" == 143 ]] || { echo "stalled DataNode read cancellation returned status $status" >&2; exit 1; }
 fault clear >/dev/null
 [[ "$(wait_for_inspect replicated.bin)" == "$expected" ]]
-echo "silent DataNode connection: client cancellation and readback verified" >>"$artifact"
+echo "silent DataNode connection: SIGTERM and readback verified" >>"$artifact"
 
 kill_mutation_at_checkpoint create namenodes create-killed.bin
-run_expect_failure "killed create final path" 15 "$local_root/create-inspect.log" \
+run_expect_failure "killed create final path" 15 "$local_root/create-inspect.log" 'Entry Observe NotFound Permanent'  \
   "$inspect_binary" --storage "$hdfs_storage" --path create-killed.bin
 
 kill_mutation_at_checkpoint close namenodes close-killed.bin
@@ -313,7 +343,7 @@ after_append="$(wait_for_inspect append-killed.bin)"
 rename_source="$("$inspect_binary" --storage "$hdfs_storage" --path rename-source.bin)"
 kill_mutation_at_checkpoint rename namenodes rename-source.bin rename-destination.bin
 [[ "$("$inspect_binary" --storage "$hdfs_storage" --path rename-source.bin)" == "$rename_source" ]]
-run_expect_failure "killed rename destination" 15 "$local_root/rename-inspect.log" \
+run_expect_failure "killed rename destination" 15 "$local_root/rename-inspect.log" 'Entry Observe NotFound Permanent'  \
   "$inspect_binary" --storage "$hdfs_storage" --path rename-destination.bin
 
 "$mutation_binary" --storage "$hdfs_storage" --path metadata-killed.bin --phase seed

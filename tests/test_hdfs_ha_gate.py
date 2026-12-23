@@ -20,5 +20,19 @@ class HaGateTests(unittest.TestCase):
             active_namenode("ssh-config")
 
 
+class ObserverOrderingTests(unittest.TestCase):
+    def test_role_window_is_inside_live_observation(self):
+        from pathlib import Path
+
+        lab = Path(__file__).parent / "lab"
+        script = (lab / "run-hdfs-ha-e2e.sh").read_text()
+        self.assertLess(script.index("metadata observer did not start"), script.index('before="$(active_namenode)"'))
+        self.assertLess(script.index('after="$node"'), script.index(': >"$stop"'))
+        self.assertLess(script.rindex('wait "$observer_pid"'), script.rindex('[[ "$(active_namenode)" == "$after" ]]'))
+        probe = (lab / "tools/hdfs_ha_probe.rs").read_text()
+        final = probe.index("let final_probe = stop.try_exists()")
+        self.assertLess(probe.index("stat(&path, false)", final), probe.index("if final_probe", final))
+
+
 if __name__ == "__main__":
     unittest.main()

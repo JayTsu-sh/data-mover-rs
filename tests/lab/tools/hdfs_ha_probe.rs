@@ -124,13 +124,18 @@ async fn main() -> Result<()> {
                     "metadata-loop requires stop-file".to_string(),
                 )
             })?;
-            while !stop.exists() {
+            loop {
+                // A stop signal requests one last stat on this same client after the switch.
+                let final_probe = stop.try_exists()?;
                 let entry = storage.namespace()?.stat(&path, false).await?;
                 if entry.size != Some(FIXTURE_SIZE) {
                     return Err(data_mover::error::StorageError::OperationError(
                         "HA fixture size changed during failover".to_string(),
                     )
                     .into());
+                }
+                if final_probe {
+                    break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }

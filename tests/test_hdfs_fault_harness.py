@@ -123,3 +123,29 @@ if __name__ == "__main__":
     for test in tests:
         test()
     print(f"{len(tests)} HDFS fault harness tests passed")
+
+
+def test_disconnect_requires_typed_evidence_and_normal_failure_exit():
+    functions = []
+    for name in ("redact_log", "run_expect_failure"):
+        start = RUNNER.index(f"{name}() {{")
+        functions.append(RUNNER[start:RUNNER.index("\n}", start) + 2])
+    script = "\n".join(functions) + r'''
+artifact="$1/artifact"
+LAB_HDFS_RUN_ROOT=/private/run
+run_expect_failure "disconnected" 3 "$1/log" 'Session Connect Connectivity Transient' \
+    bash -c 'echo "$1"; exit "$2"' _ "$2" "$3"
+'''
+    evidence = "FAULT Session Connect Connectivity Transient"
+    with tempfile.TemporaryDirectory() as root:
+        for line, status, valid in (
+            (evidence, 1, True), (evidence, 101, False), (evidence, 139, False),
+            (evidence, 0, False), ("untyped", 1, False),
+            ("FAULT Session Connect PermissionDenied Permanent", 1, False),
+            ("FAULT Session Read Connectivity Transient", 1, False),
+        ):
+            result = subprocess.run(
+                ["bash", "-ceu", script, "_", root, line, str(status)],
+                check=False, capture_output=True, timeout=5,
+            )
+            assert (result.returncode == 0) == valid, (line, status, result.stderr)
