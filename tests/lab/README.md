@@ -337,6 +337,25 @@ the shared base to the `hdfscluster` nameservice and validates the run ID and
 directory shape before deleting the run root.
 The client connection fault gate uses the same cluster with isolated forwarding.
 Actual NameNode role switches are exercised in the manual HA maintenance workflow.
+
+The position-read contract `nightly_lab_reads_positional_ranges_and_common_stream` checks
+external writes and deletes through a second client, including rejection of an outdated source
+identity. Run it using a Hadoop configuration selecting `ObserverReadProxyProvider` to exercise
+normalization to the consistent ConfiguredFailover path. The existing read and cleanup
+preconditions remain in force.
+
+For the opt-in Kerberos service identity constraint, provision an independent administrator-verified
+list of exact NameNode service principals for the isolated test namespace and set
+`LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS` to the comma-separated list. Run the explicitly selected
+`cargo test --locked --test hdfs_native_contract guarded_lab_namenode_principal_binding -- --ignored --exact`
+with the normal isolated Kerberos test run root and credentials. The case checks correct
+binding, typed authentication failure for different exact principals or lists, and the test-owned sentinel.
+For an isolated MiniDFS HA fixture, `MINIDFS_TEST_FAILOVER_DIR` can point to a private control
+folder. The test writes `request` after the initial authenticated operations. The fixture switches
+the active NameNode, stops the former active node and writes `complete`; the test then checks and
+cleans the sentinel using the same storage instance. The wait is bounded at 60 seconds.
+This case is excluded from ordinary nightly tests until the registered identities are available.
+
 The `Windows native runtime` workflow runs filesystem tests on GitHub-hosted Windows,
 using the native Rust MSVC target. Its `local_transfer_runtime` target covers Local
 AtomicReplace/Checkpointed copy and overwrite, read-back enabled/disabled, cancellation,

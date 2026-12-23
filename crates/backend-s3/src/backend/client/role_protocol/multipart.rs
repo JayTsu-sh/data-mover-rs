@@ -4,7 +4,6 @@
 use std::error::Error;
 use std::time::Duration;
 
-use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::config::{Builder, StalledStreamProtectionConfig};
 use aws_sdk_s3::operation::complete_multipart_upload::CompleteMultipartUploadError;
 use aws_sdk_s3::operation::list_multipart_uploads::ListMultipartUploadsOutput;
@@ -77,11 +76,7 @@ impl S3Storage {
     // 网关可能先回 200，再静默合并分片。只放宽此请求的正文等待，最终结果仍由 SDK 解析。
     fn complete_config(&self) -> Builder {
         let client = self.client.config();
-        let timeout = client
-            .timeout_config()
-            .map_or_else(TimeoutConfig::builder, TimeoutConfig::to_builder)
-            .operation_timeout(self.complete_timeout)
-            .build();
+        let timeout = self.complete_timeout.clone();
         // SDK 运行时默认宽限期是 5 秒，直接使用 enabled() 构造器则会变成 20 秒。
         let protection = client.stalled_stream_protection().cloned().map_or_else(
             || StalledStreamProtectionConfig::enabled().grace_period(Duration::from_secs(5)),
@@ -263,7 +258,12 @@ mod tests {
             )
             .build();
         storage.client = aws_sdk_s3::Client::from_conf(client);
-        storage.complete_timeout = Duration::from_secs(91);
+        storage.complete_timeout = crate::backend::client::s3_timeout_config_from_values(
+            Some("9"),
+            Some("91"),
+            Some("17"),
+        )
+        .complete;
         let config = storage.complete_config().build();
         let timeouts = config.timeout_config().unwrap();
         assert_eq!(timeouts.operation_timeout(), Some(Duration::from_secs(91)));

@@ -33,7 +33,7 @@ pub async fn connect_backend(config: HdfsBackendConfig) -> Result<Storage, Backe
         config.ensure_dir,
     )
     .await
-    .map_err(|error| BackendConnectError::new(BackendKind::Hdfs, error))?;
+    .map_err(client::hdfs_connect_error)?;
     storage
         .architecture_storage()
         .map_err(|error| BackendConnectError::new(BackendKind::Hdfs, error))

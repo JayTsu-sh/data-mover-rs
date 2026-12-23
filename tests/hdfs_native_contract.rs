@@ -407,6 +407,74 @@ fn hdfs_lab_root_validation_binds_the_shared_root_to_hdfscluster() {
 }
 
 #[tokio::test]
+#[ignore = "requires an isolated Kerberos HDFS lab and independently registered NameNode principals"]
+async fn guarded_lab_namenode_principal_binding() -> TestResult {
+    let location = hdfs_lab_location("principal-binding")?;
+    let principals = std::env::var("LAB_HDFS_EXPECTED_NAMENODE_PRINCIPALS")?
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    let mut client = hdfs_lab_config();
+    client.expected_namenode_principals = Some(principals);
+    let guarded = connect_backend(BackendConfig::Hdfs(HdfsBackendConfig {
+        location: location.clone(),
+        client: client.clone(),
+        block_size: None,
+        ensure_dir: true,
+    }))
+    .await?;
+    let namespace = guarded.namespace()?;
+    let sentinel = StoragePath::new("sentinel")?;
+    namespace.create_directory(&sentinel).await?;
+
+    let realm = client
+        .expected_namenode_principals
+        .as_ref()
+        .and_then(|principals| principals.first())
+        .and_then(|principal| principal.rsplit_once('@'))
+        .map(|(_, realm)| realm)
+        .ok_or("missing registered NameNode realm")?;
+    let incorrect = format!("nn/incorrect-identity.invalid@{realm}");
+    let other = format!("nn/another-incorrect-identity.invalid@{realm}");
+    for principals in [vec![incorrect.clone()], vec![incorrect, other]] {
+        let mut wrong = client.clone();
+        wrong.expected_namenode_principals = Some(principals);
+        let refused = connect_backend(BackendConfig::Hdfs(HdfsBackendConfig {
+            location: location.clone(),
+            client: wrong,
+            block_size: None,
+            ensure_dir: false,
+        }))
+        .await;
+        let Err(error) = refused else {
+            return Err("unexpected NameNode identity was accepted".into());
+        };
+        assert!(
+            error
+                .session_failure()
+                .is_some_and(|failure| failure.class() == FailureClass::Authentication),
+            "expected authentication failure, got {error:?}"
+        );
+        namespace.stat(&sentinel, true).await?;
+    }
+    if let Some(control) = std::env::var_os("MINIDFS_TEST_FAILOVER_DIR") {
+        // Only the isolated MiniDFS fixture supplies this control directory.
+        let control = std::path::PathBuf::from(control);
+        std::fs::write(control.join("request"), b"switch active NameNode")?;
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while !control.join("complete").is_file() {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await?;
+        namespace.stat(&sentinel, true).await?;
+    }
+    namespace.delete_subtree(&sentinel, false).await?;
+    namespace.delete_subtree(&StoragePath::root(), true).await?;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires the nightly lab HDFS cluster"]
 async fn nightly_lab_reads_root_status_without_mutation() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -687,6 +755,47 @@ async fn nightly_lab_reads_positional_ranges_and_common_stream() -> TestResult {
             data[usize::try_from(offset)?..usize::try_from(offset + length)?]
         );
     }
+    // Changes made by a separate HDFS client must be visible to the existing storage
+    // instance. In particular, a stale descriptor cannot authorize reading replaced bytes.
+    let replacement = bytes::Bytes::from_static(b"external writer replacement");
+    create_hdfs_file(&raw, "file", replacement.clone()).await?;
+    let observed = source.describe(&descriptor.path).await?;
+    assert_eq!(observed.size, Some(replacement.len() as u64));
+    assert_ne!(observed.source_identity, descriptor.source_identity);
+    let request = ReadRequest {
+        path: descriptor.path.clone(),
+        range: None,
+        expected_source: Some(descriptor.source_identity),
+        maximum_chunk_bytes: 64 * 1024,
+        read_inflight: 2,
+        read_budget: None,
+        source_qos: None,
+        version: data_mover::model::SourceVersion::Current,
+        cancel: CancellationToken::new(),
+    };
+    assert!(
+        matches!(source.read(request).await, Err(StorageRoleFailure::Entry(error)) if error.class() == FailureClass::Conflict)
+    );
+    let current = source
+        .read(ReadRequest {
+            path: observed.path.clone(),
+            range: None,
+            expected_source: Some(observed.source_identity),
+            maximum_chunk_bytes: 64 * 1024,
+            read_inflight: 2,
+            read_budget: None,
+            source_qos: None,
+            version: data_mover::model::SourceVersion::Current,
+            cancel: CancellationToken::new(),
+        })
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    assert_eq!(current.concat(), replacement);
+    assert!(raw.client.delete(&raw.path("file"), false).await?);
+    assert!(
+        matches!(storage.namespace()?.stat(&observed.path, true).await, Err(StorageRoleFailure::Entry(error)) if error.class() == FailureClass::NotFound)
+    );
     raw.cleanup().await
 }
 

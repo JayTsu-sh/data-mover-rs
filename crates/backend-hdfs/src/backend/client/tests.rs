@@ -23,7 +23,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn ordinary_reads_surface_network_faults_without_adapter_backoff() {
         for operation in ["get storage root", "get metadata", "open file", "read range"] {
-            for kind in [ErrorKind::ConnectionReset, ErrorKind::TimedOut] {
+            for kind in [ErrorKind::ConnectionReset, ErrorKind::TimedOut, ErrorKind::UnexpectedEof] {
                 let attempts = Arc::new(AtomicUsize::new(0));
                 let observed = attempts.clone();
                 let started = Instant::now();
@@ -57,6 +57,35 @@ mod tests {
             let settings = super::hdfs_client_overrides(&location, &config)?;
             assert_eq!(settings.get("dfs.client.failover.max.attempts").map(String::as_str), Some("7"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn observer_provider_is_normalized_for_the_selected_nameservice() -> Result<(), StorageError> {
+        let observer = "org.apache.hadoop.hdfs.server.namenode.ha.ObserverReadProxyProvider";
+        let configured = "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider";
+        let provider_key = "dfs.client.failover.proxy.provider.cluster";
+        let unrelated_key = "dfs.client.failover.proxy.provider.other";
+        let mut config = HdfsConfig {
+            overrides: HashMap::from([
+                ("dfs.ha.namenodes.cluster".into(), "nn1,nn2".into()),
+                ("dfs.namenode.rpc-address.cluster.nn1".into(), "one:9000".into()),
+                ("dfs.namenode.rpc-address.cluster.nn2".into(), "two:9000".into()),
+                (provider_key.into(), observer.into()),
+                (unrelated_key.into(), observer.into()),
+            ]),
+            ..Default::default()
+        };
+        let ha = HdfsLocation::parse("hdfs://user@cluster/root", &config)?;
+        let settings = super::hdfs_client_overrides(&ha, &config)?;
+        assert_eq!(settings[provider_key], configured);
+        assert_eq!(settings[unrelated_key], observer);
+        assert_eq!(settings["dfs.client.failover.max.attempts"], "1");
+        assert_eq!(config.overrides[provider_key], observer);
+        let direct = HdfsLocation::parse("hdfs://user@one:9000/root", &config)?;
+        assert_eq!(super::hdfs_client_overrides(&direct, &config)?[provider_key], observer);
+        config.overrides.insert(provider_key.into(), configured.into());
+        assert_eq!(super::hdfs_client_overrides(&ha, &config)?[provider_key], configured);
         Ok(())
     }
 
@@ -367,11 +396,27 @@ mod tests {
     }
 
     #[test]
+    fn backend_connection_preserves_permanent_authentication_failure() {
+        let error = super::hdfs_operation_error(
+            "get storage root",
+            None,
+            &HdfsError::SASLError("unexpected service principal".into()),
+        );
+        let error = super::hdfs_connect_error(error);
+        assert!(error.session_failure().is_some_and(|failure| {
+            failure.class() == FailureClass::Authentication
+                && failure.transience() == Transience::Permanent
+                && failure.operation() == crate::model::Operation::Connect
+        }), "{error:?}");
+    }
+
+    #[test]
     fn native_io_timeout_is_not_reported_as_a_disconnected_connection() {
         for (kind, expected) in [
             (ErrorKind::TimedOut, FailureClass::Timeout),
             (ErrorKind::ConnectionReset, FailureClass::Connectivity),
             (ErrorKind::BrokenPipe, FailureClass::Connectivity),
+            (ErrorKind::UnexpectedEof, FailureClass::Connectivity),
             (ErrorKind::NetworkUnreachable, FailureClass::Connectivity),
         ] {
             let error =
@@ -608,6 +653,91 @@ mod tests {
         assert!(!debug.contains("do-not-log"));
         assert!(debug.contains("service.token"));
         assert!(debug.contains("visible"));
+    }
+
+    #[test]
+    fn guarded_namenode_principals_use_standard_kerberos_configuration() -> Result<(), StorageError> {
+        let first = "nn/primary.example.test@EXAMPLE.TEST".to_string();
+        let second = "nn/standby.example.test@EXAMPLE.TEST".to_string();
+        let mut config = HdfsConfig {
+            kerberos_credentials: Some(HdfsKerberosCredentials {
+                keytab: Some("/test/credentials.keytab".into()),
+                ..Default::default()
+            }),
+            expected_namenode_principals: Some(vec![first.clone()]),
+            overrides: HashMap::from([
+                ("dfs.namenode.kerberos.principal".into(), "nn/_HOST@EXAMPLE.TEST".into()),
+                ("dfs.namenode.kerberos.principal.pattern".into(), "*".into()),
+                ("ipc.client.fallback-to-simple-auth-allowed".into(), "true".into()),
+            ]),
+            ..Default::default()
+        };
+        let settings = config.settings()?;
+        assert_eq!(settings["dfs.namenode.kerberos.principal"], first);
+        assert_eq!(settings["hadoop.security.authentication"], "kerberos");
+        assert_eq!(settings["ipc.client.fallback-to-simple-auth-allowed"], "false");
+        config.expected_namenode_principals = Some(vec![first.clone(), second.clone()]);
+        let settings = config.settings()?;
+        assert_eq!(settings["dfs.namenode.kerberos.principal"], "");
+        assert_eq!(settings["dfs.namenode.kerberos.principal.pattern"], format!("{{{first},{second}}}"));
+        assert!(build_hdfs_client("hdfs://source@namenode:9000/root", &config).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_namenode_principals_reject_federated_router_and_unknown_failover_provider() {
+        let mut config = HdfsConfig {
+            kerberos_credentials: Some(HdfsKerberosCredentials {
+                keytab: Some("/test/credentials.keytab".into()),
+                ..Default::default()
+            }),
+            expected_namenode_principals: Some(vec!["nn/host@EXAMPLE.TEST".into()]),
+            overrides: HashMap::from([
+                ("dfs.ha.namenodes.analytics".into(), "nn1,nn2".into()),
+                ("dfs.namenode.rpc-address.analytics.nn1".into(), "one:9000".into()),
+                ("dfs.namenode.rpc-address.analytics.nn2".into(), "two:9000".into()),
+            ]),
+            ..Default::default()
+        };
+        let location = "hdfs://source@analytics/root";
+        assert!(HdfsLocation::parse(location, &config).is_ok());
+        for provider in [
+            "org.apache.hadoop.hdfs.server.namenode.ha.RouterObserverReadConfiguredFailoverProxyProvider",
+            "example.UnknownProxyProvider",
+        ] {
+            config.overrides.insert("dfs.client.failover.proxy.provider.analytics".into(), provider.into());
+            assert!(HdfsLocation::parse(location, &config).is_err());
+        }
+        config.expected_namenode_principals = None;
+        assert!(HdfsLocation::parse(location, &config).is_ok());
+    }
+
+    #[test]
+    fn guarded_namenode_principals_fail_closed_for_incomplete_or_wildcard_identity() {
+        let mut config = HdfsConfig {
+            kerberos_credentials: Some(HdfsKerberosCredentials {
+                keytab: Some("/test/credentials.keytab".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for principals in [
+            vec![],
+            vec!["nn/_HOST@EXAMPLE.TEST"],
+            vec!["nn/*@EXAMPLE.TEST"],
+            vec!["nn/{one,two}@EXAMPLE.TEST"],
+            vec!["nn/host"],
+            vec!["nn/host@EXAMPLE.TEST", "nn/other?@EXAMPLE.TEST"],
+        ] {
+            config.expected_namenode_principals = Some(principals.into_iter().map(str::to_owned).collect());
+            assert!(build_hdfs_client("hdfs://source@namenode:9000/root", &config).is_err());
+        }
+        config.expected_namenode_principals = Some(vec!["nn/host@EXAMPLE.TEST".into()]);
+        config.overrides.insert("hadoop.security.authentication".into(), "simple".into());
+        assert!(config.settings().is_err());
+        config.overrides.clear();
+        config.kerberos_credentials = None;
+        assert!(config.settings().is_err());
     }
 
     #[test]

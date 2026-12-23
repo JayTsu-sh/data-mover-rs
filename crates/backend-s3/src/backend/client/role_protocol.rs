@@ -224,6 +224,10 @@ impl S3Storage {
 
 #[async_trait::async_trait]
 impl crate::storage::backends::s3::S3Protocol for S3Storage {
+    fn publication_wait_budget(&self) -> Option<std::time::Duration> {
+        self.complete_timeout.operation_timeout()
+    }
+
     fn read_concurrency(&self) -> usize {
         self.transfer_concurrency.read()
     }
