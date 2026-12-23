@@ -53,7 +53,8 @@ pub async fn observe(source: &Storage, path: &StoragePath) -> Result<ObservedEnt
         return Ok(data_mover::storage::observe_descriptor(
             source,
             descriptor,
-            ObservationPlan::default().with_timestamps(ObservationMode::InlineOnly),
+            // Keep descriptor mtime and version, but exclude read-sensitive atime.
+            ObservationPlan::default(),
         )
         .await?);
     }

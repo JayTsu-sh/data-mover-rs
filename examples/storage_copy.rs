@@ -198,7 +198,15 @@ mod tests {
             super::connect_with_options(root.path().to_str().expect("UTF-8 path"), false, None)
                 .await?;
         let path = super::StoragePath::new("file")?;
+        filetime::set_file_atime(&file, filetime::FileTime::from_unix_time(1, 0))?;
         let entry = super::copy_support::observe(&source, &path).await?;
+        assert!(entry.modified().is_some());
+        assert_eq!(std::fs::read(&file)?, b"original");
+        let after_read = super::copy_support::observe(&source, &path).await?;
+        assert_eq!(
+            entry.encode_snapshot().as_bytes(),
+            after_read.encode_snapshot().as_bytes()
+        );
         let namespace = source.namespace()?;
         std::fs::write(&file, b"changed after observation")?;
         assert!(
