@@ -47,6 +47,16 @@ pub async fn verify(source: &Storage, destination: &Storage, path: &StoragePath)
 
 /// Records public source identity, size and modification time for the example's state guard.
 pub async fn observe(source: &Storage, path: &StoragePath) -> Result<ObservedEntry> {
+    // Local purge needs the content version retained by the namespace descriptor.
+    if source.kind() == BackendKind::Local {
+        let descriptor = source.namespace()?.stat(path, false).await?;
+        return Ok(data_mover::storage::observe_descriptor(
+            source,
+            descriptor,
+            ObservationPlan::default().with_timestamps(ObservationMode::InlineOnly),
+        )
+        .await?);
+    }
     let descriptor = source.read_source()?.describe(path).await?;
     let observations = source
         .metadata()?

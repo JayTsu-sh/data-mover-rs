@@ -188,6 +188,34 @@ mod tests {
     use super::Args;
     use clap::Parser;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_delete_source_requires_an_unchanged_file() -> super::Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("file");
+        std::fs::write(&file, b"original")?;
+        let source =
+            super::connect_with_options(root.path().to_str().expect("UTF-8 path"), false, None)
+                .await?;
+        let path = super::StoragePath::new("file")?;
+        let entry = super::copy_support::observe(&source, &path).await?;
+        let namespace = source.namespace()?;
+        std::fs::write(&file, b"changed after observation")?;
+        assert!(
+            namespace
+                .purge_observed(&entry, super::CancellationToken::new())
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&file)?, b"changed after observation");
+        let current = super::copy_support::observe(&source, &path).await?;
+        namespace
+            .purge_observed(&current, super::CancellationToken::new())
+            .await?;
+        assert!(!file.try_exists()?);
+        Ok(())
+    }
+
     #[test]
     fn memory_phase_reporting_is_opt_in() {
         let plain = [
