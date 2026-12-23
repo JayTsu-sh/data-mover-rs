@@ -35,6 +35,7 @@ mod tests {
     use crate::AssertTestValue;
     use crate::model::{FailureClass, Transience};
     use crate::storage::backends::s3::S3ProtocolFailure;
+    use aws_sdk_s3::operation::head_object::HeadObjectError;
 
     use super::super::S3Storage;
 
@@ -78,7 +79,7 @@ mod tests {
             .send()
             .await;
         assert!(
-            matches!(result, Err(error) if error.as_service_error().is_some_and(|e| e.is_not_found()))
+            matches!(result, Err(error) if error.as_service_error().is_some_and(HeadObjectError::is_not_found))
         );
     }
 
