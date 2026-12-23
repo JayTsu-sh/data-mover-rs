@@ -115,6 +115,10 @@ ssh_lab_root() {
     "$LAB_ROOT_SSH_USER@$host" "$@"
 }
 
+nfs40_mount_url() {
+  printf 'nfs://%s%s?version=4.0&noresvport=true&uid=0&gid=0' "$LAB_NFS40_DATA" "$LAB_NFS40_EXPORT"
+}
+
 validate_run_id() {
   local run_id="$1"
   [[ "$run_id" =~ ^(nightly|release)-[A-Za-z0-9._-]{1,80}$ ]] || {

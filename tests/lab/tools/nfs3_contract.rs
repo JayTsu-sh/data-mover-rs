@@ -648,8 +648,88 @@ async fn validate_recovery(source: &Storage, destination: Storage, url: &str) ->
     Ok(())
 }
 
+fn nfs40_run_path(run: &str) -> Option<StoragePath> {
+    let suffix = run
+        .strip_prefix("nightly-")
+        .or_else(|| run.strip_prefix("release-"))?;
+    if !(1..=80).contains(&suffix.len())
+        || suffix.contains("..")
+        || !suffix
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    {
+        return None;
+    }
+    StoragePath::new(format!("data-mover-ci/{run}")).ok()
+}
+
+async fn cleanup_nfs40(mount: &str, run: &str) -> ContractResult {
+    use data_mover::storage::{DeleteTreeOutcome, DeleteTreeRequest, delete_tree};
+    let root = nfs40_run_path(run).ok_or("invalid NFSv4.0 cleanup scope")?;
+    let storage = connect_backend(BackendConfig::Nfs(NfsBackendConfig {
+        url: mount.to_owned(),
+        block_size: None,
+        ensure_dir: false,
+        transfer_concurrency: None,
+    }))
+    .await?;
+    let namespace = storage.namespace()?;
+    match namespace.stat(&root, false).await {
+        Err(StorageRoleFailure::Entry(e)) if e.class() == FailureClass::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(entry) if entry.kind == data_mover::model::EntryKind::Directory => {}
+        Ok(_) => return Err("NFSv4.0 cleanup incomplete".into()),
+    }
+    let limit = NonZeroUsize::new(4).ok_or("invalid NFSv4.0 cleanup scope")?;
+    let mut session = delete_tree(
+        &storage,
+        DeleteTreeRequest {
+            root: root.clone(),
+            delete_root: true,
+            max_inflight_operations: limit,
+            max_buffered_items: limit,
+            cancel: CancellationToken::new(),
+        },
+    )?;
+    while session.next_item().await.is_some() {}
+    if !matches!(session.finish().await?, DeleteTreeOutcome::Completed(done) if done.entry_failures == 0)
+    {
+        return Err("NFSv4.0 cleanup incomplete".into());
+    }
+    match namespace.stat(&root, false).await {
+        Err(StorageRoleFailure::Entry(e)) if e.class() == FailureClass::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err("NFSv4.0 cleanup incomplete".into()),
+    }
+}
+
+#[test]
+fn cleanup_only_accepts_one_confined_nfs40_run() {
+    for invalid in [
+        "",
+        "nightly-",
+        "other-1",
+        "release-../peer",
+        "nightly-a/b",
+        "nightly-a..b",
+    ] {
+        assert!(nfs40_run_path(invalid).is_none());
+    }
+    assert_eq!(
+        nfs40_run_path("nightly-123-1")
+            .as_ref()
+            .map(StoragePath::as_str),
+        Some("data-mover-ci/nightly-123-1")
+    );
+}
+
 #[tokio::main]
 async fn main() -> ContractResult {
+    if let [command, mount, run] = std::env::args().skip(1).collect::<Vec<_>>().as_slice()
+        && command == "--delete-nfs40-run"
+    {
+        return cleanup_nfs40(mount, run).await;
+    }
     let args = Args::parse();
     if let (Some(mount), Some(root)) = (&args.seed_mount, &args.seed_root) {
         seed_nfs4_fixture(mount, root, args.expect_setacl_unsupported).await?;
