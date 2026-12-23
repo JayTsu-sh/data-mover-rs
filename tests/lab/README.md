@@ -769,7 +769,7 @@ For a tunneled `hdfscluster` run, the capacity probe uses a separate SSH key,
 `~/.local/share/terrasync-hdfs-ci`. Set `LAB_HDFS_MEMORY_CAPACITY_SSH_DIR` to
 use a different credential directory. Install `hdfs-capacity-query.sh` as a
 root-owned forced command for `terrasync-hdfs-capacity` on the two SSH gateways.
-Restrict the public key to VM 102 and disable forwarding and PTY access.
+Restrict the public key to the approved individual runner addresses and disable forwarding and PTY access.
 The command accepts only the fixed NameNode and metric queries. The runner
 tries the primary gateway first and verifies that the responder describes the
 active NameNode and the correct nameservice.
@@ -920,7 +920,7 @@ but can be overridden with `LAB_DXN_S3_ENDPOINT` and `LAB_DXN_S3_BUCKET`.
 Credentials remain process-local. The gate covers multipart interruption,
 service-enumerated recovery after outstanding requests settle, restart,
 readback, cancellation, connected-pair route selection, the explicit tag-unsupported result, the
-DXN delete checksum contract, and a
+DXN delete checksum contract, multipart rename of a regular object and rejection of a directory marker, and a
 standard-S3 isolation control.
 Every run writes `dxn-s3-evidence.json`, including the exact candidate SHA,
 run ID, environment fingerprint, timestamps, gate ID, and outcome. Nightly and
