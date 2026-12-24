@@ -65,7 +65,9 @@ support, so existing family-wide declarations keep their meaning and a family-le
 still covers every field.
 
 S3 declares `Accessed = NotApplicable` while keeping `Timestamps = Supported`: object listings have
-`Last-Modified` but no atime at all.
+`Last-Modified` but no atime at all. The same inheritance would otherwise advertise fields a backend
+never observes, so S3 and HDFS also declare `Created = NotApplicable` — neither can report a birth
+time, and a consumer validating requested timestamps must not be told otherwise.
 
 The product layer (deepsync `storage_factory::validate_accessed_time_support`) refuses a task whose
 source declares `Accessed` as `Unsupported` or `NotApplicable` while its match/exclude expression
@@ -106,9 +108,10 @@ changes are accepted rather than bridged:
   `duration_or_date`, and each generated expression must parse.
 - `crates/model/src/metadata_requirements.rs`: undeclared field inherits the family support; a
   per-field declaration overrides only that field.
-- `crates/backend-s3/src/backend/metadata_tests.rs`: the S3 declaration itself is pinned — `Accessed`
-  is `NotApplicable` while `Modified` stays `Supported`, so the product-layer refusal cannot be
+- `crates/backend-s3/src/backend/metadata_tests.rs` pins the S3 declaration: `Accessed` and `Created`
+  are `NotApplicable` while `Modified` stays `Supported`, so the product-layer refusal cannot be
   disarmed by silently dropping the declaration.
+- `crates/backend-hdfs/src/backend/contract_tests.rs` pins the same for HDFS `Created`.
 - `crates/traversal/src/filter_traversal/local_tests.rs` runs `accessed > 7d or type == dir` through
   the real Local backend and both traversal orders, so the listing's inline `accessed` reaches the
   adapter and selects exactly the file whose atime was pushed back.
