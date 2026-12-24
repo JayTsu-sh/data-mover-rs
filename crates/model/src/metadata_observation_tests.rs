@@ -213,6 +213,7 @@ fn a_successful_timestamp_fallback_retains_its_failed_attempt_after_snapshot_rou
         value: TimestampMetadata {
             accessed: None,
             modified: Some(StorageTimestamp::new(42, TimePrecision::Nanoseconds)?),
+            changed: None,
             created: None,
         },
         provenance: MetadataProvenance::Inline,
@@ -304,6 +305,7 @@ fn cold_metadata_preserves_all_states_empty_values_provenance_and_fallbacks()
                     value: TimestampMetadata {
                         accessed: None,
                         modified: None,
+                        changed: None,
                         created: None,
                     },
                     provenance: MetadataProvenance::Inline,

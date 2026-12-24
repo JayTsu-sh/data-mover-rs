@@ -275,6 +275,7 @@ fn fixture(
     actual.inline_timestamps = Some(TimestampMetadata {
         accessed: Some(StorageTimestamp::new(100, TimePrecision::Nanoseconds)?),
         modified: Some(StorageTimestamp::new(200, TimePrecision::Nanoseconds)?),
+        changed: None,
         created: None,
     });
     let mut ordinary = actual.clone();
@@ -479,6 +480,7 @@ async fn opaque_read_uses_final_fresh_permission_and_timestamp_values() -> TestR
             .with_inline_timestamps(TimestampMetadata {
                 accessed: None,
                 modified,
+                changed: None,
                 created: None,
             });
         *role.fresh.lock().unwrap() = VecDeque::from([fresh.clone()]);

@@ -95,6 +95,7 @@ fn pinned_descriptor(name: &str) -> TestResult<SourceDescriptor> {
     descriptor = descriptor.with_inline_timestamps(crate::model::TimestampMetadata {
         accessed: None,
         modified: None,
+        changed: None,
         created: None,
     });
     Ok(descriptor)

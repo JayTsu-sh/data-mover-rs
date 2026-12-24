@@ -125,6 +125,7 @@ async fn local_timestamp_mutations_preserve_the_omitted_side()
             MetadataMutation::Timestamps(TimestampMetadata {
                 accessed: None,
                 modified: Some(replacement_modified),
+                changed: None,
                 created: None,
             }),
             tokio_util::sync::CancellationToken::new(),
@@ -146,6 +147,7 @@ async fn local_timestamp_mutations_preserve_the_omitted_side()
             MetadataMutation::Timestamps(TimestampMetadata {
                 accessed: Some(replacement_accessed),
                 modified: None,
+                changed: None,
                 created: None,
             }),
             tokio_util::sync::CancellationToken::new(),

@@ -79,7 +79,7 @@ DSL 续扫指纹绑定解析后的表达式和过滤语义版本（当前为 v3�
 | `file_type` | `file` / `dir` / `symlink` / `special` |
 | `extension` | 与 `Path::extension` 一致：最后一个 `.` 之后，且该 `.` 前必须有内容，所以 `.bashrc` 没有扩展名。永不为 `None` |
 | `size` | 目录取 `Some(0)`，否则 `size` 条件会退化成放行的 `LazyMatch`。S3 版本化桶上一个 key 一项（P7 C11b）：`size` = 当前版本的大小，`modified` = 最新一条记录的时间；当前已删的 key（最新是删除标记）`size` 取 `None`、`modified` 是删除标记的时间（会命中“最近修改”类条件），**有意保留**这个 `LazyMatch`（用户决定 2026-09-25）：`size` 条件本身从不滤掉标记（表达式里的其他条件照常判断），这样历史迁移会带上大文件的删除记录 —— 标记不带数据；目的端该 key 上没有对象时，重放一个从没拷过的 key 的删除不改任何数据（有对象时重放会把它藏到新标记后面，是否重放由调用方判断） |
-| `modified` / `accessed` | 条目修改／访问时间（epoch 秒）。取不到时白名单按 `LazyMatch` 放行，黑名单里该叶子直接判不命中（缺值不能证明排除，见下）。S3 对象没有访问时间：后端在 `MetadataCapabilities` 里把 `TimestampField::Accessed` 声明为 `NotApplicable`，产品层据此在拷贝编译和扫描启动时直接拒绝带 `accessed` 条件的任务，而不是静默跑成全量 |
+| `modified` / `accessed` | 条目修改／访问时间（epoch 秒）。取不到时白名单按 `LazyMatch` 放行，黑名单里该叶子直接判不命中（缺值不能证明排除，见下）。S3 对象没有访问时间：后端在 `MetadataCapabilities` 里把 `TimestampField::Accessed` 声明为 `NotApplicable`，产品层据此在拷贝编译和扫描启动时直接拒绝带 `accessed` 条件的任务，而不是静默跑成全量。NFS 没有出生时间：`TimestampField::Created` 声明为 `NotApplicable`，ctime 只作为变更证据保存在 `TimestampMetadata::changed`，不会被当作创建时间 |
 
 **待观察的时间不能先评估**：`FilterExpression::referenced_fields()` 的 `modified` 或
 `accessed` 为真时，适配器通过 `TraversalFilter::required_metadata()` 声明 `Timestamps` 依赖。

@@ -929,6 +929,7 @@ async fn nightly_lab_mutates_hdfs_native_metadata_safely() -> TestResult {
                     1_700_000_000_123_000_000,
                     TimePrecision::Milliseconds,
                 )?),
+                changed: None,
                 created: None,
             }),
             CancellationToken::new(),

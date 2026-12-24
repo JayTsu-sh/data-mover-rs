@@ -142,6 +142,7 @@ pub(super) fn timestamps(atime: i64, mtime: i64) -> TimestampMetadata {
     TimestampMetadata {
         accessed: StorageTimestamp::new(i128::from(atime), TimePrecision::Milliseconds).ok(),
         modified: StorageTimestamp::new(i128::from(mtime), TimePrecision::Milliseconds).ok(),
+        changed: None,
         created: None,
     }
 }

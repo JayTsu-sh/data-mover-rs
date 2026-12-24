@@ -156,6 +156,7 @@ impl CifsMetadata {
                 value: TimestampMetadata {
                     accessed: timestamp(inline.accessed),
                     modified: timestamp(inline.modified),
+                    changed: None,
                     created: timestamp(inline.created),
                 },
                 provenance: MetadataProvenance::Inline,
@@ -758,6 +759,7 @@ mod tests {
                 1_700_000_001_123_456_700,
                 TimePrecision::HundredNanoseconds,
             )?),
+            changed: None,
             created: None,
         };
         let cancel = tokio_util::sync::CancellationToken::new();

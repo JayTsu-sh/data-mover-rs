@@ -623,13 +623,7 @@ impl<'a> Lexer<'a> {
     fn parse_time_value(field: &str, value: &str, op: CompareOp) -> Result<TimeValue> {
         let trimmed = value.trim();
 
-        let unquoted = if (trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
-        {
-            &trimmed[1..trimmed.len() - 1]
-        } else {
-            trimmed
-        };
+        let unquoted = unquote(trimmed);
 
         // 带引号且含 '-' → ISO 8601 日期 "YYYY-MM-DD" 或 "YYYY-MM-DDTHH:MM:SS"
         if unquoted != trimmed && unquoted.contains('-') {
@@ -700,6 +694,19 @@ impl<'a> Lexer<'a> {
         // 如果没有引号，尝试提取下一个token
         rest.split_whitespace().next().unwrap_or("").to_string()
     }
+}
+
+/// 去掉一对成对的引号；孤立的一个引号不是一对，原样保留，避免切片区间倒置。
+fn unquote(value: &str) -> &str {
+    for quote in ['"', '\''] {
+        if let Some(inner) = value
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+        {
+            return inner;
+        }
+    }
+    value
 }
 
 /// 解析 "YYYY-MM-DD" 或 "YYYY-MM-DDTHH:MM:SS" 格式日期为 epoch seconds（UTC）
@@ -841,13 +848,7 @@ fn parse_dir_date_value(value: &str) -> Result<i64> {
     let trimmed = value.trim();
 
     // 去引号
-    let unquoted = if (trimmed.starts_with('"') && trimmed.ends_with('"'))
-        || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
-    {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    };
+    let unquoted = unquote(trimmed);
 
     // 含 '-' → YYYY-MM-DD
     if unquoted.contains('-') {
@@ -4911,6 +4912,20 @@ mod tests {
     fn test_parse_dir_date_invalid() {
         let expr = FilterExpression::parse("dir_date < abc");
         assert!(expr.is_err(), "Should fail for invalid dir_date value");
+    }
+
+    /// 单个引号不是一对：解析必须报错而不是对 `[1..len-1]` 取到倒置区间。
+    #[test]
+    fn test_lone_quotes_are_rejected_without_panicking() {
+        for expr in [
+            "modified > '\"'",
+            "modified > \"'\"",
+            "accessed < \"'\"",
+            "dir_date == '''",
+            "dir_date == '\"'",
+        ] {
+            assert!(FilterExpression::parse(expr).is_err(), "{expr}");
+        }
     }
 
     // --- evaluate dir_date condition tests ---

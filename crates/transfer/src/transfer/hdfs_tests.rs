@@ -349,6 +349,7 @@ async fn hdfs_metadata_observation_is_plan_scoped() -> TestResult {
                     TimePrecision::Milliseconds,
                 )?),
                 modified: None,
+                changed: None,
                 created: None,
             }),
             CancellationToken::new(),

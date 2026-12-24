@@ -64,6 +64,7 @@ fn nfs_like(
     .with_inline_timestamps(TimestampMetadata {
         accessed: Some(time),
         modified: Some(time),
+        changed: None,
         created: Some(time),
     });
     descriptor.inline_mode = Some(0o644);

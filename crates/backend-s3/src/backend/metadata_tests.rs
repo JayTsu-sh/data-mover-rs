@@ -57,6 +57,7 @@ async fn a_copy_carries_the_objects_last_modified_and_nothing_else() -> Result {
         Some(&TimestampMetadata {
             accessed: None,
             modified: Some(modified()?),
+            changed: None,
             created: None,
         })
     );

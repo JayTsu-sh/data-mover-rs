@@ -18,6 +18,7 @@ fn time_of(value: &str) -> TimestampMetadata {
     TimestampMetadata {
         accessed: None,
         modified: Some(time),
+        changed: None,
         created: None,
     }
 }

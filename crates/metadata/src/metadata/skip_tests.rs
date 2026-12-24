@@ -310,6 +310,7 @@ fn a_source_with_no_time_carries_no_timestamps() {
         timestamps: value(TimestampMetadata {
             accessed: None,
             modified: None,
+            changed: None,
             created: None,
         }),
         ..exact_observations().into()

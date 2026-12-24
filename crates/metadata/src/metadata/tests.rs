@@ -140,6 +140,7 @@ fn exact_observations() -> MetadataObservations {
             modified: Some(
                 StorageTimestamp::new(1_234_567_890, TimePrecision::Nanoseconds).unwrap(),
             ),
+            changed: None,
             created: None,
         }),
     )

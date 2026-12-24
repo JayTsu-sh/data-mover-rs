@@ -44,8 +44,9 @@ pub struct NfsNamespaceObservation {
     pub size: Option<u64>,
     pub file_handle: Bytes,
     /// Timestamps the enumerating operation already returned. `readdirplus` and `LOOKUP` both
-    /// carry the full attribute set, so neither path costs an extra round trip; `created` holds
-    /// the POSIX change time, as the NFS metadata role also reports it (`NFSv3` has no birth time).
+    /// carry the full attribute set, so neither path costs an extra round trip; the POSIX change
+    /// time is `changed` (evidence, not a birth time), while `created` stays empty because NFS
+    /// has none.
     pub timestamps: Option<crate::model::TimestampMetadata>,
     /// POSIX permission bits from the same attributes.
     pub mode: Option<u32>,

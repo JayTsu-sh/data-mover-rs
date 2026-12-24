@@ -13,7 +13,7 @@ use crate::model::{
     IdentityStrength, MetadataCapabilities, MetadataFamily as F, MetadataObservation,
     MetadataObservations, MetadataProvenance, ObservationMode, ObservationPlan,
     ObservationSupport as S, Operation, OwnershipMode, SourceIdentity, SourceVersion, StoragePath,
-    StorageTimestamp, TimePrecision, TimestampMetadata, Transience,
+    StorageTimestamp, TimePrecision, TimestampField as T, TimestampMetadata, Transience,
 };
 use crate::storage::{
     CopiedMetadataObservation, InlineOwnership, Metadata, MetadataBatchFailure, MetadataMutation,
@@ -240,7 +240,8 @@ impl NfsMetadataAdapter {
         let timestamps = TimestampMetadata {
             accessed: entry.atime.and_then(timestamp),
             modified: entry.mtime.and_then(timestamp),
-            created: entry.ctime.and_then(timestamp),
+            changed: entry.ctime.and_then(timestamp),
+            created: None,
         };
         observations(path, plan, owner, timestamps, (acl, xattrs))
     }
@@ -351,10 +352,7 @@ fn observations(
         xattrs,
         optional_not_applicable(plan.tags()),
         ownership,
-        if timestamps.accessed.is_none()
-            || timestamps.modified.is_none()
-            || timestamps.created.is_none()
-        {
+        if timestamps.accessed.is_none() || timestamps.modified.is_none() {
             absent(plan.timestamps())
         } else {
             inline(plan.timestamps(), timestamps)
@@ -441,6 +439,9 @@ impl Metadata for NfsMetadataAdapter {
             .with(F::Tags, S::NotApplicable)
             .with(F::OwnershipMode, S::Supported)
             .with(F::Timestamps, S::Supported)
+            // NFS 没有出生时间：ctime 只作为变更证据（`changed`），`created` 永远为空，
+            // 不能继承族级 Supported。
+            .with_timestamp_field(T::Created, S::NotApplicable)
     }
 
     async fn remove_xattr(

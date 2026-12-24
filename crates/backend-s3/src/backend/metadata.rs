@@ -74,6 +74,7 @@ fn timestamps(
             value: TimestampMetadata {
                 accessed: None,
                 modified: facts.last_modified,
+                changed: None,
                 created: None,
             },
             provenance: MetadataProvenance::AdditionalCall,

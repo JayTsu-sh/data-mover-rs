@@ -55,11 +55,20 @@ pub struct DslTraversalFilter {
 /// subtree admission gate from version 2. Old checkpoints may contain unsafe
 /// `filter_children = false` frontiers or decisions produced by the previous evaluation
 /// semantics and must be refused even when their expressions are identical.
+///
+/// A traversal without either expression decides the same under both versions, so it keeps
+/// the version 2 key: an unfiltered copy that could resume before still resumes instead of
+/// rescanning everything.
 fn selection_key(
     match_expressions: Option<&FilterExpression>,
     exclude_expressions: Option<&FilterExpression>,
 ) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new_derive_key("data-mover DSL traversal filter v3");
+    let version = if match_expressions.is_none() && exclude_expressions.is_none() {
+        "data-mover DSL traversal filter v2"
+    } else {
+        "data-mover DSL traversal filter v3"
+    };
+    let mut hasher = blake3::Hasher::new_derive_key(version);
     hasher.update(format!("{match_expressions:?}").as_bytes());
     hasher.update(&[0]);
     hasher.update(format!("{exclude_expressions:?}").as_bytes());
@@ -292,6 +301,7 @@ mod tests {
                             .unwrap_or_else(|error| panic!("{error}"))
                         }),
                         modified: None,
+                        changed: None,
                         created: None,
                     },
                     provenance: MetadataProvenance::AdditionalCall,

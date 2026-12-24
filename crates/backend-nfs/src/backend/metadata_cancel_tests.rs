@@ -127,6 +127,7 @@ async fn in_flight_metadata_cancel_preserves_unknown_write_outcome()
         MetadataMutation::Timestamps(TimestampMetadata {
             accessed: None,
             modified: Some(timestamp(1).ok_or("time")?),
+            changed: None,
             created: None,
         }),
         MetadataMutation::Xattrs(vec![
@@ -203,6 +204,7 @@ async fn bound_directory_uses_one_fresh_resolution_and_all_writes_use_its_handle
         MetadataMutation::Timestamps(TimestampMetadata {
             accessed: None,
             modified: Some(timestamp(1).ok_or("time")?),
+            changed: None,
             created: None,
         }),
     ];
@@ -320,6 +322,7 @@ async fn bound_entry_cancellation_reports_unknown_current_write_and_confirmed_pr
                 MetadataMutation::Timestamps(TimestampMetadata {
                     accessed: None,
                     modified: Some(timestamp(1).ok_or("time")?),
+                    changed: None,
                     created: None,
                 }),
                 owner,
@@ -373,6 +376,7 @@ async fn bound_symlink_checks_identity_and_never_reopens_by_name()
     let mutation = MetadataMutation::Timestamps(TimestampMetadata {
         accessed: None,
         modified: Some(timestamp(1).ok_or("time")?),
+        changed: None,
         created: None,
     });
     for mutations in [vec![], vec![mutation.clone()]] {

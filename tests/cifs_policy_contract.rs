@@ -325,6 +325,7 @@ async fn verify_directory_metadata(
                     1_700_000_001_123_456_700,
                     TimePrecision::HundredNanoseconds,
                 )?),
+                changed: None,
                 created: None,
             }),
             tokio_util::sync::CancellationToken::new(),
