@@ -38,6 +38,7 @@ mod tests {
                 file_path: Some(path),
                 file_type: Some(kind),
                 modified_epoch,
+                accessed_epoch: None,
                 size: Some(0),
                 extension: Some(""),
             },

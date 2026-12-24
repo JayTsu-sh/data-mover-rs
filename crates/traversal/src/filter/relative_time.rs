@@ -1,6 +1,6 @@
 //! Detect filters whose relative modified-time window can move between scans.
 
-use super::{FilterASTNode, FilterCondition, FilterExpression, ModifiedValue};
+use super::{FilterASTNode, FilterCondition, FilterExpression, TimeValue};
 
 impl FilterExpression {
     /// Whether this expression contains a relative-time condition.
@@ -15,10 +15,16 @@ impl FilterExpression {
         let mut pending = vec![&self.root];
         while let Some(node) = pending.pop() {
             match node {
-                FilterASTNode::Condition(FilterCondition::Modified {
-                    value: ModifiedValue::RelativeDays(_),
-                    ..
-                }) => return true,
+                FilterASTNode::Condition(
+                    FilterCondition::Modified {
+                        value: TimeValue::RelativeDays(_),
+                        ..
+                    }
+                    | FilterCondition::Accessed {
+                        value: TimeValue::RelativeDays(_),
+                        ..
+                    },
+                ) => return true,
                 FilterASTNode::Condition(_) => {}
                 FilterASTNode::And(left, right) | FilterASTNode::Or(left, right) => {
                     pending.push(left.as_ref());
@@ -34,7 +40,7 @@ impl FilterExpression {
 mod tests {
     use crate::AssertTestValue;
     use crate::filter::{
-        FilterInput, MatchAddon, MatchResult, MisMatchAddon, evaluate_filter,
+        FilterInput, FilterMode, MatchAddon, MatchResult, MisMatchAddon, evaluate_filter,
         parse_filter_expression,
     };
 
@@ -85,11 +91,21 @@ mod tests {
 
         assert!(expression.has_relative_time_condition());
         assert_eq!(
-            evaluate_filter(&expression, &input, file_time + 6 * 86_400),
+            evaluate_filter(
+                &expression,
+                &input,
+                file_time + 6 * 86_400,
+                FilterMode::Include
+            ),
             MatchResult::Match(MatchAddon::NonPath)
         );
         assert_eq!(
-            evaluate_filter(&expression, &input, file_time + 8 * 86_400),
+            evaluate_filter(
+                &expression,
+                &input,
+                file_time + 8 * 86_400,
+                FilterMode::Include
+            ),
             MatchResult::MisMatch(MisMatchAddon::Other)
         );
     }

@@ -2,7 +2,7 @@
 use tracing::trace;
 
 use super::{
-    FilterExpression, FilterInput, evaluate_filter, excluded_entry_decision,
+    FilterExpression, FilterInput, FilterMode, evaluate_filter, excluded_entry_decision,
     included_entry_decision, pruning,
 };
 
@@ -12,13 +12,14 @@ pub(super) fn trace_input(
     input: FilterInput<'_>,
 ) {
     trace!(
-        "[filter::should_skip:FILTER-ENTRY] 开始检查: 匹配表达式= {:?}, 排除表达式={:?}, name={:?}, path={:?}, type={:?}, modified_epoch={:?}, size={:?}, extension={:?}",
+        "[filter::should_skip:FILTER-ENTRY] 开始检查: 匹配表达式= {:?}, 排除表达式={:?}, name={:?}, path={:?}, type={:?}, modified_epoch={:?}, accessed_epoch={:?}, size={:?}, extension={:?}",
         match_expressions,
         exclude_expressions,
         input.file_name,
         input.file_path,
         input.file_type,
         input.modified_epoch,
+        input.accessed_epoch,
         input.size,
         input.extension
     );
@@ -57,7 +58,7 @@ fn exclude(
     is_dir: bool,
 ) -> Option<(bool, bool, bool)> {
     let expr = expression?;
-    let match_result = evaluate_filter(expr, input, now_epoch);
+    let match_result = evaluate_filter(expr, input, now_epoch, FilterMode::Exclude);
     trace!(
         "[filter::should_skip:FILTER-EXCLUDE] 黑名单匹配结果: expr={:?}, result={:?}",
         expr, match_result
@@ -73,7 +74,7 @@ fn include(
     is_dir: bool,
 ) -> Option<(bool, bool, bool)> {
     let expr = expression?;
-    let match_result = evaluate_filter(expr, input, now_epoch);
+    let match_result = evaluate_filter(expr, input, now_epoch, FilterMode::Include);
     trace!(
         "[filter::should_skip:FILTER-MATCH] 白名单匹配结果: expr={:?}, result={:?}, is_dir={}",
         expr, match_result, is_dir
