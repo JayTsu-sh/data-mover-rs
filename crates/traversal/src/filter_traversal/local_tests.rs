@@ -355,3 +355,28 @@ async fn current_dsl_checkpoints_resume_without_losing_entries_or_bypassing_excl
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn separated_globstars_keep_matching_siblings_after_an_excluded_subtree() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    for dir in ["a/b", "x/a/y/z/b", "x/aa/y/b", "x/a/y/bb"] {
+        let base = root.path().join(dir);
+        std::fs::create_dir_all(base.join("skip"))?;
+        std::fs::write(base.join("keep"), b"data")?;
+        std::fs::write(base.join("skip/keep"), b"excluded")?;
+    }
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        let result = scan(
+            root.path(),
+            request(order, "path == '**/a/**/b'", Some("path == '**/skip'")),
+        )
+        .await?;
+        assert_completed(&result);
+        assert_eq!(
+            result.paths,
+            ["a/b", "a/b/keep", "x/a/y/z/b", "x/a/y/z/b/keep"],
+            "{order:?}"
+        );
+    }
+    Ok(())
+}

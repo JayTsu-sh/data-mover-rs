@@ -14,6 +14,14 @@ started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 cleanup() {
   local status="$1"
+  if [[ -n "$prefix" ]]; then
+    local helper
+    helper="$(dirname "$0")/s3_helper.py"
+    local -a scope=(--endpoint "$endpoint" --bucket "$bucket" --prefix "$prefix/")
+    export LAB_S3_ACCESS_KEY="$LAB_DXN_S3_ACCESS_KEY" LAB_S3_SECRET_KEY="$LAB_DXN_S3_SECRET_KEY"
+    python3 "$helper" abort-multipart-prefix "${scope[@]}" || status=1
+    python3 "$helper" delete-prefix "${scope[@]}" --single-delete || status=1
+  fi
   RUN_ID="$run_id" STARTED_AT="$started_at" EVIDENCE_PATH="$evidence_path" \
     ENDPOINT="$endpoint" python3 - "$status" <<'PY'
 import datetime
@@ -39,12 +47,6 @@ with open(os.environ["EVIDENCE_PATH"], "w", encoding="utf-8") as handle:
     json.dump(report, handle, indent=2)
     handle.write("\n")
 PY
-  if [[ -n "$prefix" && -n "${LAB_DXN_S3_ACCESS_KEY:-}" && -n "${LAB_DXN_S3_SECRET_KEY:-}" ]]; then
-    LAB_S3_ACCESS_KEY="$LAB_DXN_S3_ACCESS_KEY" \
-      LAB_S3_SECRET_KEY="$LAB_DXN_S3_SECRET_KEY" \
-      python3 "$(dirname "$0")/s3_helper.py" delete-prefix \
-        --endpoint "$endpoint" --bucket "$bucket" --prefix "$prefix/" || true
-  fi
   exit "$status"
 }
 trap 'cleanup $?' EXIT

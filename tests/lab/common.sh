@@ -11,16 +11,14 @@ LAB_SOURCE_DATA="${LAB_SOURCE_DATA:-10.10.1.12}"
 LAB_DEST_DATA="${LAB_DEST_DATA:-10.10.1.13}"
 LAB_WORKER_DATA="${LAB_WORKER_DATA:-10.10.1.14}"
 LAB_NFS3_EXPORT="${LAB_NFS3_EXPORT:-/srv/nfs/v3}"
-LAB_NFS40_DATA="${LAB_NFS40_DATA:-10.131.7.201}"
-LAB_NFS40_EXPORT="${LAB_NFS40_EXPORT:-/jay_nfs}"
+LAB_NFS40_DATA="${LAB_NFS40_DATA:-10.128.135.141}"
+LAB_NFS40_EXPORT="${LAB_NFS40_EXPORT:-/labenv-nfs}"
 LAB_NFS41_EXPORT="${LAB_NFS41_EXPORT:-/srv/nfs/v4}"
 LAB_S3_BUCKET="${LAB_S3_BUCKET:-terrasync-ci}"
 LAB_HDFS_LOCATION="${LAB_HDFS_LOCATION:-hdfs://root@10.131.9.30:9000/}"
 LAB_HDFS_ADMIN_USER="${LAB_HDFS_ADMIN_USER:-hdfs/hdfs-namenode@HDFS.LOCAL}"
 LAB_HDFS_CONFIG_DIR="${LAB_HDFS_CONFIG_DIR:-}"
 LAB_HDFS_KEYTAB="${LAB_HDFS_KEYTAB:-}"
-LAB_HDFS_PVE_HOST="${LAB_HDFS_PVE_HOST:-10.131.9.20}"
-LAB_HDFS_SSH_USER="${LAB_HDFS_SSH_USER:-ubuntu}"
 LAB_HDFS_NAMENODE_HOST="${LAB_HDFS_NAMENODE_HOST:-10.131.9.30}"
 LAB_HDFS_NAMENODE_HTTPS_PORT="${LAB_HDFS_NAMENODE_HTTPS_PORT:-9871}"
 LAB_HDFS_DATANODE1_HOST="${LAB_HDFS_DATANODE1_HOST:-10.131.9.31}"
@@ -117,16 +115,23 @@ ssh_lab_root() {
     "$LAB_ROOT_SSH_USER@$host" "$@"
 }
 
-ssh_hdfs() {
-  local host="$1"
-  shift
-  local -a identity=()
-  [[ -r "$LAB_SSH_KEY" ]] && identity=(-i "$LAB_SSH_KEY")
-  ssh "${identity[@]}" \
-    -o BatchMode=yes \
-    -o ConnectTimeout=10 \
-    -o StrictHostKeyChecking=accept-new \
-    "$LAB_HDFS_SSH_USER@$host" "$@"
+record_nfs40_mount() {
+  local receipt="$1" mount_url="$2" pending
+  pending="$(mktemp "${receipt}.XXXXXXXX")" || return 1
+  # Publish a complete receipt without overwriting an earlier or concurrent run.
+  if printf '%s\n' "$mount_url" >"$pending" &&
+     { ln -T -- "$pending" "$receipt" 2>/dev/null ||
+       { [[ -f "$receipt" && ! -L "$receipt" ]] && cmp -s -- "$pending" "$receipt"; }; }; then
+    unlink "$pending"
+  else
+    unlink "$pending"
+    echo "Cannot record NFSv4.0 target or previous target differs; reconcile the original run first" >&2
+    return 1
+  fi
+}
+
+nfs40_mount_url() {
+  printf 'nfs://%s%s?version=4.0&noresvport=true&uid=0&gid=0' "$LAB_NFS40_DATA" "$LAB_NFS40_EXPORT"
 }
 
 validate_run_id() {
@@ -144,14 +149,15 @@ validate_run_id() {
 hdfs_run_root() {
   local run_id="$1"
   validate_run_id "$run_id"
-  python3 - "$LAB_HDFS_LOCATION" "$LAB_HDFS_ADMIN_USER" "$run_id" "$LAB_HDFS_CONFIG_DIR" <<'PY'
+  python3 - "$LAB_HDFS_LOCATION" "$LAB_HDFS_ADMIN_USER" "$run_id" "$LAB_HDFS_CONFIG_DIR" \
+    "${LAB_HDFS_BASE_PATH:-}" <<'PY'
 import pathlib
 import re
 import sys
 import urllib.parse
 import xml.etree.ElementTree as ET
 
-location, admin_user, run_id, config_dir = sys.argv[1:]
+location, admin_user, run_id, config_dir, base_path = sys.argv[1:]
 parsed = urllib.parse.urlsplit(location)
 if (
     parsed.scheme != "hdfs"
@@ -177,9 +183,13 @@ if parsed.port is None:
 kind = run_id.split("-", 1)[0]
 if kind not in {"nightly", "release"}:
     raise SystemExit("invalid HDFS lab run kind")
+shared_cluster = parsed.hostname == "hdfscluster" and parsed.port is None
+expected_base = "/tmp/terrasync-nightly/terrasync-lab-ci" if shared_cluster else ""
+if base_path != expected_base:
+    raise SystemExit("LAB_HDFS_BASE_PATH must match the configured HDFS lab cluster")
 user = urllib.parse.quote(admin_user, safe="")
 host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
-root = f"/tmp/data-mover-{kind}/{run_id}/hdfs"
+root = f"{base_path or '/tmp'}/data-mover-{kind}/{run_id}/hdfs"
 authority = f"{host}:{parsed.port}" if parsed.port is not None else host
 print(f"hdfs://{user}@{authority}{root}")
 PY

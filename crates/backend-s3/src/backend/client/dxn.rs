@@ -31,7 +31,11 @@ impl Intercept for DxnCompatibilityInterceptor {
 #[cfg(test)]
 mod tests {
 
+    use super::super::role_protocol::rename::rename_with_limits;
     use crate::AssertTestValue;
+    use crate::model::{FailureClass, Transience};
+    use crate::storage::backends::s3::S3ProtocolFailure;
+    use aws_sdk_s3::operation::head_object::HeadObjectError;
 
     use super::super::S3Storage;
 
@@ -48,34 +52,35 @@ mod tests {
             .assert_value("seed DXN multipart rename source");
     }
 
-    async fn assert_source_only(storage: &S3Storage, source: &str, destination: &str) {
-        let source = storage.build_full_key(source);
-        storage
+    async fn assert_payload(storage: &S3Storage, path: &str) {
+        let body = storage
+            .client
+            .get_object()
+            .bucket(&storage.bucket_name)
+            .key(storage.build_full_key(path))
+            .send()
+            .await
+            .assert_value("read DXN rename payload")
+            .body
+            .collect()
+            .await
+            .assert_value("collect DXN rename payload")
+            .into_bytes();
+        assert_eq!(body.len(), SIZE);
+        assert!(body.iter().all(|byte| *byte == 0x2d));
+    }
+
+    async fn assert_absent(storage: &S3Storage, path: &str) {
+        let result = storage
             .client
             .head_object()
             .bucket(&storage.bucket_name)
-            .key(&source)
+            .key(storage.build_full_key(path))
             .send()
-            .await
-            .assert_value("DXN rename failure preserves source");
+            .await;
         assert!(
-            storage
-                .client
-                .head_object()
-                .bucket(&storage.bucket_name)
-                .key(storage.build_full_key(destination))
-                .send()
-                .await
-                .is_err()
+            matches!(result, Err(error) if error.as_service_error().is_some_and(HeadObjectError::is_not_found))
         );
-        storage
-            .client
-            .delete_object()
-            .bucket(&storage.bucket_name)
-            .key(source)
-            .send()
-            .await
-            .assert_value("clean DXN rename source");
     }
 
     #[tokio::test]
@@ -96,17 +101,34 @@ mod tests {
         let source = format!("{key}.rename limit source %?# 中文.bin");
         let destination = format!("{key}.rename limit destination %?# 中文.bin");
         seed(&storage, &source).await;
-        assert!(
-            super::super::role_protocol::rename::rename_with_limits(
-                &storage,
-                &source,
-                &destination,
-                8 * 1024 * 1024,
-                5 * 1024 * 1024,
-            )
+        // Exercise the deterministic unsupported directory-marker case first.
+        let marker = format!("{destination}/");
+        let single_max = 8 * 1024 * 1024;
+        let part_size = 5 * 1024 * 1024;
+        assert!(matches!(
+            rename_with_limits(&storage, &source, &marker, single_max, part_size).await,
+            Err(S3ProtocolFailure::Entry {
+                class: FailureClass::Unsupported,
+                transience: Transience::Permanent,
+                ..
+            })
+        ));
+        assert_payload(&storage, &source).await;
+        assert_absent(&storage, &marker).await;
+
+        // This DXN supports multipart copy to a regular object, including escaped keys.
+        rename_with_limits(&storage, &source, &destination, single_max, part_size)
             .await
-            .is_err()
-        );
-        assert_source_only(&storage, &source, &destination).await;
+            .assert_value("DXN multipart rename");
+        assert_payload(&storage, &destination).await;
+        assert_absent(&storage, &source).await;
+        storage
+            .client
+            .delete_object()
+            .bucket(&storage.bucket_name)
+            .key(storage.build_full_key(&destination))
+            .send()
+            .await
+            .assert_value("clean DXN rename destination");
     }
 }

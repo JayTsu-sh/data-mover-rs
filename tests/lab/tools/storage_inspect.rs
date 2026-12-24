@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
+use data_mover::storage::{BackendConnectError, StorageRoleFailure};
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 #[allow(dead_code)]
 #[path = "../../../examples/support/endpoint.rs"]
 mod endpoint_support;
@@ -30,6 +33,10 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     chunk_delay_ms: u64,
 
+    /// Cancel the live read after the fault proxy has confirmed a stalled connection.
+    #[arg(long, conflicts_with = "print_mode")]
+    cancel_file: Option<PathBuf>,
+
     /// Print only the applicable permission bits instead of reading file data.
     #[arg(long)]
     print_mode: bool,
@@ -39,6 +46,7 @@ async fn compute_hash(
     storage: &Storage,
     entry: &SourceDescriptor,
     delay_ms: u64,
+    cancel: CancellationToken,
 ) -> Result<String> {
     let size = entry.size.ok_or("inspection size is unknown")?;
     let source = storage.read_source()?;
@@ -50,7 +58,7 @@ async fn compute_hash(
             maximum_chunk_bytes: 2 * 1024 * 1024,
             read_inflight: 4,
             read_budget: None,
-            cancel: tokio_util::sync::CancellationToken::new(),
+            cancel,
             source_qos: None,
             version: entry.version().clone(),
         })
@@ -89,7 +97,39 @@ async fn wait_for_go(ready_file: Option<&Path>, go_file: Option<&Path>) -> Resul
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
+    let result = inspect(Args::parse()).await;
+    if let Err(error) = &result {
+        if let Some(role) = error.downcast_ref::<StorageRoleFailure>() {
+            match role {
+                StorageRoleFailure::Entry(e) => eprintln!(
+                    "FAULT Entry {:?} {:?} {:?}",
+                    e.operation(),
+                    e.class(),
+                    e.transience()
+                ),
+                StorageRoleFailure::Session(e) => eprintln!(
+                    "FAULT Session {:?} {:?} {:?}",
+                    e.operation(),
+                    e.class(),
+                    e.transience()
+                ),
+            }
+        } else if let Some(e) = error
+            .downcast_ref::<BackendConnectError>()
+            .and_then(BackendConnectError::session_failure)
+        {
+            eprintln!(
+                "FAULT Session {:?} {:?} {:?}",
+                e.operation(),
+                e.class(),
+                e.transience()
+            );
+        }
+    }
+    result
+}
+
+async fn inspect(args: Args) -> Result<()> {
     let storage = endpoint_support::connect(&args.storage).await?;
     let path = StoragePath::new(args.path.clone())?;
     let entry = storage.read_source()?.describe(&path).await?;
@@ -109,7 +149,31 @@ async fn main() -> Result<()> {
     }
     let size = entry.size.ok_or("inspection size is unknown")?;
     wait_for_go(args.ready_file.as_deref(), args.go_file.as_deref()).await?;
-    let hash = compute_hash(&storage, &entry, args.chunk_delay_ms).await?;
+    let cancel = CancellationToken::new();
+    let read = compute_hash(&storage, &entry, args.chunk_delay_ms, cancel.clone());
+    tokio::pin!(read);
+    if let Some(trigger) = args.cancel_file {
+        tokio::select! {
+            result = &mut read => {
+                result?;
+                return Err("read finished before cancellation".into());
+            }
+            result = async {
+                while !tokio::fs::try_exists(&trigger).await? {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok::<_, std::io::Error>(())
+            } => result?,
+        }
+        let start = Instant::now();
+        cancel.cancel();
+        // Keep polling the original read. Dropping it would hide an ignored token.
+        let result = tokio::time::timeout(Duration::from_secs(2), read).await?;
+        eprintln!("cancel_elapsed_ms={}", start.elapsed().as_millis());
+        result?;
+        return Err("cancelled read unexpectedly succeeded".into());
+    }
+    let hash = read.await?;
     println!("{size}\t{hash}");
     Ok(())
 }

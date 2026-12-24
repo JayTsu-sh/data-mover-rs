@@ -13,15 +13,15 @@ require_host_address() {
   }
 }
 
-# Kerberos service principals and dfs.client.use.datanode.hostname require the
-# runner to resolve these canonical names. Checking only the NameNode IP lets
-# metadata-only operations pass while every real data transfer fails later.
-require_host_address hdfs-namenode.hdfs.local "$LAB_HDFS_NAMENODE_HOST"
-require_host_address hdfs-datanode1.hdfs.local "$LAB_HDFS_DATANODE1_DATA"
-require_host_address hdfs-datanode2.hdfs.local "$LAB_HDFS_DATANODE2_DATA"
-
-if [[ -n "${LAB_HDFS_HA_NAMENODE2_HOST:-}" ]]; then
-  require_host_address hdfs-namenode2.hdfs.local "$LAB_HDFS_HA_NAMENODE2_HOST"
+# The shared HDFS tunnel verifies the NameNode, DataNode and KDC routes before
+# entering this script. Check canonical Kerberos names for a direct lab run.
+if [[ -z "${LAB_HDFS_BASE_PATH:-}" ]]; then
+  require_host_address hdfs-namenode.hdfs.local "$LAB_HDFS_NAMENODE_HOST"
+  require_host_address hdfs-datanode1.hdfs.local "$LAB_HDFS_DATANODE1_DATA"
+  require_host_address hdfs-datanode2.hdfs.local "$LAB_HDFS_DATANODE2_DATA"
+  if [[ -n "${LAB_HDFS_HA_NAMENODE2_HOST:-}" ]]; then
+    require_host_address hdfs-namenode2.hdfs.local "$LAB_HDFS_HA_NAMENODE2_HOST"
+  fi
 fi
 
 for host in "$LAB_SOURCE_MGMT" "$LAB_DEST_MGMT" "$LAB_WORKER_MGMT"; do

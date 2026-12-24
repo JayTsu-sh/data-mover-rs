@@ -58,8 +58,18 @@ fn validated_hdfs_lab_root_with_config(
         .split('/')
         .filter(|component| !component.is_empty())
         .collect::<Vec<_>>();
-    let ["tmp", parent, run_id, "hdfs"] = components.as_slice() else {
-        return Err("HDFS lab root must have the fixed confined shape".to_string());
+    let shared_cluster = parsed.endpoint() == "hdfs://hdfscluster";
+    let (parent, run_id) = match components.as_slice() {
+        ["tmp", parent, run_id, "hdfs"] if !shared_cluster => (parent, run_id),
+        [
+            "tmp",
+            "terrasync-nightly",
+            "terrasync-lab-ci",
+            parent,
+            run_id,
+            "hdfs",
+        ] if shared_cluster => (parent, run_id),
+        _ => return Err("HDFS lab root must match the confined path for its cluster".to_string()),
     };
     let expected_parent = if run_id.starts_with("nightly-") {
         "data-mover-nightly"
@@ -360,6 +370,40 @@ fn hdfs_lab_root_validation_rejects_broad_or_escaped_cleanup_targets() {
         "nightly-{}",
         "x".repeat(81)
     )));
+}
+
+#[test]
+fn hdfs_lab_root_validation_binds_the_shared_root_to_hdfscluster() {
+    let config = HdfsConfig {
+        overrides: [
+            ("dfs.ha.namenodes.hdfscluster", "nn1,nn2"),
+            ("dfs.namenode.rpc-address.hdfscluster.nn1", "nn1:8020"),
+            ("dfs.namenode.rpc-address.hdfscluster.nn2", "nn2:8020"),
+            ("dfs.ha.namenodes.other-ha", "nn1"),
+            ("dfs.namenode.rpc-address.other-ha.nn1", "other:8020"),
+        ]
+        .map(|(key, value)| (key.into(), value.into()))
+        .into(),
+        ..Default::default()
+    };
+    let base = "/tmp/terrasync-nightly/terrasync-lab-ci";
+    for kind in ["nightly", "release"] {
+        let url = format!("hdfs://ci@hdfscluster{base}/data-mover-{kind}/{kind}-42-1/hdfs");
+        assert!(validated_hdfs_lab_root_with_config(&url, &config).is_ok());
+    }
+    for url in [
+        format!("hdfs://ci@other-ha{base}/data-mover-nightly/nightly-x/hdfs"),
+        format!("hdfs://ci@hdfscluster:8020{base}/data-mover-nightly/nightly-x/hdfs"),
+        format!("hdfs://ci@hdfscluster{base}/data-mover-release/nightly-x/hdfs"),
+        "hdfs://ci@hdfscluster/tmp/data-mover-nightly/nightly-x/hdfs".to_string(),
+        format!("hdfs://ci@hdfscluster{base}/data-mover-nightly"),
+        format!("hdfs://ci@hdfscluster{base}/data-mover-nightly/nightly-%2E%2E/hdfs"),
+    ] {
+        assert!(
+            validated_hdfs_lab_root_with_config(&url, &config).is_err(),
+            "{url}"
+        );
+    }
 }
 
 #[tokio::test]

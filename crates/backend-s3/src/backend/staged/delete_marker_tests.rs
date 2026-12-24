@@ -292,3 +292,53 @@ fn outcomes_are_read_from_the_records() {
         })
     );
 }
+
+#[tokio::test]
+async fn deleting_the_returned_marker_preserves_earlier_and_later_versions() -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    protocol.set_versioning(Versioning::Enabled);
+    let key = "nested/key";
+    put(&protocol, key, b"old").await?;
+    mark(&protocol, key).await?;
+    let before = history(&protocol, key).await?;
+    let DeleteMarkerOutcome::Written { version_id } = mark(&protocol, key).await? else {
+        return Err("expected a distinct second marker".into());
+    };
+    put(&protocol, key, b"newer").await?;
+    let mut expected = before;
+    expected.push("v0004 V 5".into());
+    protocol
+        .delete_version(key, &version_id)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(history(&protocol, key).await?, expected);
+    Ok(())
+}
+
+#[test]
+fn incomplete_delete_reply_requires_a_new_marker_in_the_listing() {
+    let before = [record("data", false, true), record("old", true, false)];
+    let after = [
+        record("old", true, false),
+        record("data", false, false),
+        record("new", true, true),
+    ];
+    for reply in [
+        S3DeleteReply {
+            delete_marker: true,
+            version_id: None,
+        },
+        S3DeleteReply {
+            delete_marker: false,
+            version_id: Some("old".into()),
+        },
+    ] {
+        assert_eq!(outcome(&before, &before, &reply), None);
+        assert_eq!(
+            outcome(&before, &after, &reply),
+            Some(DeleteMarkerOutcome::Written {
+                version_id: "new".into()
+            })
+        );
+    }
+}
