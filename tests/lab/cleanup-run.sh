@@ -9,7 +9,8 @@ case "$scope" in
   ''|--hdfs-only|--non-hdfs) ;;
   *) echo 'Unexpected cleanup option' >&2; exit 2 ;;
 esac
-if [[ -f "/tmp/data-mover-lab/$run_id/hdfs-fault/restore-required" ]]; then
+if [[ -f "/tmp/data-mover-lab/$run_id/hdfs-fault/restore-required" ||
+      -f "$HOME/.local/state/data-mover-hdfs-ha/$run_id" ]]; then
   echo 'An earlier service fault run needs operator reconciliation before cleanup' >&2
   exit 1
 fi

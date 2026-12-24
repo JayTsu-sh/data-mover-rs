@@ -15,6 +15,7 @@ jobs:
     runs-on: [self-hosted, linux, x64, terrasync-lab, data-mover-rs]
     timeout-minutes: 25
     env:
+      LAB_HDFS_MODE: shared
       RUN_ID: release-ha-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v5
@@ -35,3 +36,7 @@ jobs:
       - name: Reconcile the HDFS fixture
         if: always() && (steps.observe.outcome == 'failure' || steps.observe.outcome == 'cancelled')
         run: exec flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock .lab/terrasync-hdfs/tests/lab/with-hdfs-tunnel.sh tests/lab/cleanup-run.sh "$RUN_ID" --hdfs-only
+
+      - name: Report shared HA observation
+        if: always()
+        run: echo "Shared NameNode switch observation — ${{ steps.observe.outcome }} (operator initiated)" >> "$GITHUB_STEP_SUMMARY"

@@ -264,7 +264,9 @@ not alter ordinary S3 requests.
 ### HDFS
 
 - `DM-HDFS-CONTRACT`
-- `DM-HDFS-HA`
+- `DM-HDFS-HA` requires a verified NameNode switch during shared maintenance or
+  automated dedicated failover with restoration. Shared client disconnects alone
+  do not satisfy this gate.
 - `DM-HDFS-KERBEROS`
 - `TS-HDFS-SINGLE`
 - `TS-HDFS-REMOTE`

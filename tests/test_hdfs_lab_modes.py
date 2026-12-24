@@ -1,0 +1,128 @@
+"""Exercise the real launcher and controller with local stand-ins for all I/O."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+LAUNCH = ROOT / "tests/lab/with-hdfs-lab.sh"
+HA = "tests/lab/run-hdfs-ha-e2e.sh"
+
+
+class LabModes(unittest.TestCase):
+    def script(self, name, body):
+        path = self.home / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/bash\nset -eu\n" + body)
+        path.chmod(0o700)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.run_id = "nightly-123-1"
+        self.receipt = self.home / ".local/state/data-mover-hdfs-ha" / self.run_id
+        self.env = dict(HOME=tmp.name, PATH=tmp.name + ":" + os.defpath,
+                        RUN_ID=self.run_id, LAB_HDFS_MODE="dedicated",
+                        LAB_HDFS_CONFIG_DIR=tmp.name, LAB_HDFS_ALLOW_FAILOVER="true",
+                        LAB_HDFS_KEYTAB=str(self.home / "keytab"))
+        (self.home / "keytab").touch()
+        (self.home / "core-site.xml").write_text("<configuration/>")
+        props = {"dfs.nameservices": "hdfs-ha",
+                 "dfs.ha.namenodes.hdfs-ha": "nn1,nn2",
+                 "dfs.namenode.rpc-address.hdfs-ha.nn1": "10.131.9.30:9000",
+                 "dfs.namenode.rpc-address.hdfs-ha.nn2": "10.131.9.33:9000"}
+        (self.home / "hdfs-site.xml").write_text("<configuration>" + "".join(
+            f"<property><name>{k}</name><value>{v}</value></property>"
+            for k, v in props.items()) + "</configuration>")
+        self.active = self.home / "active"
+        self.active.write_text("nn1")
+        self.script("cargo", """if [[ $1 == metadata ]]; then
+          echo '{"target_directory":"'"$HOME"'"}'
+        fi""")
+        self.script("debug/examples/hdfs_ha_probe", """
+        case "$6" in
+          seed) ;;
+          inspect) if [[ -f $HOME/stopped && -n ${BAD_DIGEST:-} ]]; then echo bad; else echo ok; fi ;;
+          metadata-loop) touch "$8"; while [[ ! -e ${10} ]]; do sleep 0.02; done ;;
+          *) exit 2 ;;
+        esac""")
+        self.script("ssh", """
+        case "${!#}" in
+          "qm config '301'") echo 'name: hdfs-namenode'; echo 'ipconfig0: ip=10.131.9.30/24' ;;
+          "qm config '304'") echo 'name: hdfs-namenode2'; echo 'ipconfig0: ip=10.131.9.33/24' ;;
+          *hostname*) ;;
+          *-getServiceState*)
+            if [[ -n ${SPLIT:-} || ${!#} == *"$(cat "$HOME/active")" ]]; then echo active; else echo standby; fi ;;
+          *'stop hadoop-namenode.service')
+            touch "$HOME/stopped"
+            if [[ "$*" == *'@10.131.9.30 '* ]]; then echo nn2; else echo nn1; fi > "$HOME/active"
+            [[ -z ${INTERRUPT:-} ]] || exit 143 ;;
+          *'start hadoop-namenode.service') [[ -z ${FAIL_START:-} ]] ;;
+          *'start hadoop-zkfc.service') ;;
+          *-failover*) echo "${!#}" | awk '{print $NF}' > "$HOME/active" ;;
+          *) exit 2 ;;
+        esac""")
+
+    def launch(self, *args, success=True, cwd=ROOT, **env):
+        result = subprocess.run([LAUNCH, *args], cwd=cwd, env={**self.env, **env},
+                                text=True, capture_output=True, timeout=12)
+        self.assertEqual(result.returncode == 0, success, result)
+        return result.stdout.strip()
+
+    def test_shared_delegates_only_client_faults(self):
+        self.script(".lab/terrasync-hdfs/tests/lab/with-hdfs-tunnel.sh",
+                    'echo "$* ${LAB_HDFS_HA_LOCATION:-unset}"')
+        self.env.pop("LAB_HDFS_MODE")
+        self.assertEqual(self.launch("--client-faults", "probe", cwd=self.home,
+                                     LAB_HDFS_HA_LOCATION="old"), "--client-faults probe unset")
+
+    def test_release_preserves_admin_override(self):
+        self.assertEqual(self.launch("printenv", "LAB_HDFS_HA_LOCATION", RUN_ID="release-42",
+                                     LAB_HDFS_ADMIN_USER="ci@HDFS.LOCAL"),
+                         "hdfs://ci%40HDFS.LOCAL@hdfs-ha/tmp/data-mover-release/release-42/hdfs/ha")
+
+    def test_reject_mixed_or_unapproved_targets(self):
+        for key, value in dict(LAB_HDFS_MODE="other", LAB_HDFS_BASE_PATH="/shared",
+                               LAB_HDFS_ALLOW_FAILOVER="false", LAB_HDFS_HA_NAMENODE2_VMID="301",
+                               LAB_HDFS_LOCATION="hdfs://hdfscluster/",
+                               LAB_HDFS_MEMORY_LOCATION="hdfs://hdfs-ha/tmp").items():
+            with self.subTest(key=key):
+                self.launch("true", success=False, **{key: value})
+        self.launch(HA, self.run_id, success=False, SPLIT="1")
+        self.assertFalse((self.home / "stopped").exists())
+
+    def test_reject_foreign_rpc_target_before_service_action(self):
+        site = self.home / "hdfs-site.xml"
+        site.write_text(site.read_text().replace("10.131.9.33", "192.0.2.1"))
+        self.launch(HA, self.run_id, success=False)
+        self.assertFalse((self.home / "stopped").exists())
+
+    def test_both_initial_roles(self):
+        for original in ("nn1", "nn2"):
+            self.active.write_text(original)
+            output = self.launch(HA, self.run_id)
+            self.assertIn(f"switch {original} to", output)
+            self.assertEqual(self.active.read_text().strip(), original)
+            self.assertFalse(self.receipt.exists())
+
+    def test_bad_digest_and_interrupted_stop_restore_original(self):
+        for failure in ("BAD_DIGEST", "INTERRUPT"):
+            (self.home / "stopped").unlink(missing_ok=True)
+            self.launch(HA, self.run_id, success=False, **{failure: "1"})
+            self.assertTrue((self.home / "stopped").exists())
+            self.assertEqual(self.active.read_text().strip(), "nn1")
+            self.assertFalse(self.receipt.exists())
+
+    def test_failed_restart_requires_retry(self):
+        self.launch(HA, self.run_id, success=False, FAIL_START="1")
+        self.assertEqual(self.receipt.read_text().strip(), "nn1")
+        self.launch(HA, "nightly-456", RUN_ID="nightly-456", success=False)
+        self.launch(HA, self.run_id, "--restore-only")
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(self.active.read_text().strip(), "nn1")
+
+
+if __name__ == "__main__":
+    unittest.main()

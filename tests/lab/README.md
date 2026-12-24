@@ -328,7 +328,7 @@ Root lifecycle cases use `LAB_HDFS_ADMIN_USER` (default
 and remove their isolated `/tmp/data-mover-nightly` namespace; read-only smoke
 coverage continues to use the user embedded in `LAB_HDFS_LOCATION`.
 
-Nightly and Release check out the same pinned JayTsu-sh/deepsync-rs lab tunnel for the
+By default, Nightly and Release check out the same pinned JayTsu-sh/deepsync-rs lab tunnel for the
 functional HDFS checks against `hdfscluster`. The tunnel supplies the logical
 HA address, client keytab and `LAB_HDFS_BASE_PATH=/tmp/terrasync-nightly/terrasync-lab-ci`.
 Each `data-mover` run writes under `data-mover-nightly/<run-id>/hdfs` or
@@ -341,7 +341,27 @@ through NFSv4.0 and checks that the directory is absent. A mismatch or failed
 verification fails cleanup and retains the local receipt for retry.
 
 The client connection fault gate uses the same cluster with isolated forwarding.
-Actual NameNode role switches are exercised in the manual HA maintenance workflow.
+The manual HA maintenance workflow always observes shared NameNode switches.
+
+For the isolated lab only, set both Actions variables `LAB_HDFS_MODE=dedicated`
+and `LAB_HDFS_ALLOW_FAILOVER=true`. Defaults are `shared` and `false`.
+The dedicated launcher skips the tunnel and uses the runner settings shown in
+`lab.example.env`. It derives `LAB_HDFS_MEMORY_LOCATION` and `LAB_HDFS_HA_LOCATION`
+from the run ID and the admin principal. Preconfigure trusted SSH host keys for
+the hypervisor and both VMs. The controller checks VM 301 and 304, hostnames,
+Hadoop configuration and active/standby roles before stopping the active
+NameNode. It checks the peer and payload, starts the former active and ZKFC,
+then restores and verifies the initial roles. A failed restoration blocks
+subsequent switches. After a runner interruption, use the original runner,
+dedicated settings, lab lock and run ID to retry recovery.
+
+```bash
+export RUN_ID=nightly-123-1  # Replace with the interrupted run ID.
+flock /tmp/terrasync-lab-tests.lock tests/lab/with-hdfs-lab.sh \
+  tests/lab/run-hdfs-ha-e2e.sh "$RUN_ID" --restore-only
+```
+
+Keep the receipt in `~/.local/state/data-mover-hdfs-ha/` until recovery succeeds.
 
 The position-read contract `nightly_lab_reads_positional_ranges_and_common_stream` checks
 external writes and deletes through a second client, including rejection of an outdated source

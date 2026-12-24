@@ -4,10 +4,29 @@ source "$(dirname "$0")/common.sh"
 
 run_id="${1:?run id required}"
 validate_run_id "$run_id"
-[[ -n "${LAB_HDFS_BASE_PATH:-}" && -z "${LAB_HDFS_CLIENT_FAULT_SOCKET:-}" ]] || {
-  echo 'HDFS HA observation requires the shared tunnel with regular forwarding' >&2
-  exit 2
-}
+mode="${LAB_HDFS_MODE:-shared}"
+case "$mode" in
+  shared)
+    [[ -n "${LAB_HDFS_BASE_PATH:-}" && -z "${LAB_HDFS_CLIENT_FAULT_SOCKET:-}" ]] || exit 2
+    ;;
+  dedicated)
+    python3 tests/hdfs_dedicated_gate.py "$run_id"
+    source "$(dirname "$0")/hdfs-dedicated-ha.sh"
+    state_dir="$HOME/.local/state/data-mover-hdfs-ha"
+    mkdir -p -m 700 "$state_dir"
+    [[ ! -L "$state_dir" && -O "$state_dir" && "$(stat -c %a "$state_dir")" == 700 ]] || exit 2
+    restore_file="$state_dir/$run_id"
+    if [[ "${2:-}" == --restore-only ]]; then
+      ha_restore
+      exit 0
+    fi
+    if compgen -G "$state_dir/*" >/dev/null; then
+      echo 'Previous run needs HA restoration' >&2
+      exit 1
+    fi
+    ;;
+  *) exit 2 ;;
+esac
 prepare_hdfs_kerberos "$run_id"
 export LAB_HDFS_RUN_ROOT
 LAB_HDFS_RUN_ROOT="$(hdfs_run_root "$run_id")"
@@ -22,6 +41,9 @@ cleanup() {
     kill "$observer_pid" 2>/dev/null || true
     wait "$observer_pid" 2>/dev/null || true
   fi
+  if [[ "$mode" == dedicated ]]; then
+    ha_restore || cleanup_status=1
+  fi
   cargo test --test hdfs_native_contract nightly_lab_cleanup_confined_run_root -- \
     --ignored --exact --test-threads=1 || cleanup_status=$?
   rm -r -- "$local_root"
@@ -29,13 +51,29 @@ cleanup() {
   exit "$cleanup_status"
 }
 trap cleanup EXIT
+trap 'exit 143' TERM INT HUP
 
 target_directory="$(cargo metadata --locked --no-deps --format-version 1 | \
   python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 cargo build --locked --example hdfs_ha_probe
 probe="$target_directory/debug/examples/hdfs_ha_probe"
 args=(--storage "$LAB_HDFS_RUN_ROOT/ha" --config-dir "$LAB_HDFS_CONFIG_DIR")
+if [[ "$mode" == dedicated ]]; then
+  LAB_HDFS_RUN_ROOT="${LAB_HDFS_HA_LOCATION%/ha}"
+  export LAB_HDFS_CONFIG_DIR="$LAB_HDFS_HA_CONFIG_DIR"
+  args=(--storage "$LAB_HDFS_HA_LOCATION" --config-dir "$LAB_HDFS_HA_CONFIG_DIR")
+fi
 active_namenode() {
+  if [[ "$mode" == dedicated ]]; then
+    if [[ -f "$restore_file" ]]; then
+      local peer=$((3 - ${before#nn}))
+      [[ "$(ha_admin "$peer" -getServiceState "nn$peer")" == active ]] || return 1
+      echo "nn$peer"
+    else
+      ha_pair
+    fi
+    return
+  fi
   timeout --kill-after=1s 20s python3 tests/hdfs_ha_gate.py --ssh-dir \
     "${LAB_HDFS_MEMORY_CAPACITY_SSH_DIR:-$HOME/.local/share/terrasync-hdfs-ci}"
 }
@@ -56,7 +94,11 @@ done
 [[ -f "$ready" ]] || { echo 'HDFS HA metadata observer did not start' >&2; exit 1; }
 
 before="$(active_namenode)"
-echo "HDFS HA observer ready. Active NameNode is $before. Operator may now perform the planned switch."
+if [[ "$mode" == dedicated ]]; then
+  ha_stop_active "$before"
+else
+  echo "HDFS HA observer ready. Active NameNode is $before. Operator may now perform the planned switch."
+fi
 deadline=$((SECONDS + switch_window))
 after=
 while (( SECONDS < deadline )); do
@@ -75,4 +117,4 @@ actual="$(timeout --kill-after=1s 60s "$probe" "${args[@]}" --action inspect)"
 wait "$observer_pid"
 [[ "$(active_namenode)" == "$after" ]]
 observer_pid=
-echo "HDFS HA switch $before to $after verified with continuous metadata and unchanged content"
+echo "$mode HDFS HA switch $before to $after verified with continuous metadata and unchanged content"
