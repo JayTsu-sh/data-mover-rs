@@ -96,6 +96,7 @@ async fn real_nfs_directory_and_symlink_persistence_contract() -> Result {
                 MetadataMutation::Timestamps(TimestampMetadata {
                     accessed: time,
                     modified: time,
+                    changed: None,
                     created: None,
                 }),
                 CancellationToken::new(),
@@ -302,6 +303,7 @@ async fn verify_bound_link(target: &Storage, root: &str, raw: &str) -> Result {
         MetadataMutation::Timestamps(TimestampMetadata {
             accessed: None,
             modified,
+            changed: None,
             created: None,
         }),
     ];

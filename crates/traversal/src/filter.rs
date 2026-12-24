@@ -2,6 +2,7 @@
 use std::ops::{BitAnd, BitOr};
 
 // 外部crate
+use chrono::{NaiveDate, NaiveTime};
 use glob::{MatchOptions, Pattern};
 use num_traits::ToPrimitive;
 use tracing::trace;
@@ -34,9 +35,9 @@ enum CompareOp {
     Ge, // ">="
 }
 
-/// Modified 条件的值类型
+/// 时间条件（`modified` / `accessed`）的值类型
 #[derive(Debug, Clone)]
-enum ModifiedValue {
+enum TimeValue {
     /// 相对天数（如 3d, 30, 0.5）
     RelativeDays(f64),
     /// 绝对时间点（Unix epoch seconds）
@@ -48,7 +49,10 @@ pub struct FilterInput<'a> {
     pub file_name: Option<&'a str>,
     pub file_path: Option<&'a str>,
     pub file_type: Option<&'a str>,
+    /// 条目修改时间（epoch 秒）：白名单缺失按 LazyMatch，黑名单该叶不命中
     pub modified_epoch: Option<i64>,
+    /// 条目访问时间（epoch 秒）：白名单缺失按 LazyMatch，黑名单该叶不命中
+    pub accessed_epoch: Option<i64>,
     pub size: Option<u64>,
     pub extension: Option<&'a str>,
 }
@@ -192,6 +196,13 @@ pub fn get_filter_field_definitions() -> Vec<FilterFieldDef> {
             enum_values: None,
         },
         FilterFieldDef {
+            name: "accessed",
+            label: "访问时间",
+            value_type: "duration_or_date",
+            operators: ops_from(CMP_OPS),
+            enum_values: None,
+        },
+        FilterFieldDef {
             name: "extension",
             label: "扩展名",
             value_type: "glob",
@@ -222,13 +233,21 @@ pub fn get_filter_field_definitions() -> Vec<FilterFieldDef> {
     ]
 }
 
+/// 求值方向：黑名单里缺少时间的 `modified` / `accessed` 叶子按不命中处理。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilterMode {
+    Include,
+    Exclude,
+}
+
 /// 评估过滤表达式的辅助函数
 fn evaluate_filter(
     expr: &FilterExpression,
     input: &FilterInput<'_>,
     now_epoch: i64,
+    mode: FilterMode,
 ) -> MatchResult {
-    expr.evaluate(input, now_epoch)
+    expr.evaluate(input, now_epoch, mode)
 }
 
 /// Individual filter condition
@@ -260,7 +279,13 @@ enum FilterCondition {
     /// Modification time
     Modified {
         operator: CompareOp,
-        value: ModifiedValue,
+        value: TimeValue,
+    },
+
+    /// Access time（语义与 `Modified` 一致，取值来自条目 atime）
+    Accessed {
+        operator: CompareOp,
+        value: TimeValue,
     },
 
     /// File size (bytes)
@@ -545,10 +570,17 @@ impl<'a> Lexer<'a> {
                         }));
                     }
                     "modified" => {
-                        let modified_value = Self::parse_modified_value(value, compare_op)?;
+                        let time_value = Self::parse_time_value("modified", value, compare_op)?;
                         return Ok(Some(FilterCondition::Modified {
                             operator: compare_op,
-                            value: modified_value,
+                            value: time_value,
+                        }));
+                    }
+                    "accessed" => {
+                        let time_value = Self::parse_time_value("accessed", value, compare_op)?;
+                        return Ok(Some(FilterCondition::Accessed {
+                            operator: compare_op,
+                            value: time_value,
                         }));
                     }
                     "size" => {
@@ -587,75 +619,55 @@ impl<'a> Lexer<'a> {
         Ok(None)
     }
 
-    /// 解析 modified 条件的值
-    fn parse_modified_value(value: &str, op: CompareOp) -> Result<ModifiedValue> {
+    /// 解析时间条件（`modified` / `accessed`）的值
+    fn parse_time_value(field: &str, value: &str, op: CompareOp) -> Result<TimeValue> {
         let trimmed = value.trim();
 
-        // 检查是否有引号包裹（绝对时间格式）
-        let unquoted = if (trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
-        {
-            &trimmed[1..trimmed.len() - 1]
-        } else {
-            trimmed
-        };
+        let unquoted = unquote(trimmed);
 
         // 带引号且含 '-' → ISO 8601 日期 "YYYY-MM-DD" 或 "YYYY-MM-DDTHH:MM:SS"
         if unquoted != trimmed && unquoted.contains('-') {
             let epoch = parse_date_to_epoch(unquoted)?;
-            return Ok(ModifiedValue::AbsoluteEpoch(epoch));
+            return Ok(TimeValue::AbsoluteEpoch(epoch));
         }
 
         // 带引号且含 'T' → ISO 8601 日期时间
         if unquoted != trimmed && unquoted.contains('T') {
             let epoch = parse_date_to_epoch(unquoted)?;
-            return Ok(ModifiedValue::AbsoluteEpoch(epoch));
+            return Ok(TimeValue::AbsoluteEpoch(epoch));
         }
 
-        // 8位及以上纯数字（≥ 10000000）→ 紧凑日期 YYYYMMDD
-        if let Ok(num) = unquoted.parse::<i64>()
-            && num >= 10_000_000
+        // 只有去掉前导零后仍有 8 位数字才按紧凑日期解析，因此 00000101 这类前导零值
+        // 仍按相对天数（101 天）处理；日期校验用原文，宽度不足即报错。
+        if unquoted.trim_start_matches('0').len() >= 8
+            && unquoted.bytes().all(|b| b.is_ascii_digit())
         {
             let epoch = parse_compact_date_to_epoch(unquoted)?;
-            return Ok(ModifiedValue::AbsoluteEpoch(epoch));
+            return Ok(TimeValue::AbsoluteEpoch(epoch));
         }
 
-        // 其它：相对天数（带 d 后缀或纯数字）
-        let days = if let Some(last_char) = unquoted.chars().last() {
-            if last_char.is_alphabetic() {
-                // 提取数字部分（如 "3d" → 3.0）
-                let num_str: String = unquoted
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit() || *c == '.')
-                    .collect();
-                num_str.parse::<f64>().map_err(|e| {
-                    StorageError::InvalidFilterExpression(format!(
-                        "Failed to parse modified value: {e}"
-                    ))
-                })?
-            } else {
-                unquoted.parse::<f64>().map_err(|e| {
-                    StorageError::InvalidFilterExpression(format!(
-                        "Failed to parse modified value: {e}"
-                    ))
-                })?
-            }
-        } else {
-            unquoted.parse::<f64>().map_err(|e| {
+        // 相对天数必须完整消费，不能把 12h、3days 等截成数字前缀。
+        let number = unquoted.strip_suffix('d').unwrap_or(unquoted);
+        let days = number
+            .parse::<f64>()
+            .ok()
+            .filter(|days| {
+                days.is_finite() && number.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            })
+            .ok_or_else(|| {
                 StorageError::InvalidFilterExpression(format!(
-                    "Failed to parse modified value: {e}"
+                    "Failed to parse {field} value: expected days (e.g. 7d or 0.5)"
                 ))
-            })?
-        };
+            })?;
 
-        // 相对天数不支持 == 操作符
-        if op == CompareOp::Eq {
-            return Err(StorageError::InvalidFilterExpression(
-                "Relative days modified condition does not support '==' operator".to_string(),
-            ));
+        if matches!(op, CompareOp::Eq | CompareOp::Ne) {
+            let symbol = if op == CompareOp::Eq { "==" } else { "!=" };
+            return Err(StorageError::InvalidFilterExpression(format!(
+                "Relative days {field} condition does not support '{symbol}' operator"
+            )));
         }
 
-        Ok(ModifiedValue::RelativeDays(days))
+        Ok(TimeValue::RelativeDays(days))
     }
 
     /// Extract quoted string value from expression
@@ -684,75 +696,52 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// 解析 "YYYY-MM-DD" 或 "YYYY-MM-DDTHH:MM:SS" 格式日期为 epoch seconds
-fn parse_date_to_epoch(s: &str) -> Result<i64> {
-    // 分离日期和时间部分
-    let (date_part, time_part) = if let Some(t_pos) = s.find('T') {
-        (&s[..t_pos], Some(&s[t_pos + 1..]))
-    } else {
-        (s, None)
-    };
-
-    let date_parts: Vec<&str> = date_part.split('-').collect();
-    if date_parts.len() != 3 {
-        return Err(StorageError::InvalidFilterExpression(format!(
-            "Invalid date format '{s}', expected YYYY-MM-DD",
-        )));
-    }
-
-    let year: i64 = date_parts[0].parse().map_err(|_| {
-        StorageError::InvalidFilterExpression(format!("Invalid year in date '{s}'"))
-    })?;
-    let month: i64 = date_parts[1].parse().map_err(|_| {
-        StorageError::InvalidFilterExpression(format!("Invalid month in date '{s}'"))
-    })?;
-    let day: i64 = date_parts[2]
-        .parse()
-        .map_err(|_| StorageError::InvalidFilterExpression(format!("Invalid day in date '{s}'")))?;
-
-    let (hour, minute, second) = if let Some(tp) = time_part {
-        let time_parts: Vec<&str> = tp.split(':').collect();
-        if time_parts.len() != 3 {
-            return Err(StorageError::InvalidFilterExpression(format!(
-                "Invalid time format in '{s}', expected HH:MM:SS"
-            )));
+/// 去掉一对成对的引号；孤立的一个引号不是一对，原样保留，避免切片区间倒置。
+fn unquote(value: &str) -> &str {
+    for quote in ['"', '\''] {
+        if let Some(inner) = value
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+        {
+            return inner;
         }
-        let h: i64 = time_parts[0].parse().map_err(|_| {
-            StorageError::InvalidFilterExpression(format!("Invalid hour in date '{s}'"))
-        })?;
-        let m: i64 = time_parts[1].parse().map_err(|_| {
-            StorageError::InvalidFilterExpression(format!("Invalid minute in date '{s}'"))
-        })?;
-        let sec: i64 = time_parts[2].parse().map_err(|_| {
-            StorageError::InvalidFilterExpression(format!("Invalid second in date '{s}'"))
-        })?;
-        (h, m, sec)
-    } else {
-        (0, 0, 0)
-    };
+    }
+    value
+}
 
-    Ok(date_to_epoch(year, month, day, hour, minute, second))
+/// 解析 "YYYY-MM-DD" 或 "YYYY-MM-DDTHH:MM:SS" 格式日期为 epoch seconds（UTC）
+fn parse_date_to_epoch(s: &str) -> Result<i64> {
+    let invalid = || StorageError::InvalidFilterExpression(format!("Invalid date or time '{s}'"));
+    let (date, time) = s.split_once('T').unwrap_or((s, "00:00:00"));
+    if !matches_date_shape(date, b"dddd-dd-dd") || !matches_date_shape(time, b"dd:dd:dd") {
+        return Err(invalid());
+    }
+    let date = NaiveDate::parse_from_str(date, "%Y-%m-%d").map_err(|_| invalid())?;
+    // chrono 允许闰秒，过滤 DSL 的秒数限定为 00..59。
+    if time.ends_with(":60") {
+        return Err(invalid());
+    }
+    let time = NaiveTime::parse_from_str(time, "%H:%M:%S").map_err(|_| invalid())?;
+    Ok(date.and_time(time).and_utc().timestamp())
+}
+
+/// chrono 允许省略前导零，DSL 仅接受固定宽度的 ASCII 数字。
+fn matches_date_shape(s: &str, shape: &[u8]) -> bool {
+    s.len() == shape.len()
+        && s.bytes().zip(shape).all(|(b, &expected)| match expected {
+            b'd' => b.is_ascii_digit(),
+            _ => b == expected,
+        })
 }
 
 /// 解析 "YYYYMMDD" 格式紧凑日期为 epoch seconds
 fn parse_compact_date_to_epoch(s: &str) -> Result<i64> {
-    if s.len() < 8 {
-        return Err(StorageError::InvalidFilterExpression(format!(
-            "Invalid compact date format '{s}', expected YYYYMMDD"
-        )));
+    let invalid = || StorageError::InvalidFilterExpression(format!("Invalid compact date '{s}'"));
+    if !matches_date_shape(s, b"dddddddd") {
+        return Err(invalid());
     }
-
-    let year: i64 = s[..4].parse().map_err(|_| {
-        StorageError::InvalidFilterExpression(format!("Invalid year in compact date '{s}'"))
-    })?;
-    let month: i64 = s[4..6].parse().map_err(|_| {
-        StorageError::InvalidFilterExpression(format!("Invalid month in compact date '{s}'"))
-    })?;
-    let day: i64 = s[6..8].parse().map_err(|_| {
-        StorageError::InvalidFilterExpression(format!("Invalid day in compact date '{s}'"))
-    })?;
-
-    Ok(date_to_epoch(year, month, day, 0, 0, 0))
+    let date = NaiveDate::parse_from_str(s, "%Y%m%d").map_err(|_| invalid())?;
+    Ok(date.and_time(NaiveTime::MIN).and_utc().timestamp())
 }
 
 /// 将年月日时分秒转换为 Unix epoch seconds（UTC）
@@ -859,13 +848,7 @@ fn parse_dir_date_value(value: &str) -> Result<i64> {
     let trimmed = value.trim();
 
     // 去引号
-    let unquoted = if (trimmed.starts_with('"') && trimmed.ends_with('"'))
-        || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
-    {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    };
+    let unquoted = unquote(trimmed);
 
     // 含 '-' → YYYY-MM-DD
     if unquoted.contains('-') {
@@ -1027,6 +1010,8 @@ pub struct FilterExpression {
 pub struct ReferencedFields {
     /// 出现了 `modified` 条件。
     pub modified: bool,
+    /// 出现了 `accessed` 条件。
+    pub accessed: bool,
     /// 出现了 `size` 条件。
     pub size: bool,
 }
@@ -1054,19 +1039,20 @@ impl FilterExpression {
     }
 
     /// 评估过滤表达式对文件的匹配情况
-    fn evaluate(&self, input: &FilterInput<'_>, now_epoch: i64) -> MatchResult {
+    fn evaluate(&self, input: &FilterInput<'_>, now_epoch: i64, mode: FilterMode) -> MatchResult {
         trace!(
-            "[FilterExpression::evaluate] evaluating filter expression: {:?}, file_name: {:?}, file_path: {:?}, file_type: {:?}, modified_epoch: {:?}, size: {:?}, extension: {:?}",
+            "[FilterExpression::evaluate] evaluating filter expression: {:?}, file_name: {:?}, file_path: {:?}, file_type: {:?}, modified_epoch: {:?}, accessed_epoch: {:?}, size: {:?}, extension: {:?}",
             self.root,
             input.file_name,
             input.file_path,
             input.file_type,
             input.modified_epoch,
+            input.accessed_epoch,
             input.size,
             input.extension
         );
 
-        let result = Self::evaluate_recursive(&self.root, input, now_epoch);
+        let result = Self::evaluate_recursive(&self.root, input, now_epoch, mode);
 
         trace!(
             "[FilterExpression::evaluate] evaluated filter expression result: {:?}",
@@ -1080,13 +1066,21 @@ impl FilterExpression {
         ast_node: &FilterASTNode,
         input: &FilterInput<'_>,
         now_epoch: i64,
+        mode: FilterMode,
     ) -> MatchResult {
         match ast_node {
+            // 时间字段缺值不能证明排除。在叶子处处理，避免 AND 吞掉 LazyMatch，
+            // 同时允许 OR 的独立分支正常命中。
+            FilterASTNode::Condition(condition)
+                if mode == FilterMode::Exclude && Self::time_value_missing(condition, input) =>
+            {
+                MatchResult::MisMatch(MisMatchAddon::Other)
+            }
             FilterASTNode::Condition(condition) => {
                 Self::evaluate_condition(condition, input, now_epoch)
             }
             FilterASTNode::And(left, right) => {
-                let left_result = Self::evaluate_recursive(left, input, now_epoch);
+                let left_result = Self::evaluate_recursive(left, input, now_epoch, mode);
 
                 // 短路求值：左侧 MisMatch 时直接返回
                 if let MatchResult::MisMatch(_) = &left_result {
@@ -1097,7 +1091,7 @@ impl FilterExpression {
                     return left_result;
                 }
 
-                let right_result = Self::evaluate_recursive(right, input, now_epoch);
+                let right_result = Self::evaluate_recursive(right, input, now_epoch, mode);
 
                 trace!(
                     "\n[FilterExpression::evaluate_recursive] and(left: {:?} => {:?}, right: {:?} => {:?}) => {:?}",
@@ -1111,7 +1105,7 @@ impl FilterExpression {
                 left_result & right_result
             }
             FilterASTNode::Or(left, right) => {
-                let left_result = Self::evaluate_recursive(left, input, now_epoch);
+                let left_result = Self::evaluate_recursive(left, input, now_epoch, mode);
 
                 // 短路求值：左侧 Match 时直接返回
                 if let MatchResult::Match(_) = &left_result {
@@ -1122,7 +1116,7 @@ impl FilterExpression {
                     return left_result;
                 }
 
-                let right_result = Self::evaluate_recursive(right, input, now_epoch);
+                let right_result = Self::evaluate_recursive(right, input, now_epoch, mode);
 
                 trace!(
                     "\n[FilterExpression::evaluate_recursive] or(left: {:?} => {:?}, right: {:?} => {:?}) => {:?}",
@@ -1138,6 +1132,15 @@ impl FilterExpression {
         }
     }
 
+    /// 时间条件缺少取值：黑名单不能据此证明排除，白名单仍按 `LazyMatch` 放行。
+    fn time_value_missing(condition: &FilterCondition, input: &FilterInput<'_>) -> bool {
+        match condition {
+            FilterCondition::Modified { .. } => input.modified_epoch.is_none(),
+            FilterCondition::Accessed { .. } => input.accessed_epoch.is_none(),
+            _ => false,
+        }
+    }
+
     /// 评估单个过滤条件对文件的匹配情况
     fn evaluate_condition(
         condition: &FilterCondition,
@@ -1149,6 +1152,7 @@ impl FilterExpression {
             file_path,
             file_type,
             modified_epoch,
+            accessed_epoch,
             size,
             extension,
         } = *input;
@@ -1210,7 +1214,10 @@ impl FilterExpression {
                 })
             }
             FilterCondition::Modified { operator, value } => {
-                Self::evaluate_modified(*operator, value, modified_epoch, now_epoch)
+                Self::evaluate_time_condition(*operator, value, modified_epoch, now_epoch)
+            }
+            FilterCondition::Accessed { operator, value } => {
+                Self::evaluate_time_condition(*operator, value, accessed_epoch, now_epoch)
             }
             FilterCondition::Size { operator, value } => {
                 size.map_or(MatchResult::LazyMatch, |size| {
@@ -1240,14 +1247,14 @@ impl FilterExpression {
         }
     }
 
-    fn evaluate_modified(
+    fn evaluate_time_condition(
         operator: CompareOp,
-        value: &ModifiedValue,
-        modified_epoch: Option<i64>,
+        value: &TimeValue,
+        file_epoch: Option<i64>,
         now_epoch: i64,
     ) -> MatchResult {
-        modified_epoch.map_or(MatchResult::LazyMatch, |file_epoch| match value {
-            ModifiedValue::RelativeDays(days) => {
+        file_epoch.map_or(MatchResult::LazyMatch, |file_epoch| match value {
+            TimeValue::RelativeDays(days) => {
                 let fallback = if now_epoch >= file_epoch {
                     f64::MAX
                 } else {
@@ -1263,9 +1270,9 @@ impl FilterExpression {
                     CompareOp::Eq | CompareOp::Ne => false,
                 })
             }
-            ModifiedValue::AbsoluteEpoch(timestamp) => MatchResult::from_bool(match operator {
-                CompareOp::Eq => file_epoch / 86_400 == timestamp / 86_400,
-                CompareOp::Ne => file_epoch / 86_400 != timestamp / 86_400,
+            TimeValue::AbsoluteEpoch(timestamp) => MatchResult::from_bool(match operator {
+                CompareOp::Eq => file_epoch.div_euclid(86_400) == timestamp.div_euclid(86_400),
+                CompareOp::Ne => file_epoch.div_euclid(86_400) != timestamp.div_euclid(86_400),
                 CompareOp::Lt => file_epoch < *timestamp,
                 CompareOp::Gt => file_epoch > *timestamp,
                 CompareOp::Le => file_epoch <= *timestamp,
@@ -1316,6 +1323,7 @@ impl FilterExpression {
     fn collect_referenced_fields(node: &FilterASTNode, fields: &mut ReferencedFields) {
         match node {
             FilterASTNode::Condition(FilterCondition::Modified { .. }) => fields.modified = true,
+            FilterASTNode::Condition(FilterCondition::Accessed { .. }) => fields.accessed = true,
             FilterASTNode::Condition(FilterCondition::Size { .. }) => fields.size = true,
             FilterASTNode::Condition(_) => {}
             FilterASTNode::And(left, right) | FilterASTNode::Or(left, right) => {
@@ -1628,6 +1636,9 @@ fn match_path_with_pattern(
 
 #[cfg(test)]
 mod tests {
+    #[path = "accessed_tests.rs"]
+    mod accessed_tests;
+
     use super::*;
     use crate::AssertTestValue;
 
@@ -1652,10 +1663,12 @@ mod tests {
                 file_path,
                 file_type,
                 modified_epoch,
+                accessed_epoch: None,
                 size,
                 extension,
             },
             now_epoch,
+            FilterMode::Include,
         )
     }
 
@@ -1669,10 +1682,12 @@ mod tests {
                     file_path: $path,
                     file_type: $kind,
                     modified_epoch: $modified,
+                    accessed_epoch: None,
                     size: $size,
                     extension: $extension,
                 },
                 $now,
+                FilterMode::Include,
             )
         }};
     }
@@ -1693,6 +1708,7 @@ mod tests {
                     file_path: $path,
                     file_type: $kind,
                     modified_epoch: $modified,
+                    accessed_epoch: None,
                     size: $size,
                     extension: $extension,
                 },
@@ -1719,6 +1735,7 @@ mod tests {
             parse("modified < 7d").referenced_fields(),
             ReferencedFields {
                 modified: true,
+                accessed: false,
                 size: false
             }
         );
@@ -1726,6 +1743,7 @@ mod tests {
             parse("size > 100").referenced_fields(),
             ReferencedFields {
                 modified: false,
+                accessed: false,
                 size: true
             }
         );
@@ -1733,6 +1751,7 @@ mod tests {
             parse("(name == \"*.rs\" or (size > 100 and modified < 7d))").referenced_fields(),
             ReferencedFields {
                 modified: true,
+                accessed: false,
                 size: true
             }
         );
@@ -1774,14 +1793,17 @@ mod tests {
     }
 
     #[test]
-    fn test_should_skip_lazy_absorbed_prunes_exclude() {
-        // `Match(Path) & Lazy = Match(Path)`：缺 modified 时会误剪枝；老目录 (不满足
-        // `modified < 30d`) 有 modified 时保留。
-        let old = crate::time_util::now_secs() - 60 * 86_400;
+    fn test_should_skip_missing_modified_never_proves_exclusion() {
+        // 缺 modified 不构成排除证据：`Match(Path) & Lazy` 不再把目录判为排除；
+        // 只有拿到 modified 且确实满足条件时才排除并剪枝。
+        let exclude = "path == \"logs/**\" and modified < 30d";
+        let now = crate::time_util::now_secs();
+        let old = now - 60 * 86_400;
+        let recent = now - 86_400;
         assert_eq!(
             skip!(
                 None::<&str>,
-                Some("path == \"logs/**\" and modified < 30d"),
+                Some(exclude),
                 Some("2024"),
                 Some("logs/2024"),
                 Some("dir"),
@@ -1789,12 +1811,12 @@ mod tests {
                 None,
                 Some("")
             ),
-            (true, false, false)
+            (false, true, true)
         );
         assert_eq!(
             skip!(
                 None::<&str>,
-                Some("path == \"logs/**\" and modified < 30d"),
+                Some(exclude),
                 Some("2024"),
                 Some("logs/2024"),
                 Some("dir"),
@@ -1803,6 +1825,19 @@ mod tests {
                 Some("")
             ),
             (false, true, true)
+        );
+        assert_eq!(
+            skip!(
+                None::<&str>,
+                Some(exclude),
+                Some("2024"),
+                Some("logs/2024"),
+                Some("dir"),
+                Some(recent),
+                None,
+                Some("")
+            ),
+            (true, false, false)
         );
     }
 
@@ -2633,6 +2668,28 @@ mod tests {
     fn test_parse_modified_compact_date() {
         let expr = FilterExpression::parse("modified > 20250115");
         assert!(expr.is_ok(), "Should parse compact date YYYYMMDD");
+    }
+
+    #[test]
+    fn test_parse_modified_rejects_truncated_units_and_loose_dates() {
+        // 单位必须完整消费，日期必须固定宽度，紧凑日期必须正好 8 位；这些曾在旧实现里被截断接受。
+        for expression in [
+            "modified > 12h",
+            "modified > 3days",
+            "modified > 1e3",
+            "modified > \"2024-1-1\"",
+            "modified > \"2024-01-01T8:00:00\"",
+            "modified > 202401011",
+            "modified > 020250101",
+        ] {
+            assert!(
+                FilterExpression::parse(expression).is_err(),
+                "Should reject {expression}"
+            );
+        }
+        // 前导零数值仍是相对天数，不是被截断的日期。
+        let leading_zero = FilterExpression::parse("modified > 00000101").assert_value("parse");
+        assert!(leading_zero.has_relative_time_condition());
     }
 
     #[test]
@@ -4857,6 +4914,20 @@ mod tests {
         assert!(expr.is_err(), "Should fail for invalid dir_date value");
     }
 
+    /// 单个引号不是一对：解析必须报错而不是对 `[1..len-1]` 取到倒置区间。
+    #[test]
+    fn test_lone_quotes_are_rejected_without_panicking() {
+        for expr in [
+            "modified > '\"'",
+            "modified > \"'\"",
+            "accessed < \"'\"",
+            "dir_date == '''",
+            "dir_date == '\"'",
+        ] {
+            assert!(FilterExpression::parse(expr).is_err(), "{expr}");
+        }
+    }
+
     // --- evaluate dir_date condition tests ---
 
     #[test]
@@ -5168,6 +5239,7 @@ mod tests {
             "name",
             "size",
             "modified",
+            "accessed",
             "extension",
             "path",
             "type",

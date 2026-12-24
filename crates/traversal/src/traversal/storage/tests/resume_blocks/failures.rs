@@ -114,6 +114,7 @@ impl Metadata for Faults {
                     value: TimestampMetadata {
                         accessed: None,
                         modified: None,
+                        changed: None,
                         created: None,
                     },
                     provenance: MetadataProvenance::Inline,

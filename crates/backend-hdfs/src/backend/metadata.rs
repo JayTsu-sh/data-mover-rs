@@ -8,7 +8,7 @@ use crate::model::{
     FailureClass, MetadataCapabilities, MetadataFamily as F, MetadataObservation,
     MetadataObservations, MetadataProvenance, ObservationMode, ObservationPlan,
     ObservationSupport as S, Operation, SourceVersion, StoragePath, StorageTimestamp,
-    TimePrecision, TimestampMetadata, Transience,
+    TimePrecision, TimestampField as T, TimestampMetadata, Transience,
 };
 use crate::storage::{Metadata, MetadataMutation, StorageRoleFailure};
 
@@ -35,6 +35,8 @@ impl Metadata for HdfsMetadata {
             .with(F::Tags, S::NotApplicable)
             .with(F::OwnershipMode, S::Unsupported)
             .with(F::Timestamps, S::Supported)
+            // HDFS 只报告 mtime 与 atime：`created` 永远为空，不能继承族级 Supported。
+            .with_timestamp_field(T::Created, S::NotApplicable)
     }
 
     async fn permissions(
@@ -140,6 +142,7 @@ pub(super) fn timestamps(atime: i64, mtime: i64) -> TimestampMetadata {
     TimestampMetadata {
         accessed: StorageTimestamp::new(i128::from(atime), TimePrecision::Milliseconds).ok(),
         modified: StorageTimestamp::new(i128::from(mtime), TimePrecision::Milliseconds).ok(),
+        changed: None,
         created: None,
     }
 }

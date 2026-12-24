@@ -62,6 +62,7 @@ pub(super) fn record_inline(
             value: TimestampMetadata {
                 accessed: None,
                 modified: Some(modified),
+                changed: None,
                 created: None,
             },
             provenance: MetadataProvenance::Inline,

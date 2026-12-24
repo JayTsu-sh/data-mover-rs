@@ -125,6 +125,7 @@ impl CifsNamespace {
                 .with_inline_timestamps(TimestampMetadata {
                     accessed: timestamp(inline.accessed),
                     modified: timestamp(inline.modified),
+                    changed: None,
                     created: timestamp(inline.created),
                 });
         Ok(match inline.readonly {

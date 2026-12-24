@@ -219,6 +219,7 @@ fn preserve_record_timestamp(
             value: TimestampMetadata {
                 accessed: None,
                 modified: Some(modified),
+                changed: None,
                 created: None,
             },
             provenance: MetadataProvenance::Inline,

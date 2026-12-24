@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use filetime::{FileTime, set_file_mtime};
+use filetime::{FileTime, set_file_atime, set_file_mtime};
 
 use crate::filter::parse_filter_expression;
 use crate::model::{
@@ -196,6 +196,27 @@ async fn modified_conditions_are_applied_to_each_descendant() -> io::Result<()> 
     set_file_mtime(root.path().join("k"), old)?;
     for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
         let request = request(order, "path == k and modified > 7d", None).observation_plan(
+            ObservationPlan::default().with_timestamps(ObservationMode::InlineOnly),
+        );
+        let scan = scan(root.path(), request).await?;
+        assert_completed(&scan);
+        assert_eq!(scan.paths, ["k", "k/old"], "{order:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn accessed_conditions_select_real_files_by_access_time() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::create_dir(root.path().join("k"))?;
+    std::fs::write(root.path().join("k/old"), b"old")?;
+    std::fs::write(root.path().join("k/new"), b"new")?;
+    let old = FileTime::from_unix_time(now_secs() - 30 * 86_400, 0);
+    set_file_atime(root.path().join("k/old"), old)?;
+    // `type == dir` keeps `k` admitted regardless of its own atime: listing it may refresh the
+    // directory's access time between the two runs, and this test is about its children.
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        let request = request(order, "accessed > 7d or type == dir", None).observation_plan(
             ObservationPlan::default().with_timestamps(ObservationMode::InlineOnly),
         );
         let scan = scan(root.path(), request).await?;

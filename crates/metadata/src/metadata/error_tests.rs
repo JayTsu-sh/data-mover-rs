@@ -142,6 +142,7 @@ fn nothing_to_lose_is_not_applicable_under_any_policy() {
         value(TimestampMetadata {
             accessed: None,
             modified: None,
+            changed: None,
             created: None,
         }),
     )

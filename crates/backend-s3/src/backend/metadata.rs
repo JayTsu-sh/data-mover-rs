@@ -7,7 +7,7 @@ use crate::model::{
     BackendIdentity, FailureClass, MetadataCapabilities, MetadataFamily as F, MetadataObservation,
     MetadataObservations, MetadataProvenance, ObjectTag, ObservationMode, ObservationPlan,
     ObservationSupport as S, Operation, SourceIdentity, SourceVersion, StoragePath,
-    TimestampMetadata, Transience,
+    TimestampField as T, TimestampMetadata, Transience,
 };
 use crate::storage::{CopiedMetadataObservation, Metadata, MetadataMutation, StorageRoleFailure};
 
@@ -74,6 +74,7 @@ fn timestamps(
             value: TimestampMetadata {
                 accessed: None,
                 modified: facts.last_modified,
+                changed: None,
                 created: None,
             },
             provenance: MetadataProvenance::AdditionalCall,
@@ -255,6 +256,10 @@ impl<P: S3Protocol + 'static> Metadata for S3Metadata<P> {
             )
             .with(F::OwnershipMode, S::NotApplicable)
             .with(F::Timestamps, S::Supported)
+            // 对象没有访问时间：`accessed` 条件在 S3 上永远拿不到值。
+            .with_timestamp_field(T::Accessed, S::NotApplicable)
+            // 对象也没有创建时间：`Last-Modified` 只是最后一次写入。
+            .with_timestamp_field(T::Created, S::NotApplicable)
     }
 
     /// Every copy from S3 carries the object's `Last-Modified` as the file's mtime; owner and mode

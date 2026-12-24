@@ -613,6 +613,7 @@ mod tests {
                         1_000_000_000,
                         crate::model::TimePrecision::Nanoseconds,
                     )?),
+                    changed: None,
                     created: None,
                 },
                 provenance: crate::model::MetadataProvenance::Inline,

@@ -669,6 +669,7 @@ async fn root_metadata_uses_the_existing_capability_and_preserves_children() -> 
         MetadataMutation::Timestamps(TimestampMetadata {
             accessed: None,
             modified: Some(stamp),
+            changed: None,
             created: None,
         }),
         CancellationToken::new(),

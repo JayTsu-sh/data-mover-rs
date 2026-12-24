@@ -65,6 +65,7 @@ fn fixture(failure: StorageRoleFailure) -> TestResult<(Storage, SourceDescriptor
             3_000_000_000,
             TimePrecision::Seconds,
         )?),
+        changed: None,
         created: None,
     });
     descriptor.inline_ownership = Some(InlineOwnership::Known(OwnershipMode {

@@ -364,6 +364,7 @@ fn compile_ownership(
 const NO_TIMES: TimestampMetadata = TimestampMetadata {
     accessed: None,
     modified: None,
+    changed: None,
     created: None,
 };
 
@@ -442,6 +443,7 @@ fn compile_timestamps(
             SemanticLoss::ModifiedTimestampDropped,
             &mut losses,
         ),
+        changed: None,
         created: map_timestamp(
             value.created,
             target.created,

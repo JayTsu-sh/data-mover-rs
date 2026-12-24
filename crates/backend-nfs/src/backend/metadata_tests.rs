@@ -38,6 +38,26 @@ fn xattr_removal_adapter(supported: bool) -> (NfsMetadataAdapter, Arc<Cancelling
     )
 }
 
+/// NFS 没有出生时间：ctime 只作为变更证据（`changed`），`created` 必须声明为不适用。
+#[test]
+fn capabilities_declare_no_creation_time() {
+    use crate::model::{ObservationSupport, TimestampField};
+    use crate::storage::Metadata as _;
+
+    let (adapter, _) = xattr_removal_adapter(true);
+    let capabilities = adapter.observation_capabilities();
+    assert_eq!(
+        capabilities.timestamp_field_support(TimestampField::Created),
+        ObservationSupport::NotApplicable
+    );
+    for field in [TimestampField::Accessed, TimestampField::Modified] {
+        assert_eq!(
+            capabilities.timestamp_field_support(field),
+            ObservationSupport::Supported
+        );
+    }
+}
+
 #[tokio::test]
 async fn remove_xattr_preserves_protocol_success_and_refusal_classes() {
     let (adapter, protocol) = xattr_removal_adapter(true);
@@ -557,7 +577,8 @@ async fn listed_like_stat(
     .with_inline_timestamps(TimestampMetadata {
         accessed: attrs.atime.and_then(timestamp),
         modified: attrs.mtime.and_then(timestamp),
-        created: attrs.ctime.and_then(timestamp),
+        changed: attrs.ctime.and_then(timestamp),
+        created: None,
     });
     listed.inline_ownership = Some(inline_ownership(
         attrs.uid,
@@ -577,6 +598,7 @@ fn missing_facts(mode: ObservationMode) -> MetadataObservations {
         TimestampMetadata {
             accessed: None,
             modified: None,
+            changed: None,
             created: None,
         },
         (

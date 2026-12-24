@@ -13,11 +13,13 @@
 //! | `continue_scan` | `descend` (only meaningful for directories) |
 //! | `check_children` | `filter_children` (transitive: once `false`, the subtree is admitted unfiltered) |
 //!
-//! Expressions referencing `modified` declare a timestamp dependency. The caller explicitly
+//! Expressions referencing `modified` or `accessed` declare a timestamp dependency. The caller explicitly
 //! enables timestamps in its observation plan: `InlineOnly` uses listed times, while modes
 //! allowing additional calls can fill missing times. A decision waits for the observation to
-//! settle, not for a timestamp to exist. A final missing time retains the DSL's `LazyMatch`
-//! semantics; an observation still pending must never be mistaken for a final missing value.
+//! settle, not for a timestamp to exist. A final missing time keeps the DSL's permissive
+//! direction: a match expression treats it as `LazyMatch`, while an exclude expression cannot
+//! use it as exclusion evidence. An observation still pending must never be mistaken for a
+//! final missing value.
 
 use crate::filter::{FilterExpression, FilterInput, parse_filter_expression, should_skip};
 use crate::model::{EntryKind, MetadataFamily, MetadataRequirements};
@@ -49,13 +51,24 @@ pub struct DslTraversalFilter {
 /// 此指纹不包含时钟；固定时钟模式的 checkpoint 在此基础上另绑定本轮时间。
 /// 实时模式继续在每次决策时读取时钟。
 ///
-/// Version 2 gates unfiltered subtree admission. Old checkpoints may contain unsafe
-/// `filter_children = false` frontiers and must be refused even when their expressions are identical.
+/// Version 3 covers the time-value semantics (`accessed`, relative-day/date parsing) and the
+/// subtree admission gate from version 2. Old checkpoints may contain unsafe
+/// `filter_children = false` frontiers or decisions produced by the previous evaluation
+/// semantics and must be refused even when their expressions are identical.
+///
+/// A traversal without either expression decides the same under both versions, so it keeps
+/// the version 2 key: an unfiltered copy that could resume before still resumes instead of
+/// rescanning everything.
 fn selection_key(
     match_expressions: Option<&FilterExpression>,
     exclude_expressions: Option<&FilterExpression>,
 ) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new_derive_key("data-mover DSL traversal filter v2");
+    let version = if match_expressions.is_none() && exclude_expressions.is_none() {
+        "data-mover DSL traversal filter v2"
+    } else {
+        "data-mover DSL traversal filter v3"
+    };
+    let mut hasher = blake3::Hasher::new_derive_key(version);
     hasher.update(format!("{match_expressions:?}").as_bytes());
     hasher.update(&[0]);
     hasher.update(format!("{exclude_expressions:?}").as_bytes());
@@ -69,11 +82,14 @@ impl DslTraversalFilter {
         match_expressions: Option<FilterExpression>,
         exclude_expressions: Option<FilterExpression>,
     ) -> Self {
-        let needs_modified = [&match_expressions, &exclude_expressions]
+        let needs_timestamps = [&match_expressions, &exclude_expressions]
             .into_iter()
             .flatten()
-            .any(|expression| expression.referenced_fields().modified);
-        let requirements = if needs_modified {
+            .any(|expression| {
+                let fields = expression.referenced_fields();
+                fields.modified || fields.accessed
+            });
+        let requirements = if needs_timestamps {
             MetadataRequirements::NONE.with(MetadataFamily::Timestamps)
         } else {
             MetadataRequirements::NONE
@@ -158,6 +174,12 @@ fn filter_input<'a>(candidate: &TraversalCandidate<'a>) -> FilterInput<'a> {
         modified_epoch: candidate
             .modified
             .map(|value| unix_nanos_to_secs(value.unix_nanos())),
+        accessed_epoch: candidate
+            .metadata
+            .timestamps()
+            .value()
+            .and_then(|timestamps| timestamps.accessed)
+            .map(|value| unix_nanos_to_secs(value.unix_nanos())),
         // Directories carried `end_of_file = 0` on every legacy backend; keep that so a
         // `size` condition never turns into a permissive `LazyMatch` for them.
         size: if is_directory {
@@ -240,6 +262,76 @@ mod tests {
     ) -> DslTraversalFilter {
         DslTraversalFilter::parse(match_expression, exclude_expression)
             .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    #[test]
+    fn accessed_filter_uses_observed_timestamps_and_declares_dependency() {
+        use crate::model::{
+            MetadataObservation, MetadataObservations, MetadataProvenance, StorageTimestamp,
+            TimePrecision, TimestampMetadata,
+        };
+
+        let include = filter(Some("accessed < 7d"), None);
+        let exclude = filter(None, Some("accessed > 7d"));
+        assert!(
+            include
+                .required_metadata()
+                .contains(MetadataFamily::Timestamps)
+        );
+        assert!(
+            exclude
+                .required_metadata()
+                .contains(MetadataFamily::Timestamps)
+        );
+
+        let now = crate::time_util::now_secs();
+        let observed_at = |accessed: Option<i64>| {
+            MetadataObservations::new(
+                MetadataObservation::NotRequested,
+                MetadataObservation::NotRequested,
+                MetadataObservation::NotRequested,
+                MetadataObservation::NotRequested,
+                MetadataObservation::Value {
+                    value: TimestampMetadata {
+                        accessed: accessed.map(|epoch| {
+                            StorageTimestamp::new(
+                                i128::from(epoch) * 1_000_000_000,
+                                TimePrecision::Seconds,
+                            )
+                            .unwrap_or_else(|error| panic!("{error}"))
+                        }),
+                        modified: None,
+                        changed: None,
+                        created: None,
+                    },
+                    provenance: MetadataProvenance::AdditionalCall,
+                },
+            )
+            .unwrap_or_else(|error| panic!("{error}"))
+        };
+
+        let decision = |f: &DslTraversalFilter, metadata: &MetadataObservations| {
+            let candidate = TraversalCandidate {
+                path: "a.txt",
+                name: "a.txt",
+                kind: EntryKind::File,
+                size: Some(1),
+                modified: None,
+                metadata,
+            };
+            let decision = f.decide(&candidate);
+            (decision.emit, decision.descend, decision.filter_children)
+        };
+
+        let recent = observed_at(Some(now - 3600));
+        let old = observed_at(Some(now - 8 * 86_400));
+        let missing = observed_at(None);
+        assert_eq!(decision(&include, &recent), (true, false, true));
+        assert_eq!(decision(&include, &old), (false, false, true));
+        assert_eq!(decision(&include, &missing), (true, false, true));
+        assert_eq!(decision(&exclude, &recent), (true, false, true));
+        assert_eq!(decision(&exclude, &old), (false, false, true));
+        assert_eq!(decision(&exclude, &missing), (true, false, true));
     }
 
     #[test]

@@ -672,11 +672,28 @@ pub(super) fn timestamp_metadata(metadata: &Metadata) -> TimestampMetadata {
             .modified()
             .ok()
             .and_then(|value| system_time_to_timestamp(value.into_std())),
+        changed: changed_time(metadata),
         created: metadata
             .created()
             .ok()
             .and_then(|value| system_time_to_timestamp(value.into_std())),
     }
+}
+
+/// POSIX change time. It is change evidence (`ctime`), never a birth time, and only unix
+/// exposes it here.
+#[cfg(unix)]
+fn changed_time(metadata: &Metadata) -> Option<StorageTimestamp> {
+    use cap_std::fs::MetadataExt as _;
+    let nanos = i128::from(metadata.ctime())
+        .checked_mul(1_000_000_000)?
+        .checked_add(i128::from(metadata.ctime_nsec()))?;
+    StorageTimestamp::new(nanos, TimePrecision::Nanoseconds).ok()
+}
+
+#[cfg(not(unix))]
+const fn changed_time(_metadata: &Metadata) -> Option<StorageTimestamp> {
+    None
 }
 
 fn inline_value<T>(mode: ObservationMode, value: T) -> MetadataObservation<T> {

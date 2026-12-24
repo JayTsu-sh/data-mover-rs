@@ -241,6 +241,7 @@ async fn bound_directory_metadata_updates_mode_and_time() -> io::Result<()> {
                 MetadataMutation::Timestamps(TimestampMetadata {
                     accessed: None,
                     modified: Some(stamp),
+                    changed: None,
                     created: None,
                 }),
             ],
@@ -337,6 +338,7 @@ async fn bound_directory_metadata_refuses_replacement_and_symlink() -> io::Resul
         MetadataMutation::Timestamps(TimestampMetadata {
             accessed: None,
             modified: Some(attempted_time),
+            changed: None,
             created: None,
         }),
     ];
@@ -470,6 +472,7 @@ async fn bound_link_updates_only_the_observed_symlink() -> Result<(), Box<dyn st
             MetadataMutation::Timestamps(TimestampMetadata {
                 accessed: None,
                 modified: system_time_to_timestamp(modified),
+                changed: None,
                 created: None,
             }),
         ];

@@ -25,6 +25,7 @@ fn times() -> TimestampMetadata {
             StorageTimestamp::new(42, TimePrecision::Nanoseconds)
                 .unwrap_or_else(|error| panic!("{error}")),
         ),
+        changed: None,
         created: None,
     }
 }

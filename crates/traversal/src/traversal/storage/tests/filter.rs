@@ -89,6 +89,7 @@ impl Metadata for CountingMetadata {
                         )
                         .unwrap_or_else(|error| panic!("{error}")),
                     ),
+                    changed: None,
                     created: None,
                 },
                 provenance: MetadataProvenance::AdditionalCall,
@@ -310,6 +311,7 @@ async fn inline_timestamps_replace_the_metadata_round_trip() {
                     descriptor("with", EntryKind::File).with_inline_timestamps(TimestampMetadata {
                         accessed: None,
                         modified: Some(stamp),
+                        changed: None,
                         created: None,
                     }),
                     descriptor("without", EntryKind::File),

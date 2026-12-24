@@ -70,6 +70,7 @@ async fn metadata_flush_obeys_publication_policy_and_closes_on_failure()
         let timestamp = MetadataMutation::Timestamps(TimestampMetadata {
             accessed: None,
             modified: None,
+            changed: None,
             created: None,
         });
         let mutations = if unconfirmed {

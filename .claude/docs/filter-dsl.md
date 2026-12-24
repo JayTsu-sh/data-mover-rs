@@ -53,9 +53,9 @@
 `dir_date` 因此会按嵌套日期目录自身的日期判断；文件和无日期目录仍透传。
 这个门控只改变被保留目录的 `check_children`，文件判定和停止下钻的判定保持原有语义。
 
-DSL 续扫指纹绑定解析后的表达式和过滤语义版本（当前为 v2）。升级前的 DSL 检查点
-可能已保存错误的 `filter_children = false`，升级后以 `ResumeRefusal::Mismatch` 拒绝续扫，
-调用方须从头扫描。检查点格式和没有 DSL filter 的扫描不受此语义版本变更影响。
+DSL 续扫指纹绑定解析后的表达式和过滤语义版本（当前为 v3）。升级前的 DSL 检查点
+可能已保存错误的 `filter_children = false` 或按旧求值语义得到的决策，升级后以
+`ResumeRefusal::Mismatch` 拒绝续扫，调用方须从头扫描。检查点格式和没有 DSL filter 的扫描不受此语义版本变更影响。
 
 被 filter 拦下的目录在遍历输出里是**可观测**的，`(emit, descend)` 两个分量各自对应不同的证据：
 
@@ -79,19 +79,21 @@ DSL 续扫指纹绑定解析后的表达式和过滤语义版本（当前为 v2�
 | `file_type` | `file` / `dir` / `symlink` / `special` |
 | `extension` | 与 `Path::extension` 一致：最后一个 `.` 之后，且该 `.` 前必须有内容，所以 `.bashrc` 没有扩展名。永不为 `None` |
 | `size` | 目录取 `Some(0)`，否则 `size` 条件会退化成放行的 `LazyMatch`。S3 版本化桶上一个 key 一项（P7 C11b）：`size` = 当前版本的大小，`modified` = 最新一条记录的时间；当前已删的 key（最新是删除标记）`size` 取 `None`、`modified` 是删除标记的时间（会命中“最近修改”类条件），**有意保留**这个 `LazyMatch`（用户决定 2026-09-25）：`size` 条件本身从不滤掉标记（表达式里的其他条件照常判断），这样历史迁移会带上大文件的删除记录 —— 标记不带数据；目的端该 key 上没有对象时，重放一个从没拷过的 key 的删除不改任何数据（有对象时重放会把它藏到新标记后面，是否重放由调用方判断） |
+| `modified` / `accessed` | 条目修改／访问时间（epoch 秒）。取不到时白名单按 `LazyMatch` 放行，黑名单里该叶子直接判不命中（缺值不能证明排除，见下）。S3 对象没有访问时间：后端在 `MetadataCapabilities` 里把 `TimestampField::Accessed` 声明为 `NotApplicable`，产品层据此在拷贝编译和扫描启动时直接拒绝带 `accessed` 条件的任务，而不是静默跑成全量。NFS 没有出生时间：`TimestampField::Created` 声明为 `NotApplicable`，ctime 只作为变更证据保存在 `TimestampMetadata::changed`，不会被当作创建时间 |
 
-**待观察的 `modified` 不能先评估**：`FilterExpression::referenced_fields().modified`
-为真时，适配器通过 `TraversalFilter::required_metadata()` 声明 `Timestamps` 依赖。
+**待观察的时间不能先评估**：`FilterExpression::referenced_fields()` 的 `modified` 或
+`accessed` 为真时，适配器通过 `TraversalFilter::required_metadata()` 声明 `Timestamps` 依赖。
 调用方必须在 `ObservationPlan` 中显式选择 timestamps 模式；`Omit` 在列举前报配置错误，
 过滤器不会自动扩大观察计划。`InlineOnly` 仅复用列举信息；`BestEffort` / `Required`
 在信息不足时允许额外观察。依赖已由 inline 信息确定的条目立即决策，被过滤的条目不做仅为输出准备的观察；
-依赖需要 I/O 时，完成一次选定计划的观察后再决策。候选的 `metadata` 和 `modified`
+依赖需要 I/O 时，完成一次选定计划的观察后再决策。候选的 `metadata`、`modified` 与 `accessed`
 来自同一份观察结果，两条路径一致。
 
-**最终缺失值保持 DSL 原有语义**：`Required` 要求元数据族可用，不保证其中每个字段存在。
-`InlineOnly` 缺少列举时间、或已完成的 timestamps 没有 `modified` 时，过滤器收到最终 `None`，
-`Modified` 条件仍返回 `LazyMatch`。组合规则 (`Match & Lazy = Match`、`MisMatch | Lazy = MisMatch`)
-保持不变；调度层不会把尚待补取的时间当作最终缺失值提前评估。
+**最终缺失值保持放行方向**：`Required` 要求元数据族可用，不保证其中每个字段存在。
+`InlineOnly` 缺少列举时间、或已完成的 timestamps 没有 `modified` / `accessed` 时，过滤器收到最终 `None`：
+白名单里时间条件返回 `LazyMatch`，组合规则 (`Match & Lazy = Match`、`MisMatch | Lazy = MisMatch`) 不变；
+黑名单里缺值的时间叶子直接判不命中，不会被 AND 吸收成命中（缺值不能证明排除，否则一个缺失时间
+就能让整棵子树被误剪）。调度层不会把尚待补取的时间当作最终缺失值提前评估。
 
 ## 逻辑等价比较
 
@@ -118,7 +120,7 @@ DSL 续扫指纹绑定解析后的表达式和过滤语义版本（当前为 v2�
 
 ```
 name matches "*.rs" AND size > 1M
-modified > -7d
+modified > 7d
 NOT (path contains "node_modules") AND extension = "ts"
 modified > "2024-01-01" AND modified < "2024-06-30"
 ```
@@ -152,19 +154,35 @@ const GLOB_MATCH_OPTIONS: glob::MatchOptions = glob::MatchOptions {
 
 ## 时间条件
 
+`modified` 与 `accessed` 共用同一套值解析与求值语义：
+
 ```rust
-enum ModifiedValue {
-    RelativeDays(f64),     // 例: -7d, +30d
+enum TimeValue {
+    RelativeDays(f64),     // 例: 7d, 30, 0.5
     AbsoluteEpoch(i64),    // Unix 秒
 }
 ```
 
-- `RelativeDays(-7.0)` = "7 天内修改的"。
-- `AbsoluteEpoch(1704067200)` = "2024-01-01 UTC 之后修改的"。
+- `RelativeDays(7.0)` = "7 天内修改／访问的"。
+- `AbsoluteEpoch(1704067200)` = "2024-01-01 UTC 之后修改／访问的"。
+
+值的形式按下面的顺序判定：
+
+1. 带引号且含 `-` 或 `T` → ISO 8601（`"2024-01-01"`、`"2024-01-01T08:30:00"`）。
+   日期／时间必须是固定宽度（`dddd-dd-dd`、`dd:dd:dd`），`2024-1-1` 报错；秒只接受 `00..59`。
+2. 全为 ASCII 数字、且去掉前导零后仍有 8 位 → 紧凑日期 `YYYYMMDD`，宽度必须正好 8 位。
+   `20250115` 是日期，`00000101` 仍按相对天数（101 天）处理。
+3. 其余按相对天数，只接受数字和小数点（可带 `d` 后缀）：`7d`、`30`、`0.5`。
+   `12h`、`3days`、`-7d`、`1e3` 一律报错。
+
+`==` / `!=` 只对绝对日期有意义（按 UTC 日比较）；相对天数配 `==` / `!=` 直接报错。
+对外暴露的字段定义（`get_filter_field_definitions`）遵循这一点，时间字段只给
+`>` / `<` / `>=` / `<=`。缺值策略、后端能力声明与产品层拒绝见
+[`accessed` 时间条件](../../docs/design/filter-accessed-time.md)。
 
 解析后，相对条件保留为 `RelativeDays`；`should_skip` 及未设时间基准的
-`DslTraversalFilter` 在每次求值时使用当前时间。调用方可用
-`DslTraversalFilter::with_time_anchor(unix_seconds)` 或 `should_skip_at` 固定本轮评估时间，
+`DslTraversalFilter` 在每次求值时使用当前时间。调用方可用 `should_skip` 的 `now_epoch` 参数或
+`DslTraversalFilter::with_time_anchor(unix_seconds)` 固定本轮评估时间，
 包含、排除与全部子表达式共用该值，重试同一轮时复用。绝对日期
 解析为固定的 `AbsoluteEpoch`。因此，未固定基准时，同一表达式与同一份条目元数据在不同时间
 求值，相对条件的结果仍可能变化。
@@ -177,8 +195,8 @@ enum ModifiedValue {
 是否重新枚举和是否清理目标仍由调用方决定。
 
 `FilterExpression::has_relative_time_condition()` 遍历已解析的 AST：任一分支含
-`ModifiedValue::RelativeDays` 即返回 `true`，包括当前条目求值时可能短路的分支。
-绝对 `modified` 条件和 `dir_date` 返回 `false`。这是保守的结构判定，
+`TimeValue::RelativeDays` 即返回 `true`，包括当前条目求值时可能短路的分支。
+绝对日期时间条件和 `dir_date` 返回 `false`。这是保守的结构判定，
 不保证具体条目的匹配结果一定变化；解析错误由 `parse_filter_expression` 返回。
 
 ## 目录名匹配
@@ -239,6 +257,6 @@ filter.rs 4849 行可拆为：
 - `filter/parser.rs` — AST 构造。
 - `filter/eval.rs` — `should_skip` 三元组实现。
 - `filter/glob.rs` — `GLOB_MATCH_OPTIONS` + `dir_matches_date_filter`。
-- `filter/time.rs` — `ModifiedValue` + 时间表达式。
+- `filter/time.rs` — `TimeValue` + 时间表达式。
 
 拆分前调 `architect` agent 出 PLAN，确保不破坏对外 API。

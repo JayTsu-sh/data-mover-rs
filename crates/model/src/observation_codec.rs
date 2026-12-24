@@ -32,9 +32,10 @@ use crate::model::metadata_observation;
 use crate::model::{HistoryOrder, RenameEvidence, RenameScheme, SpecialFileKind, TimePrecision};
 
 const MAGIC: &[u8; 4] = b"DMES";
-/// The current format: v11 retains backend-confirmed permissions independently of numeric ownership.
+/// The current format: v12 adds the POSIX change time (`changed`) to the timestamp record; v11
+/// retains backend-confirmed permissions independently of numeric ownership.
 /// Bump on **any** layout change and update the golden bytes.
-pub(super) const VERSION: u8 = 11;
+pub(super) const VERSION: u8 = 12;
 
 impl PrivateBackendEntryFacts {
     fn encode(&self, output: &mut Vec<u8>) {

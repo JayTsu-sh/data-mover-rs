@@ -57,6 +57,7 @@ async fn a_copy_carries_the_objects_last_modified_and_nothing_else() -> Result {
         Some(&TimestampMetadata {
             accessed: None,
             modified: Some(modified()?),
+            changed: None,
             created: None,
         })
     );
@@ -86,6 +87,31 @@ async fn a_missing_last_modified_is_unknown_not_now() -> Result {
             .value()
             .and_then(|value| value.modified),
         None
+    );
+    Ok(())
+}
+
+/// An object has a modification time but neither an access nor a creation time: the DSL's
+/// `accessed` condition can never be satisfied, so the declaration must say so instead of
+/// inheriting `Supported`.
+#[tokio::test]
+async fn objects_declare_no_access_or_creation_time() -> Result {
+    use crate::model::{ObservationSupport, TimestampField};
+    use crate::storage::Metadata as _;
+
+    let (_, metadata) = fixture(None).await?;
+    let capabilities = metadata.observation_capabilities();
+    assert_eq!(
+        capabilities.timestamp_field_support(TimestampField::Accessed),
+        ObservationSupport::NotApplicable
+    );
+    assert_eq!(
+        capabilities.timestamp_field_support(TimestampField::Created),
+        ObservationSupport::NotApplicable
+    );
+    assert_eq!(
+        capabilities.timestamp_field_support(TimestampField::Modified),
+        ObservationSupport::Supported
     );
     Ok(())
 }

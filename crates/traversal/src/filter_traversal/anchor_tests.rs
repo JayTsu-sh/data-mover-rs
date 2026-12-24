@@ -51,6 +51,23 @@ fn selection_keys_normalize_spacing_but_preserve_traversal_expression_order() {
     assert_ne!(first.selection_key(), reordered.selection_key());
 }
 
+/// 无过滤遍历沿用 v2 指纹：v3 只改变带表达式的求值语义，不能让可续传的无过滤任务重扫。
+#[test]
+fn an_unfiltered_traversal_keeps_the_version_two_selection_key() {
+    let unfiltered = DslTraversalFilter::parse(None, None).assert_value("filter");
+    let mut hasher = blake3::Hasher::new_derive_key("data-mover DSL traversal filter v2");
+    hasher.update(b"None");
+    hasher.update(&[0]);
+    hasher.update(b"None");
+    assert_eq!(unfiltered.selection_key(), hasher.finalize().as_bytes());
+    assert_ne!(
+        unfiltered.selection_key(),
+        DslTraversalFilter::parse(Some("size > 0"), None)
+            .assert_value("filter")
+            .selection_key()
+    );
+}
+
 #[test]
 fn extreme_explicit_clocks_do_not_overflow_relative_time_comparison() {
     let expression = parse_filter_expression("modified > 1d").assert_value("filter");

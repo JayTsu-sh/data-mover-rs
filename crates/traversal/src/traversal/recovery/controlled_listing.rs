@@ -531,6 +531,7 @@ fn record_child(digest: &mut Hasher, child: &ListedChild) {
     // Access time can change solely because the consumer read the source.
     let times = child.inline_timestamps();
     optional(digest, times.and_then(|value| value.modified), timestamp);
+    optional(digest, times.and_then(|value| value.changed), timestamp);
     optional(digest, times.and_then(|value| value.created), timestamp);
     optional(digest, child.inline_mode(), mode);
     optional(digest, child.inline_ownership, |digest, owner| {

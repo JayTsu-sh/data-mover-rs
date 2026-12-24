@@ -39,6 +39,7 @@ fn sample(kind: EntryKind) -> Result<(ObservedEntry, NfsNamespaceObservation)> {
     let times = TimestampMetadata {
         accessed: time,
         modified: time,
+        changed: time,
         created: time,
     };
     let owner = OwnershipMode {
@@ -86,7 +87,7 @@ fn files_and_links_require_original_change_evidence() -> Result {
     for kind in [EntryKind::File, EntryKind::Symlink] {
         let (entry, mut current) = sample(kind)?;
         assert!(verify_current(&entry, &current).is_ok());
-        current.timestamps.as_mut().ok_or("missing times")?.created =
+        current.timestamps.as_mut().ok_or("missing times")?.changed =
             Some(StorageTimestamp::new(124, TimePrecision::Nanoseconds)?);
         assert!(
             matches!(verify_current(&entry, &current), Err(error) if error.class == FailureClass::Conflict)
@@ -132,7 +133,7 @@ fn replacement_size_mode_and_mtime_do_not_get_delete_authority() -> Result {
                 }));
             }
             3 => current.timestamps.as_mut().ok_or("missing times")?.modified = None,
-            _ => current.timestamps.as_mut().ok_or("missing times")?.created = None,
+            _ => current.timestamps.as_mut().ok_or("missing times")?.changed = None,
         }
         assert!(
             matches!(verify_current(&entry, &current), Err(error) if error.class == FailureClass::Conflict)
