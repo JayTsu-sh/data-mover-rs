@@ -115,6 +115,21 @@ ssh_lab_root() {
     "$LAB_ROOT_SSH_USER@$host" "$@"
 }
 
+record_nfs40_mount() {
+  local receipt="$1" mount_url="$2" pending
+  pending="$(mktemp "${receipt}.XXXXXXXX")" || return 1
+  # Publish a complete receipt without overwriting an earlier or concurrent run.
+  if printf '%s\n' "$mount_url" >"$pending" &&
+     { ln -T -- "$pending" "$receipt" 2>/dev/null ||
+       { [[ -f "$receipt" && ! -L "$receipt" ]] && cmp -s -- "$pending" "$receipt"; }; }; then
+    unlink "$pending"
+  else
+    unlink "$pending"
+    echo "Cannot record NFSv4.0 target or previous target differs; reconcile the original run first" >&2
+    return 1
+  fi
+}
+
 nfs40_mount_url() {
   printf 'nfs://%s%s?version=4.0&noresvport=true&uid=0&gid=0' "$LAB_NFS40_DATA" "$LAB_NFS40_EXPORT"
 }

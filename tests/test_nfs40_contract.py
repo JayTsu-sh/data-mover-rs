@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Static safety and wiring contract for the real NFSv4.0 gate."""
 
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -9,6 +11,18 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class Nfs40ContractTest(unittest.TestCase):
+    def test_retries_preserve_original_mount_receipt(self):
+        with tempfile.TemporaryDirectory() as root:
+            receipt = Path(root) / "nfs40.mount"
+            for target, status in (("first", 0), ("first", 0), ("other", 1)):
+                result = subprocess.run(
+                    ["bash", "-ec", 'source tests/lab/common.sh; record_nfs40_mount "$1" "$2"',
+                     "_", str(receipt), target], cwd=ROOT, capture_output=True, check=False,
+                )
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(receipt.read_text(), "first\n")
+                self.assertEqual(list(Path(root).iterdir()), [receipt])
+
     def test_runner_selects_exact_v40_and_isolates_the_run(self):
         runner = (ROOT / "tests/lab/run-nfs40-contract.sh").read_text()
         self.assertIn("validate_run_id", runner)

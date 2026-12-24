@@ -11,7 +11,7 @@ source_root="$run_root/source"
 destination_root="$run_root/destination"
 mount_url="$(nfs40_mount_url)"
 mkdir -p "/tmp/data-mover-lab/$run_id"
-printf '%s\n' "$mount_url" >"/tmp/data-mover-lab/$run_id/nfs40.mount"
+record_nfs40_mount "/tmp/data-mover-lab/$run_id/nfs40.mount" "$mount_url"
 source_url="nfs://$LAB_NFS40_DATA$LAB_NFS40_EXPORT:/$source_root?version=4.0&noresvport=true&uid=0&gid=0"
 destination_url="nfs://$LAB_NFS40_DATA$LAB_NFS40_EXPORT:/$destination_root?version=4.0&noresvport=true&uid=0&gid=0"
 
