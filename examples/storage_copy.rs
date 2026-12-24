@@ -188,7 +188,9 @@ mod tests {
     use super::Args;
     use clap::Parser;
 
-    #[cfg(unix)]
+    // The feature combination this example supports (`transfer,integrity`) does not compile the
+    // Local connector, so the regression only applies when that backend is enabled.
+    #[cfg(all(unix, feature = "backend-local"))]
     #[tokio::test]
     async fn local_delete_source_requires_an_unchanged_file() -> super::Result<()> {
         let root = tempfile::tempdir()?;

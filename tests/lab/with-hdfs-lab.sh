@@ -35,9 +35,9 @@ export LAB_HDFS_HA_NAMENODE2_SERVICE="${LAB_HDFS_HA_NAMENODE2_SERVICE:-hadoop-na
 ha_root="$(LAB_HDFS_LOCATION=hdfs://hdfs-ha/ LAB_HDFS_CONFIG_DIR="$LAB_HDFS_HA_CONFIG_DIR" hdfs_run_root "$RUN_ID")"
 export LAB_HDFS_HA_LOCATION="${LAB_HDFS_HA_LOCATION:-$ha_root/ha}"
 export LAB_HDFS_MEMORY_LOCATION="${LAB_HDFS_MEMORY_LOCATION:-$ha_root}"
-# The memory run addresses an HA nameservice, so its client and cleanup must load the
-# configuration that actually declares that nameservice.
-export LAB_HDFS_MEMORY_CONFIG_DIR="${LAB_HDFS_MEMORY_CONFIG_DIR:-$LAB_HDFS_HA_CONFIG_DIR}"
+# The memory run addresses the HA nameservice validated below, so its client and cleanup must
+# load exactly that configuration: it is derived, never overridden with a second cluster's.
+export LAB_HDFS_MEMORY_CONFIG_DIR="$LAB_HDFS_HA_CONFIG_DIR"
 [[ "$LAB_HDFS_HA_LOCATION" == "$ha_root/ha" && "$LAB_HDFS_MEMORY_LOCATION" == "$ha_root" ]] ||
   { echo 'Dedicated HA and memory locations must use the confined run root' >&2; exit 2; }
 python3 tests/hdfs_dedicated_gate.py "$RUN_ID"

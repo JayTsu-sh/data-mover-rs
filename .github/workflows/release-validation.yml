@@ -50,19 +50,23 @@ jobs:
           sparse-checkout: |
             /tests/lab/with-hdfs-tunnel.sh
             /tests/lab/hdfs-client-fault-proxy.py
+      # The pinned toolchain depends on the repository checkout only: a failed HDFS
+      # tunnel checkout must not leave the HDFS-independent steps on the runner default.
       - uses: dtolnay/rust-toolchain@1.95.0
+        id: toolchain
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
       - name: Check lab readiness
         id: lab_ready
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' }}
         run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_LAB" tests/lab/health-check.sh
       - name: Prepare lab fixtures
         id: lab_prepare
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.lab_supported.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' && steps.lab_supported.outcome == 'success' }}
         run: tests/lab/prepare-run.sh "$RUN_ID"
       - run: flock --wait 10800 /tmp/terrasync-lab-tests.lock cargo test --workspace --locked --no-fail-fast
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' }}
       - name: DM-STORAGEGRID-REQUEST-CONTRACT
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' }}
         run: python3 tests/run_cargo_test.py storage::backends::s3::client::storagegrid::tests
       - name: Rolling hdfs-native contract and real HDFS lab
         id: hdfs_smoke
@@ -83,6 +87,7 @@ jobs:
           name: dxn-s3-evidence-${{ github.run_id }}
           path: dxn-s3-evidence.json
       - name: Storage matrix E2E (protocol defaults)
+        id: matrix_e2e
         if: ${{ !cancelled() && steps.lab_ready.outcome == 'success' && steps.lab_prepare.outcome == 'success' }}
         run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_LAB" tests/lab/run-e2e.sh "$RUN_ID"
       - name: Storage matrix E2E (high transfer concurrency)
@@ -92,7 +97,9 @@ jobs:
           DATA_MOVER_WRITE_INFLIGHT: "16"
         run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_LAB" tests/lab/run-e2e.sh "$RUN_ID"
       - name: Independent integrity check E2E
-        if: ${{ !cancelled() && steps.lab_prepare.outcome == 'success' }}
+        # It re-reads the matrix `run-e2e.sh` produced: without that output there is nothing
+        # to check, and preparation alone creates only directories and buckets.
+        if: ${{ !cancelled() && steps.matrix_e2e.outcome == 'success' }}
         env:
           DATA_MOVER_READ_INFLIGHT: "8"
           DATA_MOVER_WRITE_INFLIGHT: "16"
@@ -171,11 +178,11 @@ jobs:
             hdfs-memory.csv
             hdfs-memory.csv.samples.csv
       - run: cargo build --release --locked
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' }}
       - run: cargo build --examples --release --locked
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' }}
       - name: Record dependency revisions
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' }}
         run: cargo metadata --locked --format-version 1 > dependency-metadata.json
       - uses: actions/upload-artifact@v6
         with:
