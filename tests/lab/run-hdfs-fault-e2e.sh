@@ -80,6 +80,11 @@ run_expect_failure() {
   timeout --kill-after=1s "${timeout_seconds}s" "$@" >"$log_file" 2>&1
   status=$?
   set -e
+  verify_failure "$label" "$timeout_seconds" "$log_file" "$expected" "$status"
+}
+
+verify_failure() {
+  local label="$1" timeout_seconds="$2" log_file="$3" expected="$4" status="$5"
   if (( status == 0 )); then
     echo "$label unexpectedly succeeded" >&2
     return 1
@@ -287,8 +292,9 @@ echo "silent DataNode connections: bounded failure and readback verified" >>"$ar
 
 fault stall datanodes >/dev/null
 cancel_file="$(mktemp -d "$local_root/cancel.XXXXXXXX")/trigger"
-run_expect_failure 'cancel stalled read' 12 "$local_root/token-read.log" 'Entry Read Cancelled Transient' \
-  "$inspect_binary" --storage "$hdfs_storage" --path replicated.bin --cancel-file "$cancel_file" &
+# Track the inspector itself so the EXIT trap can kill and reap it before proxy recovery.
+"$inspect_binary" --storage "$hdfs_storage" --path replicated.bin --cancel-file "$cancel_file" \
+  >"$local_root/token-read.log" 2>&1 &
 child_pid=$!
 for _ in {1..100}; do
   if require_fault_hit 2>/dev/null; then break; fi
@@ -297,8 +303,12 @@ for _ in {1..100}; do
 done
 require_fault_hit
 : >"$cancel_file"
-wait "$child_pid"
+# Keep the watchdog outside the inspector's process tree.
+timeout --kill-after=1s 12s tail --pid="$child_pid" -s 0.05 -f /dev/null
+status=0
+wait "$child_pid" || status=$?
 child_pid=
+verify_failure 'cancel stalled read' 12 "$local_root/token-read.log" 'Entry Read Cancelled Transient' "$status"
 grep -Eq '^cancel_elapsed_ms=[0-9]+$' "$local_root/token-read.log"
 fault clear >/dev/null
 [[ "$(wait_for_inspect replicated.bin)" == "$expected" ]]

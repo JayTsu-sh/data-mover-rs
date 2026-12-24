@@ -118,16 +118,9 @@ output="$(wait_for_inspect append-killed.bin)"
                 if mode == "recovery":
                     assert not (root / "inspected").exists()
             assert "--kill-after=1s 125s" in (root / "timeouts").read_text()
-if __name__ == "__main__":
-    tests = [value for name, value in globals().copy().items() if name.startswith("test_")]
-    for test in tests:
-        test()
-    print(f"{len(tests)} HDFS fault harness tests passed")
-
-
 def test_disconnect_requires_typed_evidence_and_normal_failure_exit():
     functions = []
-    for name in ("redact_log", "run_expect_failure"):
+    for name in ("redact_log", "verify_failure", "run_expect_failure"):
         start = RUNNER.index(f"{name}() {{")
         functions.append(RUNNER[start:RUNNER.index("\n}", start) + 2])
     script = "\n".join(functions) + r'''
@@ -149,3 +142,39 @@ run_expect_failure "disconnected" 3 "$1/log" 'Session Connect Connectivity Trans
                 check=False, capture_output=True, timeout=5,
             )
             assert (result.returncode == 0) == valid, (line, status, result.stderr)
+
+
+def test_missed_fault_reaps_inspector_before_proxy_clear():
+    start = RUNNER.index("cleanup_fault_run() {")
+    cleanup = RUNNER[start:RUNNER.index("\n}", start) + 2]
+    start = RUNNER.index('cancel_file="$(mktemp')
+    launch = RUNNER[start:RUNNER.index("for _ in {1..100}", start)]
+    script = cleanup + r'''
+set -eu
+local_root=$1
+inspect_binary=$1/inspect
+hdfs_storage=unused
+fault() {
+  [[ "$1" == clear ]] && ! kill -0 "$(<"$local_root/pid")" 2>/dev/null
+}
+cargo() { :; }
+''' + launch + r'''
+for _ in {1..100}; do
+  [[ -s "$local_root/pid" ]] && break
+  sleep .01
+done
+[[ -s "$local_root/pid" ]]
+cleanup_fault_run 0
+'''
+    with tempfile.TemporaryDirectory() as root:
+        probe = Path(root) / "inspect"
+        probe.write_text('#!/bin/bash\necho "$$" >"$(dirname "$0")/pid"\nexec sleep 3\n')
+        probe.chmod(0o700)
+        subprocess.run(["bash", "-c", script, "_", root], check=True, timeout=5)
+
+
+if __name__ == "__main__":
+    tests = [value for name, value in globals().copy().items() if name.startswith("test_")]
+    for test in tests:
+        test()
+    print(f"{len(tests)} HDFS fault harness tests passed")

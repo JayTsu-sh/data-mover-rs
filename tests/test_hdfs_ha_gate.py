@@ -26,6 +26,10 @@ class ObserverOrderingTests(unittest.TestCase):
 
         lab = Path(__file__).parent / "lab"
         script = (lab / "run-hdfs-ha-e2e.sh").read_text()
+        self.assertIn("switch_window=360", script)
+        self.assertIn("observer_budget=$((switch_window + 240))", script)
+        self.assertIn('"${observer_budget}s" "$probe"', script)
+        self.assertIn("deadline=$((SECONDS + switch_window))", script)
         self.assertLess(script.index("metadata observer did not start"), script.index('before="$(active_namenode)"'))
         self.assertLess(script.index('after="$node"'), script.index(': >"$stop"'))
         self.assertLess(script.rindex('wait "$observer_pid"'), script.rindex('[[ "$(active_namenode)" == "$after" ]]'))

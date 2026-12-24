@@ -42,7 +42,10 @@ active_namenode() {
 
 timeout --kill-after=1s 60s "$probe" "${args[@]}" --action seed
 expected="$(timeout --kill-after=1s 60s "$probe" "${args[@]}" --action inspect)"
-timeout --kill-after=1s 8m "$probe" "${args[@]}" --action metadata-loop \
+# Allow for startup, role queries, readback and the final stat outside the switch window.
+switch_window=360
+observer_budget=$((switch_window + 240))
+timeout --kill-after=1s "${observer_budget}s" "$probe" "${args[@]}" --action metadata-loop \
   --ready-file "$ready" --stop-file "$stop" &
 observer_pid=$!
 for _ in {1..100}; do
@@ -54,7 +57,7 @@ done
 
 before="$(active_namenode)"
 echo "HDFS HA observer ready. Active NameNode is $before. Operator may now perform the planned switch."
-deadline=$((SECONDS + 360))
+deadline=$((SECONDS + switch_window))
 after=
 while (( SECONDS < deadline )); do
   kill -0 "$observer_pid" 2>/dev/null || { echo 'HDFS HA metadata observer exited early' >&2; exit 1; }

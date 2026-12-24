@@ -336,7 +336,7 @@ Each `data-mover` run writes under `data-mover-nightly/<run-id>/hdfs` or
 the shared base to the `hdfscluster` nameservice and validates the run ID and
 directory shape before deleting the run root.
 NFSv4.0 contract setup records its export and AUTH_SYS identity under the local run
-directory. Non-HDFS cleanup checks that record, removes only `data-mover-ci/<run-id>`
+directory. A retry with a different mount cannot overwrite that record. Non-HDFS cleanup checks that record, removes only `data-mover-ci/<run-id>`
 through NFSv4.0 and checks that the directory is absent. A mismatch or failed
 verification fails cleanup and retains the local receipt for retry.
 
@@ -872,6 +872,8 @@ match the original size and digest. Reopen retries share a 90-second deadline
 and preserve the final redacted failure. The other mutation checkpoints verify
 create, close, rename and permissions through independent reads.
 
+The Nightly storage job allows 210 minutes for the full sequence, including recovery and cleanup. Individual fault deadlines remain unchanged.
+
 Runner transport failures are separate from storage test failures. For example,
 nightly #188's runner exhausted ten broker long-poll retries and canceled its
 worker; its 150-minute job limit had not elapsed. On the dedicated
@@ -892,7 +894,7 @@ the existing read-only capacity identity for both NameNode states. It requires
 an active/standby pair before and after the switch, continuous metadata access
 through the logical nameservice, and an unchanged payload digest. The initial role sample follows observer readiness. The same client performs
 a final stat after detection and the runner confirms the new role again. The observer
-waits up to six minutes for the switch and deletes its confined fixture on
+waits up to six minutes for the switch within a ten-minute process budget and deletes its confined fixture on
 exit. The cluster operator owns service changes and any rollback.
 
 `run-integrity-e2e.sh` independently re-reads both the small and large complete

@@ -15,7 +15,7 @@ concurrency:
 jobs:
   storage-contracts:
     runs-on: [self-hosted, linux, x64, terrasync-lab, data-mover-rs]
-    timeout-minutes: 150
+    timeout-minutes: 210
     env:
       RUN_ID: nightly-${{ github.run_id }}-${{ github.run_attempt }}
       TERRASYNC_NFS3_SOURCE: 10.10.1.12:/srv/nfs/v3
