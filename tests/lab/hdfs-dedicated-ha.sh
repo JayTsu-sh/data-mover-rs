@@ -88,7 +88,12 @@ ha_restore() {
     ha_admin "$peer" -failover "$current" "$original" || return 1
   fi
   ha_wait_pair "$original" >/dev/null || return 1
-  unlink "$restore_file"
+  # The EXIT trap calls this under `ha_restore || cleanup_status=1`, where errexit
+  # is suspended, so the unlink status must be checked explicitly.
+  unlink "$restore_file" || {
+    echo "Cannot clear the HA restore receipt $restore_file" >&2
+    return 1
+  }
   echo "Dedicated HA restored $original and verified active/standby"
 }
 

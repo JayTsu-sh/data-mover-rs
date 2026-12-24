@@ -264,6 +264,9 @@ required-features = []
 name = "storage_copy"
 path = "examples/storage_copy.rs"
 required-features = ["transfer", "integrity"]
+# The delete-source regression lives in this example; without this the workspace
+# test run would never execute it.
+test = true
 
 [[example]]
 name = "storage_rename"

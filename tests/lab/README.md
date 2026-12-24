@@ -347,7 +347,10 @@ For the isolated lab only, set both Actions variables `LAB_HDFS_MODE=dedicated`
 and `LAB_HDFS_ALLOW_FAILOVER=true`. Defaults are `shared` and `false`.
 The dedicated launcher skips the tunnel and uses the runner settings shown in
 `lab.example.env`. It derives `LAB_HDFS_MEMORY_LOCATION` and `LAB_HDFS_HA_LOCATION`
-from the run ID and the admin principal. Preconfigure trusted SSH host keys for
+from the run ID and the admin principal, and points the memory run at
+`LAB_HDFS_MEMORY_CONFIG_DIR` (defaulting to `LAB_HDFS_HA_CONFIG_DIR`) so a copy or cleanup
+of an HA address loads the configuration that declares that nameservice. Preconfigure
+trusted SSH host keys for
 the hypervisor and both VMs. The controller checks VM 301 and 304, hostnames,
 Hadoop configuration and active/standby roles before stopping the active
 NameNode. It checks the peer and payload, starts the former active and ZKFC,

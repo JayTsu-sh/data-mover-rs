@@ -28,9 +28,11 @@ jobs:
       HDFS_LAB: tests/lab/with-hdfs-lab.sh
     steps:
       - uses: actions/checkout@v5
+        id: checkout
         with:
           ref: ${{ inputs.ref }}
       - name: Verify selected revision supports HDFS lab selection
+        id: lab_supported
         run: |
           if [[ ! -x tests/lab/with-hdfs-lab.sh ]]; then
             echo 'The selected revision predates HDFS lab selection' >&2
@@ -50,19 +52,27 @@ jobs:
             /tests/lab/hdfs-client-fault-proxy.py
       - uses: dtolnay/rust-toolchain@1.95.0
       - name: Check lab readiness
+        id: lab_ready
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_LAB" tests/lab/health-check.sh
       - name: Prepare lab fixtures
         id: lab_prepare
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.lab_supported.outcome == 'success' }}
         run: tests/lab/prepare-run.sh "$RUN_ID"
       - run: flock --wait 10800 /tmp/terrasync-lab-tests.lock cargo test --workspace --locked --no-fail-fast
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
       - name: DM-STORAGEGRID-REQUEST-CONTRACT
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: python3 tests/run_cargo_test.py storage::backends::s3::client::storagegrid::tests
       - name: Rolling hdfs-native contract and real HDFS lab
         id: hdfs_smoke
+        if: ${{ !cancelled() && steps.lab_ready.outcome == 'success' }}
         run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_LAB" python3 tests/hdfs_upstream_contract.py --nightly --run-id "$RUN_ID"
       - name: ArchitectureReady standard S3 contract
+        if: ${{ !cancelled() && steps.lab_prepare.outcome == 'success' }}
         run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-s3-architecture-contract.sh "$RUN_ID"
       - name: DM-DXN-CONTRACT
+        if: ${{ !cancelled() && steps.lab_prepare.outcome == 'success' }}
         env:
           LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_S3_ACCESS_KEY }}
           LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_S3_SECRET_KEY }}
@@ -73,35 +83,43 @@ jobs:
           name: dxn-s3-evidence-${{ github.run_id }}
           path: dxn-s3-evidence.json
       - name: Storage matrix E2E (protocol defaults)
+        if: ${{ !cancelled() && steps.lab_ready.outcome == 'success' && steps.lab_prepare.outcome == 'success' }}
         run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_LAB" tests/lab/run-e2e.sh "$RUN_ID"
       - name: Storage matrix E2E (high transfer concurrency)
+        if: ${{ !cancelled() && steps.lab_ready.outcome == 'success' && steps.lab_prepare.outcome == 'success' }}
         env:
           DATA_MOVER_READ_INFLIGHT: "8"
           DATA_MOVER_WRITE_INFLIGHT: "16"
         run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_LAB" tests/lab/run-e2e.sh "$RUN_ID"
       - name: Independent integrity check E2E
+        if: ${{ !cancelled() && steps.lab_prepare.outcome == 'success' }}
         env:
           DATA_MOVER_READ_INFLIGHT: "8"
           DATA_MOVER_WRITE_INFLIGHT: "16"
         run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-integrity-e2e.sh "$RUN_ID"
       - name: Resumable copy E2E
+        if: ${{ !cancelled() && steps.lab_ready.outcome == 'success' && steps.lab_prepare.outcome == 'success' }}
         env:
           DATA_MOVER_READ_INFLIGHT: "8"
           DATA_MOVER_WRITE_INFLIGHT: "16"
         run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_LAB" tests/lab/run-resume-e2e.sh "$RUN_ID"
       - name: Real-backend strict bandwidth QoS E2E
+        if: ${{ !cancelled() && steps.lab_ready.outcome == 'success' && steps.lab_prepare.outcome == 'success' }}
         run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_LAB" tests/lab/run-qos-e2e.sh "$RUN_ID" qos-bandwidth-strict.csv
       - name: Real-backend soft and hard bandwidth QoS E2E
+        if: ${{ !cancelled() && steps.lab_ready.outcome == 'success' && steps.lab_prepare.outcome == 'success' }}
         env:
           QOS_LAB_SOFT_RATE_MIB: "8"
           QOS_LAB_HARD_RATE_MIB: "12"
           QOS_LAB_PEAK_DURATION_MS: "500"
         run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_LAB" tests/lab/run-qos-e2e.sh "$RUN_ID" qos-bandwidth-soft-hard.csv
       - name: Real-backend strict IOPS QoS E2E
+        if: ${{ !cancelled() && steps.lab_ready.outcome == 'success' && steps.lab_prepare.outcome == 'success' }}
         env:
           QOS_LAB_PROFILE: iops
         run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_LAB" tests/lab/run-qos-e2e.sh "$RUN_ID" qos-iops-strict.csv
       - name: Real-backend soft and hard IOPS QoS E2E
+        if: ${{ !cancelled() && steps.lab_ready.outcome == 'success' && steps.lab_prepare.outcome == 'success' }}
         env:
           QOS_LAB_PROFILE: iops
           QOS_LAB_IOPS_MODE: soft-hard
@@ -153,8 +171,11 @@ jobs:
             hdfs-memory.csv
             hdfs-memory.csv.samples.csv
       - run: cargo build --release --locked
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
       - run: cargo build --examples --release --locked
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
       - name: Record dependency revisions
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: cargo metadata --locked --format-version 1 > dependency-metadata.json
       - uses: actions/upload-artifact@v6
         with:

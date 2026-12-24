@@ -9,9 +9,13 @@ case "$scope" in
   ''|--hdfs-only|--non-hdfs) ;;
   *) echo 'Unexpected cleanup option' >&2; exit 2 ;;
 esac
+restore_pending=''
 if [[ -f "/tmp/data-mover-lab/$run_id/hdfs-fault/restore-required" ||
       -f "$HOME/.local/state/data-mover-hdfs-ha/$run_id" ]]; then
-  echo 'An earlier service fault run needs operator reconciliation before cleanup' >&2
+  restore_pending=1
+fi
+if [[ -n "$restore_pending" && "$scope" != --non-hdfs ]]; then
+  echo 'An earlier service fault run needs operator reconciliation before HDFS cleanup' >&2
   exit 1
 fi
 if [[ "$scope" != --non-hdfs ]]; then
@@ -56,7 +60,9 @@ if [[ -n "${LAB_S3_ACCESS_KEY:-}" && -n "${LAB_S3_SECRET_KEY:-}" ]]; then
     --endpoint "$LAB_DEST_DATA" --bucket "$LAB_S3_BUCKET" --prefix "ci/$run_id/"
 fi
 
-if (( nfs_status == 0 )); then
+# A pending reconciliation owns the run directory: removing it would destroy the
+# receipt the operator still needs.
+if (( nfs_status == 0 )) && [[ -z "$restore_pending" ]]; then
   rm -rf -- "/tmp/data-mover-lab/$run_id"
 fi
 
