@@ -749,8 +749,12 @@ Recovery bindings also include a source content-version observation, separate fr
 Local captures mtime and ctime from the same stat as its descriptor (mtime and creation time on
 non-Unix platforms). NFS needs both server mtime and ctime to supply a version. Atime is excluded.
 For an ordinary `Checkpointed` transfer that can discover progress, a `StableWithinBackend`
-identity requires a nonempty `content_version`. A missing or empty version fails at source
-description with permanent `Unsupported` before the destination lease or prepare. This also
+identity requires a nonempty `content_version`. Automatic metadata observation and planning
+run first. Their errors, including a timeout or a missing required mtime, retain their own
+classification. A bound observation contradicting the descriptor's mtime or ctime fails with
+source `Conflict` before a previous prefix can be adopted. Once metadata planning succeeds,
+a missing or empty version returns permanent source `Describe/Unsupported` before the destination
+lease or prepare. Admission and prepare use the same discovery decision. This also
 covers hash discovery below the current checkpoint creation threshold. The caller can request
 `AtomicReplace` to discard owned progress and copy from zero. Transfers to destinations that
 keep no progress do not require this evidence. A version change alters the recovery binding

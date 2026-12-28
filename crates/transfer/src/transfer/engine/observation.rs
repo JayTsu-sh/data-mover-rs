@@ -3,7 +3,7 @@
 use super::{TransferFailure, TransferPhase, TransferSide};
 use crate::model::{
     EntryKind, EntryOperationFailure, FailureClass, IdentityStrength, ObservedEntry, Operation,
-    Transience,
+    StorageTimestamp, TimestampMetadata, Transience,
 };
 use crate::storage::{ReadSource, SourceDescriptor, StorageRoleFailure};
 use crate::transfer::model::ObservationConstraint;
@@ -65,20 +65,12 @@ pub(super) fn validate_constraint(
 ) -> Result<(), TransferFailure> {
     // Stable file identities survive in-place edits. Compare modification times as well when
     // both operations supplied them; backends such as S3 match content through their identity.
-    let modified_changed = observation
-        .modified
-        .zip(
-            descriptor
-                .inline_timestamps
-                .and_then(|times| times.modified),
-        )
-        .is_some_and(|(observed, described)| {
-            let quantum = observed
-                .precision()
-                .quantum_nanos()
-                .max(described.precision().quantum_nanos());
-            observed.unix_nanos().div_euclid(quantum) != described.unix_nanos().div_euclid(quantum)
-        });
+    let modified_changed = different_time(
+        observation.modified,
+        descriptor
+            .inline_timestamps
+            .and_then(|times| times.modified),
+    );
     if modified_changed
         || observation.kind != EntryKind::File
         || descriptor.kind != EntryKind::File
@@ -89,6 +81,36 @@ pub(super) fn validate_constraint(
         return Err(TransferFailure::orchestration(
             TransferPhase::Describe,
             "source differs from advertised observation",
+        ));
+    }
+    Ok(())
+}
+
+fn different_time(left: Option<StorageTimestamp>, right: Option<StorageTimestamp>) -> bool {
+    left.zip(right).is_some_and(|(a, b)| {
+        let quantum = a
+            .precision()
+            .quantum_nanos()
+            .max(b.precision().quantum_nanos());
+        a.unix_nanos().div_euclid(quantum) != b.unix_nanos().div_euclid(quantum)
+    })
+}
+
+/// A second stat may already contradict the version used to bind the checkpoint.
+/// Compare only evidence returned by both calls, before the copy plan drops read-only fields.
+pub(super) fn validate_bound_times(
+    descriptor: &SourceDescriptor,
+    observed: Option<&TimestampMetadata>,
+) -> Result<(), TransferFailure> {
+    if descriptor.source_identity.strength() == IdentityStrength::StableWithinBackend
+        && let (Some(before), Some(after)) = (descriptor.inline_timestamps, observed)
+        && (different_time(before.modified, after.modified)
+            || different_time(before.changed, after.changed))
+    {
+        return Err(observation_failure(
+            descriptor,
+            FailureClass::Conflict,
+            "source changed between description and bound metadata observation",
         ));
     }
     Ok(())

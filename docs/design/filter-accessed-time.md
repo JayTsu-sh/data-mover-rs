@@ -77,8 +77,10 @@ An empty or change-only observation has no writable times to lose. For a timesta
 marked `NotApplicable`, all three copy policies report `NotApplicable` with no loss or skip.
 
 An mtime-only NFS observation permits copying that timestamp. Checkpoint discovery also
-requires a nonempty content version for a stable file handle. Without ctime, the ordinary
-transfer returns a permanent source `Unsupported` before preparing the destination, preserving
+requires a nonempty content version for a stable file handle. A fresh bound stat that disagrees
+with the descriptor on mtime or ctime causes a source conflict even if atime is absent.
+Metadata observation and planning errors take precedence. Without ctime, a successfully planned
+ordinary copy returns a permanent source `Unsupported` before preparing the destination, preserving
 existing progress and the final file. Explicit `AtomicReplace` copies from zero. See the
 [recovery binding rules](../architecture/storage-transfer-architecture.md).
 
@@ -213,6 +215,9 @@ changes are accepted rather than bridged:
   evidence. It checks unchanged and advanced mtime, read-back on and off, discovery below a
   changed threshold, retained pointer and final file, and byte equality after explicit restart.
   A fresh attempt with no pointer also fails before the first data read or write.
+  Separate cases supply a nonempty version and advance only mtime or only ctime on the bound
+  stat. Both cases preserve the old checkpoint and final file before any payload read or write.
+  Equal timestamps cannot distinguish writes within the same filesystem clock tick.
 - `crates/traversal/src/traversal/storage/tests/metadata.rs` checks both traversal orders
   reject unknown field support before listing or observation. Checkpoint tests distinguish
   different field sets under the same filter key and bind the observation mode.

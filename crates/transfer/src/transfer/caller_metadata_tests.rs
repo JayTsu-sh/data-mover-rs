@@ -29,7 +29,7 @@ use crate::storage::{Metadata, MetadataMutation, StorageBuilder, StorageRoleFail
 use crate::transfer::{MetadataFailurePolicy, PublicationDurability, TransferPhase};
 use crate::transfer::{MetadataTransferMode, TransferPolicy, TransferRequest, transfer};
 
-enum SourceMetadata {
+pub(super) enum SourceMetadata {
     Refuse(Arc<AtomicUsize>),
     #[cfg(unix)]
     Captured(MetadataObservations),
@@ -130,7 +130,7 @@ async fn caller_managed_copy_publishes_data_without_source_metadata_calls()
 }
 
 #[cfg(unix)]
-pub(super) async fn source_with_partial_times(
+async fn source_with_partial_times(
     original: &Storage,
     path: &StoragePath,
     has_mtime: bool,

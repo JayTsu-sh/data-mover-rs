@@ -169,6 +169,10 @@ pub(super) async fn copied_metadata_plan(
             failure.message = "observing source metadata failed";
             failure
         })?;
+    super::observation::validate_bound_times(
+        descriptor,
+        observations.observations.timestamps().value(),
+    )?;
     let owner_permitted = owner_permitted(
         |uid, gid| destination.may_set_owner(uid, gid),
         &observations.observations,
