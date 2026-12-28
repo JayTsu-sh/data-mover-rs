@@ -352,16 +352,7 @@ fn observations(
         xattrs,
         optional_not_applicable(plan.tags()),
         ownership,
-        // NFSv4 reports atime, mtime and ctime independently. Copy, persistence and purge
-        // validate their own required fields after observation.
-        if timestamps.accessed.is_none()
-            && timestamps.modified.is_none()
-            && timestamps.changed.is_none()
-        {
-            absent(plan.timestamps())
-        } else {
-            inline(plan.timestamps(), timestamps)
-        },
+        observed_timestamps(plan.timestamps(), timestamps),
     )
     .map_err(|_| {
         super::source::entry_failure(
@@ -371,6 +362,19 @@ fn observations(
             crate::model::Transience::Permanent,
         )
     })
+}
+
+// Scans and transfer inventories compare files by mtime. Neither atime nor
+// ctime can substitute for missing modification evidence.
+fn observed_timestamps(
+    mode: ObservationMode,
+    timestamps: TimestampMetadata,
+) -> MetadataObservation<TimestampMetadata> {
+    if timestamps.modified.is_none() {
+        absent(mode)
+    } else {
+        inline(mode, timestamps)
+    }
 }
 
 /// ACL or xattrs of a listed child when answering takes no call: what
@@ -499,8 +503,17 @@ impl Metadata for NfsMetadataAdapter {
         let symlink = descriptor.kind == EntryKind::Symlink;
         let acl = listed_optional(plan.acl(), symlink, self.protocol.supports_acl())?;
         let xattrs = listed_optional(plan.xattrs(), symlink, self.protocol.supports_xattrs())?;
-        let owner = descriptor.inline_ownership?;
         let timestamps = descriptor.inline_timestamps?;
+        let Some(owner) = descriptor.inline_ownership else {
+            // Keep the generic fallback for missing ownership, but apply the NFS
+            // timestamp contract even when the server omitted owner attributes.
+            if plan.permits_io() {
+                return None;
+            }
+            let mut facts = descriptor.inline_observations(plan, self.observation_capabilities());
+            facts.set_timestamps(observed_timestamps(plan.timestamps(), timestamps));
+            return Some(Ok(facts));
+        };
         let path = &descriptor.path;
         Some(
             refuse_unmapped(path, plan, owner)

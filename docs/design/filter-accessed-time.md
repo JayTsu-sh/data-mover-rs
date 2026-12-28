@@ -69,9 +69,14 @@ the timestamp refusal and resend the other pending families in order. Unsupporte
 kinds still fail the whole batch. Timestamp preflight does not establish identity. A retry
 keeps the original binding, so a replacement is refused even if all mutations were removed.
 
-NFS keeps any returned subset of atime, mtime and ctime for listing and GETATTR. A filter may
-use the returned fields even when another field is missing. For automatic and captured copies
-requiring a stored mtime, a nonempty partial timestamp value without mtime fails plan compilation
+NFS listing and GETATTR require mtime whenever the observation plan requests timestamps.
+Missing mtime yields a permanent protocol failure even when atime or ctime is available.
+This prevents an inventory from treating an unknown mtime as Unix epoch zero. With mtime
+present, the adapter preserves atime and ctime independently. A missing atime follows the
+filter rules above. Omitting the timestamp family still yields `NotRequested`.
+
+For automatic and captured copies requiring a stored mtime, a nonempty partial timestamp
+value without mtime fails plan compilation
 with a permanent protocol error. This preserves the object-store case where all timestamps are
 absent. The general planner reports dropped fields without queuing an empty timestamp mutation.
 An empty or change-only observation has no writable times to lose. For a timestamp target
@@ -197,8 +202,9 @@ changes are accepted rather than bridged:
   `tests/cifs_namespace_contract.rs::real_share_namespace_verbs_roundtrip` sets a distinct
   creation time and compares the SMB listing with fresh bound observation and stat identity.
   An assertion failure triggers fixture cleanup and client close before the panic resumes.
-- NFS `partially_missing_timestamps_keep_the_returned_field` exercises individual fields on
-  both paths. `readonly_times_are_refused_before_direct_or_bound_writes` checks refusal before
+- NFS `listed_and_bound_timestamps_require_mtime_and_preserve_optional_fields` checks all
+  eight combinations of atime, mtime and ctime on listing and bound GETATTR.
+  `readonly_times_are_refused_before_direct_or_bound_writes` checks refusal before
   SETATTR. Local and NFS check that a valid mode preceding the invalid timestamp in a bound
   batch stays untouched and the refusal points at the timestamp. Local covers each unsupported
   field alone and both orders of separate created and changed mutations. The directory plan tests

@@ -635,31 +635,41 @@ fn missing_metadata_is_failed_only_when_the_plan_requests_it() {
 }
 
 #[tokio::test]
-async fn partially_missing_timestamps_keep_the_returned_field()
+async fn listed_and_bound_timestamps_require_mtime_and_preserve_optional_fields()
 -> Result<(), Box<dyn std::error::Error>> {
     let path = StoragePath::new("file")?;
     let identity = crate::model::BackendIdentity::new(crate::model::BackendKind::Nfs, "partial")?;
-    for field in [
-        TimestampField::Accessed,
-        TimestampField::Modified,
-        TimestampField::Changed,
-    ] {
-        let missing_times = TimestampField::ALL
-            .into_iter()
-            .filter(|f| *f != field)
-            .collect();
+    let optional = [
+        TimestampFields::NONE,
+        TimestampFields::ACCESSED,
+        TimestampFields::CHANGED,
+        TimestampFields::ACCESSED.with(TimestampField::Changed),
+    ];
+    for missing_times in optional
+        .into_iter()
+        .flat_map(|fields| [fields, fields.with(TimestampField::Modified)])
+    {
         let protocol = Arc::new(CancellingProtocol {
             missing_times,
             ..CancellingProtocol::default()
         });
         let adapter = NfsMetadataAdapter::new(protocol.clone(), identity.clone());
-        let listed = listed_like_stat(&protocol, &path, identity.clone()).await;
-        let expected = listed.inline_timestamps().ok_or("missing fixture times")?;
+        let mut listed = listed_like_stat(&protocol, &path, identity.clone()).await;
+        let expected = if missing_times.contains(TimestampField::Modified) {
+            MetadataObservation::Failed {
+                class: FailureClass::Protocol,
+                transience: Transience::Permanent,
+            }
+        } else {
+            MetadataObservation::Value {
+                value: listed.inline_timestamps().ok_or("missing fixture times")?,
+                provenance: MetadataProvenance::Inline,
+            }
+        };
         let plan = ObservationPlan::default().with_timestamps(ObservationMode::InlineOnly);
         let inline = adapter
             .observe_listed(&listed, plan)
             .ok_or("unexpected I/O")??;
-        assert_eq!(inline.timestamps().value(), Some(&expected), "{field:?}");
         let bound = adapter
             .observe_copy_bound(
                 &path,
@@ -669,11 +679,17 @@ async fn partially_missing_timestamps_keep_the_returned_field()
                     .ok_or("missing copy plan")?,
             )
             .await?;
-        assert_eq!(
-            bound.observations.timestamps().value(),
-            Some(&expected),
-            "{field:?}"
-        );
+        listed.inline_ownership = None;
+        let no_owner = adapter
+            .observe_listed(
+                &listed,
+                plan.with_ownership_mode(ObservationMode::InlineOnly),
+            )
+            .ok_or("missing owner bypassed NFS timestamp validation")??;
+        assert_eq!(no_owner.ownership_mode(), &MetadataObservation::Unsupported);
+        for facts in [&inline, &bound.observations, &no_owner] {
+            assert_eq!(facts.timestamps(), &expected, "missing {missing_times:?}");
+        }
     }
     Ok(())
 }
