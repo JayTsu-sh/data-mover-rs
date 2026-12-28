@@ -5,6 +5,8 @@ import subprocess
 import tempfile
 import unittest
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCH = ROOT / "tests/lab/with-hdfs-lab.sh"
 HA = "tests/lab/run-hdfs-ha-e2e.sh"
@@ -77,6 +79,33 @@ class LabModes(unittest.TestCase):
         self.env.pop("LAB_HDFS_MODE")
         self.assertEqual(self.launch("--client-faults", "probe", cwd=self.home,
                                      LAB_HDFS_HA_LOCATION="old"), "--client-faults probe unset")
+
+    def test_nightly_cleanup_uses_shared_tunnel_and_preserves_failures(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/nightly.yml").read_text())
+        job = workflow["jobs"]["storage-contracts"]
+        cleanup = next(step for step in job["steps"] if step.get("name") == "Cleanup")
+        # Run the actual workflow shell with an isolated lock and no storage access.
+        command = cleanup["run"].replace("/tmp/terrasync-lab-tests.lock", '"$HOME/lab.lock"')
+        self.script(".lab/terrasync-hdfs/tests/lab/with-hdfs-tunnel.sh",
+                    'export TUNNELED=yes; exec "$@"')
+        self.script("tests/lab/cleanup-run.sh", """
+            echo "$1 $2 ${TUNNELED:-no}"
+            if [[ $2 == --hdfs-only ]]; then exit "$HDFS_STATUS"; fi
+        """)
+        (self.home / "tests/lab/with-hdfs-lab.sh").symlink_to(LAUNCH)
+        env = {**self.env, "HDFS_LAB": job["env"].get("HDFS_LAB", "")}
+        env.pop("LAB_HDFS_MODE")
+        for status in (0, 42):
+            with self.subTest(hdfs_status=status):
+                result = subprocess.run(
+                    ["bash", "-eo", "pipefail", "-c", command], cwd=self.home,
+                    env={**env, "HDFS_STATUS": str(status)}, capture_output=True,
+                    text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, status, result)
+                self.assertEqual(result.stdout.splitlines(), [
+                    f"{self.run_id} --hdfs-only yes", f"{self.run_id} --non-hdfs no",
+                ])
 
     def test_release_preserves_admin_override(self):
         self.assertEqual(self.launch("printenv", "LAB_HDFS_HA_LOCATION", RUN_ID="release-42",

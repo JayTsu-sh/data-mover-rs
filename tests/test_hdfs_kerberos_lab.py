@@ -149,6 +149,7 @@ if __name__ == "__main__":
         test_health_check_requires_canonical_hdfs_names,
         test_hdfs_smoke_retries_after_transient_cluster_io_failure,
         test_hdfs_root_accepts_only_configured_port_free_nameservices,
+        test_tunnel_root_is_confined_to_the_shared_cluster,
         test_hdfs_smoke_keeps_failure_status_after_successful_cleanup,
     ]
     for test in tests:

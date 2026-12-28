@@ -128,7 +128,9 @@ jobs:
         run: python3 tests/test_hdfs_ha_gate.py
 
       - name: HDFS lab selection and failover recovery
-        run: python3 tests/test_hdfs_lab_modes.py
+        run: |
+          python3 tests/test_hdfs_kerberos_lab.py
+          python3 tests/test_hdfs_lab_modes.py
 
       - name: cargo build --examples
         run: cargo build --examples
