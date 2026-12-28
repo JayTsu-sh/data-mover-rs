@@ -669,7 +669,7 @@ async fn windows_acl_role_handles_files_directories_and_refuses_escape() -> io::
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn readonly_changed_timestamp_is_refused_without_touching_mtime() -> io::Result<()> {
     use tokio_util::sync::CancellationToken;

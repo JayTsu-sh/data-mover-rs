@@ -309,6 +309,8 @@ LDAP/NIS 的 SVM 会让普通用户都走名字形式，拷过去就全是 nobod
     RMDIR，由 ONTAP 拒绝（之前因子项失败不发）。RMDIR 不递归，不会删掉什么。
 - READDIR 与 GETATTR 独立保留服务端返回的 atime、mtime 和 ctime。三者全缺时才按观察模式处理缺失。
   ctime 只提供变更证据。直接写和绑定批次均在写入前拒绝 `changed` 或 `created`。
+  绑定批次预检返回首项非法时间的索引且已写条数为零。删源改写测试只恢复 mtime，
+  保留原观察的 ctime，核对等长改写后旧观察触发冲突且源文件仍在。
   拷贝计划、持久化和删源各自校验必需的时间字段。
 - role `List` 的描述符带 `inline_timestamps` + `inline_ownership`（P7 C0）：同一份 READDIRPLUS 属性，owner / group
   经同一个 `owner_id` 映射（映射不了 → `Unmapped`，与 GETATTR 路径一样报 `Unsupported`，`Required` 时同样拒绝）。

@@ -7,7 +7,7 @@ use std::{
 
 use data_mover::model::{
     EntryKind, FailureClass, ObservationMode, ObservationPlan, ObservedEntry, StoragePath,
-    SymlinkTarget, SymlinkTargetEncoding, Transience,
+    SymlinkTarget, SymlinkTargetEncoding, TimestampMetadata, Transience,
 };
 use data_mover::storage::{
     CreateSymlinkRequest, MetadataMutation, PurgeFailure, PurgeOutcome, Storage,
@@ -150,6 +150,40 @@ async fn real_nfs_protected_source_purge_contract() -> Result {
     Ok(())
 }
 
+fn restore_mtime(original: &TimestampMetadata) -> Result<MetadataMutation> {
+    Ok(MetadataMutation::Timestamps(TimestampMetadata {
+        accessed: None,
+        modified: Some(original.modified.ok_or("missing original mtime")?),
+        changed: None,
+        created: None,
+    }))
+}
+
+#[test]
+fn rewrite_restores_only_mtime() -> Result {
+    use data_mover::model::{StorageTimestamp, TimePrecision};
+
+    let stamp = StorageTimestamp::new(1_000_000_000, TimePrecision::Nanoseconds)?;
+    let mut original = TimestampMetadata {
+        accessed: Some(stamp),
+        modified: Some(stamp),
+        changed: Some(stamp),
+        created: Some(stamp),
+    };
+    assert_eq!(
+        restore_mtime(&original)?,
+        MetadataMutation::Timestamps(TimestampMetadata {
+            accessed: None,
+            modified: Some(stamp),
+            changed: None,
+            created: None,
+        })
+    );
+    original.modified = None;
+    assert!(restore_mtime(&original).is_err());
+    Ok(())
+}
+
 async fn rewrite(
     source: &Storage,
     seed: &Storage,
@@ -160,31 +194,38 @@ async fn rewrite(
     let name = "purge-rewrite";
     publish(seed, source, root, name, b"before").await?;
     let entry = backup(source, target, copies, name, b"before").await?;
-    publish(seed, source, root, name, b"after!").await?;
-    let mut original = *entry
+    let original = entry
         .metadata()
         .timestamps()
         .value()
         .ok_or("missing original times")?;
-    original.created = None;
+    let changed = original.changed.ok_or("missing original ctime")?;
+    let mutation = restore_mtime(original)?;
+    publish(seed, source, root, name, b"after!").await?;
     source
         .metadata()?
-        .apply(
-            &path(name)?,
-            MetadataMutation::Timestamps(original),
-            CancellationToken::new(),
-        )
+        .apply(entry.path(), mutation, CancellationToken::new())
         .await?;
+
+    let namespace = source.namespace()?;
+    let rewritten = namespace.stat(entry.path(), false).await?;
+    let times = rewritten
+        .inline_timestamps()
+        .ok_or("missing rewritten times")?;
+    assert_eq!(rewritten.source_identity, *entry.source_identity());
+    assert_eq!(rewritten.size, entry.size());
+    assert_eq!(times.modified, original.modified);
+    assert_ne!(times.changed.ok_or("missing rewritten ctime")?, changed);
+    conflict(source, &entry).await?;
+    let retained = namespace.stat(entry.path(), false).await?;
+    assert_eq!(retained.source_identity, rewritten.source_identity);
     assert_eq!(
-        source
-            .namespace()?
-            .stat(&path(name)?, false)
-            .await?
-            .source_identity,
-        *entry.source_identity()
+        retained.inline_timestamps().and_then(|t| t.changed),
+        times.changed
     );
-    conflict(source, &entry).await
+    Ok(())
 }
+
 async fn replacement(
     source: &Storage,
     seed: &Storage,

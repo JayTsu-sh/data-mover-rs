@@ -129,7 +129,7 @@ legacy `CifsStorage` 的能力在 role-based backend 里的去向 —— 有对�
   不再对每个条目多发一次 `Metadata::observe` (N+1 → 1)。
   `ChangeTime` 映射到只读 `changed`，`CreationTime` 映射到 `created`。
   `make e2e-cifs` 的 `real_share_namespace_verbs_roundtrip` 写入独立创建时间，
-  核对列举、绑定观察的时间值和 stat 身份。
+  核对列举、绑定观察的时间值和 stat 身份。断言失败时先尝试清理独占目录并关闭客户端，再继续抛出原始失败。
 - 无 `check_connectivity`：连接阶段 `connect_share` 已经做了认证 + tree connect，丢的只是
   会话建立之后的健康探测。`probe_server_time` 则**不是回归** —— legacy `CifsStorage` 从来没有
   这个方法 (旧 `src/cifs.rs` 零命中)，它是 D7 的要求项；真实环境证据那节也已论证不需要它。

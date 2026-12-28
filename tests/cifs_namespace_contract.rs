@@ -2,6 +2,7 @@
 mod common;
 
 use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, resume_unwind};
 
 use data_mover::model::{
     EntryKind, FailureClass, IdentityStrength, ObservationMode, ObservationPlan, StoragePath,
@@ -12,7 +13,7 @@ use data_mover::storage::{
     ListRequest, ListedChild, ListingPage, Metadata, MetadataMutation, Namespace, SourceDescriptor,
     Storage, StorageRoleFailure, collect_listing, connect_backend,
 };
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use tokio_util::sync::CancellationToken;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -33,17 +34,50 @@ async fn real_share_namespace_verbs_roundtrip() -> Result {
     let storage = connect_remote(&server, &share_name).await?;
     let namespace = storage.namespace()?;
     let dir = format!("dm-cifs-ns-{}", uuid::Uuid::new_v4().simple());
-    let result = exercise(
-        namespace.as_ref(),
-        storage.metadata()?.as_ref(),
-        &share,
-        &dir,
+    with_cleanup(
+        async {
+            exercise(
+                namespace.as_ref(),
+                storage.metadata()?.as_ref(),
+                &share,
+                &dir,
+            )
+            .await
+        },
+        async {
+            let result = cleanup(namespace.as_ref(), &dir).await;
+            let _ = client.close().await;
+            result
+        },
     )
-    .await;
-    let cleanup = cleanup(namespace.as_ref(), &dir).await;
-    let _ = client.close().await;
-    result?;
-    cleanup
+    .await
+}
+
+// Preserve the original assertion failure after releasing the real share's fixtures.
+async fn with_cleanup(
+    exercise: impl Future<Output = Result>,
+    cleanup: impl Future<Output = Result>,
+) -> Result {
+    let result = AssertUnwindSafe(exercise).catch_unwind().await;
+    let cleaned = cleanup.await;
+    match result {
+        Ok(outcome) => outcome.and(cleaned),
+        Err(payload) => resume_unwind(payload),
+    }
+}
+
+#[tokio::test]
+async fn namespace_cleanup_runs_before_an_assertion_is_rethrown() {
+    let mut cleaned = false;
+    let run = with_cleanup(async { panic!("listing mismatch") }, async {
+        cleaned = true;
+        Ok(())
+    });
+    let failure = AssertUnwindSafe(run).catch_unwind().await;
+    assert!(cleaned);
+    assert!(
+        matches!(failure, Err(payload) if payload.downcast_ref::<&str>() == Some(&"listing mismatch"))
+    );
 }
 
 /// A root's identity must survive its first publication and reject a replacement,

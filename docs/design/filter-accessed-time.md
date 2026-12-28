@@ -184,10 +184,16 @@ changes are accepted rather than bridged:
   forwards `changed` into `SourceDescriptor::inline_timestamps()` distinct from `created`. The real-share test
   `tests/cifs_namespace_contract.rs::real_share_namespace_verbs_roundtrip` sets a distinct
   creation time and compares the SMB listing with fresh bound observation and stat identity.
+  An assertion failure triggers fixture cleanup and client close before the panic resumes.
 - NFS `partially_missing_timestamps_keep_the_returned_field` exercises individual fields on
   both paths. `readonly_times_are_refused_before_direct_or_bound_writes` checks refusal before
   SETATTR. Local and NFS check that a valid mode preceding the invalid timestamp in a bound
-  batch stays untouched. CIFS rejects one direct update combining mtime and change time.
+  batch stays untouched and the refusal points at the timestamp. The directory plan tests
+  check that only the unapplied mode is resent. Unix and Windows run the Local direct refusal
+  test with an unchanged mtime. CIFS rejects one direct update combining mtime and change time.
+- The [protected NFS removal contract](../../tests/lab/README.md#protected-nfs-source-removal)
+  restores only mtime after a same-size rewrite. It checks identity, mtime and a changed ctime
+  before expecting a conflict and verifying the rewritten source remains in place.
 - `crates/transfer/src/transfer/caller_metadata_tests.rs` uses a partial source observation
   with Local data and a real destination. Missing mtime leaves the old destination intact with
   no staged file. The mtime-only case publishes the new content and verifies mtime on disk.
