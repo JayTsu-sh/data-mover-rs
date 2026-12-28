@@ -15,12 +15,8 @@ started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 cleanup() {
   local status="$1"
   if [[ -n "$prefix" ]]; then
-    local helper
-    helper="$(dirname "$0")/s3_helper.py"
-    local -a scope=(--endpoint "$endpoint" --bucket "$bucket" --prefix "$prefix/")
     export LAB_S3_ACCESS_KEY="$LAB_DXN_S3_ACCESS_KEY" LAB_S3_SECRET_KEY="$LAB_DXN_S3_SECRET_KEY"
-    python3 "$helper" abort-multipart-prefix "${scope[@]}" || status=1
-    python3 "$helper" delete-prefix "${scope[@]}" --single-delete || status=1
+    cleanup_s3_prefix "$endpoint" "$bucket" "$prefix" --single-delete || status=1
   fi
   RUN_ID="$run_id" STARTED_AT="$started_at" EVIDENCE_PATH="$evidence_path" \
     ENDPOINT="$endpoint" python3 - "$status" <<'PY'
@@ -59,8 +55,9 @@ validate_run_id "$run_id"
 : "${LAB_DXN_S3_ACCESS_KEY:?LAB_DXN_S3_ACCESS_KEY is required}"
 : "${LAB_DXN_S3_SECRET_KEY:?LAB_DXN_S3_SECRET_KEY is required}"
 prefix="ci/$run_id/dxn-s3-architecture"
-export LAB_DXN_S3_ARCHITECTURE_URL="s3://${LAB_DXN_S3_ACCESS_KEY}:${LAB_DXN_S3_SECRET_KEY}@${bucket}.${endpoint#http://}?compat=dxn"
-export LAB_DXN_S3_ARCHITECTURE_KEY="$prefix/published.bin"
+# Native copy appends /copy-target to the storage root. Keep both roots inside the run.
+export LAB_DXN_S3_ARCHITECTURE_URL="s3://${LAB_DXN_S3_ACCESS_KEY}:${LAB_DXN_S3_SECRET_KEY}@${bucket}.${endpoint#http://}/$prefix?compat=dxn"
+export LAB_DXN_S3_ARCHITECTURE_KEY="objects/published.bin"
 
 python3 tests/run_cargo_test.py dxn_s3_architecture_roles_and_known_limits \
   --test s3_architecture_contract --ignored --exact

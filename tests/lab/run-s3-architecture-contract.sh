@@ -5,12 +5,11 @@ require_s3_credentials
 run_id="${1:?run id required (nightly-* or release-*)}"
 validate_run_id "$run_id"
 prefix="ci/$run_id/s3-architecture"
-export LAB_S3_ARCHITECTURE_URL="s3://$LAB_S3_ACCESS_KEY:$LAB_S3_SECRET_KEY@$LAB_S3_BUCKET.$LAB_SOURCE_DATA:9000"
-export LAB_S3_ARCHITECTURE_KEY="$prefix/published.bin"
+export LAB_S3_ARCHITECTURE_URL="s3://$LAB_S3_ACCESS_KEY:$LAB_S3_SECRET_KEY@$LAB_S3_BUCKET.$LAB_SOURCE_DATA:9000/$prefix"
+export LAB_S3_ARCHITECTURE_KEY="objects/published.bin"
 cleanup() {
   local status="$1"
-  python3 "$(dirname "$0")/s3_helper.py" delete-prefix --endpoint "$LAB_SOURCE_DATA" --bucket "$LAB_S3_BUCKET" --prefix "$prefix/" || true
-  python3 "$(dirname "$0")/s3_helper.py" abort-multipart-prefix --endpoint "$LAB_SOURCE_DATA" --bucket "$LAB_S3_BUCKET" --prefix "$prefix/" || true
+  cleanup_s3_prefix "$LAB_SOURCE_DATA" "$LAB_S3_BUCKET" "$prefix" || status=1
   exit "$status"
 }
 trap 'cleanup $?' EXIT

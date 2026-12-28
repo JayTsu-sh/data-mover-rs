@@ -54,15 +54,28 @@ load_s3_credentials_from_rustfs() {
 }
 
 require_s3_credentials() {
-  load_s3_credentials_from_rustfs
-  : "${LAB_S3_ACCESS_KEY:?LAB_S3_ACCESS_KEY is required}"
-  : "${LAB_S3_SECRET_KEY:?LAB_S3_SECRET_KEY is required}"
+  load_s3_credentials_from_rustfs || return 2
+  if [[ -z "${LAB_S3_ACCESS_KEY:-}" || -z "${LAB_S3_SECRET_KEY:-}" ]]; then
+    echo "Both LAB_S3_ACCESS_KEY and LAB_S3_SECRET_KEY are required" >&2
+    return 2
+  fi
 
   # S3 lab traffic uses private data-plane addresses and must not traverse the
   # runner's optional outbound HTTP proxy.
   local lab_no_proxy="$LAB_SOURCE_DATA,$LAB_DEST_DATA,$LAB_WORKER_DATA"
   export no_proxy="${no_proxy:+$no_proxy,}$lab_no_proxy"
   export NO_PROXY="${NO_PROXY:+$NO_PROXY,}$lab_no_proxy"
+}
+
+# Callers supply a validated run prefix. Attempt both operations even after a partial failure.
+cleanup_s3_prefix() {
+  local helper status=0
+  helper="$(dirname "${BASH_SOURCE[0]}")/s3_helper.py"
+  local -a scope=(--endpoint "$1" --bucket "$2" --prefix "${3:?run prefix required}/")
+  shift 3
+  python3 "$helper" abort-multipart-prefix "${scope[@]}" || status=1
+  python3 "$helper" delete-prefix "${scope[@]}" "$@" || status=1
+  return "$status"
 }
 
 require_hdfs_kerberos_credentials() {

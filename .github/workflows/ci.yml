@@ -115,6 +115,9 @@ jobs:
       - name: hdfs-native rolling contract
         run: python3 tests/hdfs_upstream_contract.py
 
+      - name: S3 lab cleanup contracts
+        run: python3 tests/test_s3_lab_cleanup.py
+
       - name: HDFS directed matrix contract
         run: python3 tests/test_hdfs_directed_matrix.py
 
