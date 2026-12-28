@@ -63,6 +63,10 @@ finishes the observation before deciding.
 observation-only. The built-in adapters use `has_read_only_fields()` to refuse it in
 `Metadata::apply` and preflight the entire `apply_bound_entry` batch before any destination
 mutation. CIFS maps writable `created` to `CreationTime`. Local and NFS reject it.
+When preflight identifies an invalid timestamp mutation, Local and NFS report its zero-based
+`failed_index`, `completed = 0` and `write_unconfirmed = false`. This lets the planner record
+the timestamp refusal and resend the other pending families in order. Unsupported binding
+kinds still fail the whole batch.
 
 NFS keeps any returned subset of atime, mtime and ctime for listing and GETATTR. A filter may
 use the returned fields even when another field is missing. For automatic and captured copies

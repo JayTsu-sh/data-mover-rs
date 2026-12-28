@@ -530,14 +530,24 @@ impl MetadataRole for LocalObservationAdapter {
         mutations: Vec<MetadataMutation>,
         cancel: CancellationToken,
     ) -> Result<(), MetadataBatchFailure> {
-        if !self.supports_bound_metadata(kind)
-            || mutations.iter().any(MetadataMutation::has_read_only_fields)
-        {
+        if !self.supports_bound_metadata(kind) {
             return Err(MetadataBatchFailure::whole_batch(
                 mutations.len(),
                 0,
                 (!cancel.is_cancelled()).then(|| metadata_failure(path, FailureClass::Unsupported)),
             ));
+        }
+        if let Some(failed_index) = mutations
+            .iter()
+            .position(MetadataMutation::has_read_only_fields)
+        {
+            return Err(MetadataBatchFailure {
+                failed_index,
+                completed: 0,
+                write_unconfirmed: false,
+                error: (!cancel.is_cancelled())
+                    .then(|| metadata_failure(path, FailureClass::Unsupported)),
+            });
         }
         bound_entry::apply(self, kind, path, expected, mutations, cancel).await
     }

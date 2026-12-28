@@ -463,6 +463,7 @@ async fn readonly_times_are_refused_before_direct_or_bound_writes()
         else {
             panic!("unexpected successful write")
         };
+        assert_eq!(failure.failed_index, 1);
         assert_eq!(failure.completed, 0);
         assert!(!failure.write_unconfirmed);
         assert!(

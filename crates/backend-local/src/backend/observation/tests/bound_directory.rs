@@ -294,6 +294,7 @@ async fn bound_directory_refuses_readonly_changed_without_touching_mtime() -> io
     assert!(
         matches!(failure.error, Some(StorageRoleFailure::Entry(error)) if error.class() == FailureClass::Unsupported)
     );
+    assert_eq!(failure.failed_index, 1);
     assert_eq!(failure.completed, 0);
     assert!(!failure.write_unconfirmed);
     let after = fs::metadata(&directory)?;

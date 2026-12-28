@@ -577,13 +577,20 @@ impl Metadata for NfsMetadataAdapter {
         cancel: CancellationToken,
     ) -> Result<(), MetadataBatchFailure> {
         let total = mutations.len();
-        if !self.supports_bound_metadata(kind) || mutations.iter().any(unsupported_timestamp_write)
-        {
+        if !self.supports_bound_metadata(kind) {
             return Err(MetadataBatchFailure::whole_batch(
                 total,
                 0,
                 (!cancel.is_cancelled()).then(|| unsupported(path)),
             ));
+        }
+        if let Some(failed_index) = mutations.iter().position(unsupported_timestamp_write) {
+            return Err(MetadataBatchFailure {
+                failed_index,
+                completed: 0,
+                write_unconfirmed: false,
+                error: (!cancel.is_cancelled()).then(|| unsupported(path)),
+            });
         }
         let file_handle = self
             .resolve_expected_entry(kind, path, expected, &cancel)

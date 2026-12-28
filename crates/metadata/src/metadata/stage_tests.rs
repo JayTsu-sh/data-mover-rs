@@ -728,6 +728,34 @@ async fn directory_mutation_refusal_only_resends_unapplied_families() {
 }
 
 #[tokio::test]
+async fn directory_timestamp_preflight_refusal_resends_the_unapplied_mode() {
+    let target = ScriptedStage::refusing(Refusal::UpFront, &[MetadataFamily::Timestamps]);
+    let policies = MetadataPolicies::default()
+        .with_ownership_mode(MetadataPolicy::RequireExact)
+        .with_timestamps(MetadataPolicy::RequireExact);
+    let failure = plan(policies)
+        .apply_bound_directory(
+            &ScriptedDirectory(&target),
+            &StoragePath::new("file").unwrap(),
+            directory_identity(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(failure.kind(), ApplicationFailureKind::Refused);
+    assert_eq!(failed_families(&failure), [MetadataFamily::Timestamps]);
+    assert_eq!(target.applied_families(), [MetadataFamily::OwnershipMode]);
+    assert_eq!(
+        outcome_for(failure.report(), MetadataFamily::OwnershipMode),
+        ApplicationOutcome::Applied
+    );
+    assert_eq!(
+        outcome_for(failure.report(), MetadataFamily::Timestamps),
+        ApplicationOutcome::Failed
+    );
+}
+
+#[tokio::test]
 async fn directory_replacement_or_unsupported_role_refuses_the_whole_batch() {
     for (mode, class) in [
         (Refusal::DirectoryReplaced, FailureClass::Conflict),
