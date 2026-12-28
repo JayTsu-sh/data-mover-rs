@@ -38,7 +38,7 @@ def test_replica_failover_read_uses_a_start_barrier_before_socket_detection() ->
     assert '--ready-file "$single_ready" --go-file "$single_go"' in RUNNER
     assert ': >"$single_go"' in RUNNER
     assert 'active_datanode="$(fault state' in RUNNER
-    assert 'fault down "$active_datanode"' in RUNNER
+    assert 'start_fault replica-read down "$active_datanode"' in RUNNER
     assert '[[ "$actual" == "$expected" ]]' in RUNNER
 
 
@@ -56,7 +56,7 @@ def test_cluster_recovery_is_followed_by_a_real_write_probe() -> None:
 
 
 def test_killed_append_explicitly_recovers_its_lease_before_exact_content_validation() -> None:
-    killed = RUNNER.index("kill_mutation_at_checkpoint append datanodes append-killed.bin")
+    killed = RUNNER.index("kill_mutation_at_checkpoint append append-killed.bin")
     recover = RUNNER.index("recover_killed_append append-killed.bin", killed)
     inspect = RUNNER.index("wait_for_inspect append-killed.bin", recover)
     assert killed < recover < inspect
@@ -118,6 +118,8 @@ output="$(wait_for_inspect append-killed.bin)"
                 if mode == "recovery":
                     assert not (root / "inspected").exists()
             assert "--kill-after=1s 125s" in (root / "timeouts").read_text()
+
+
 def test_disconnect_requires_typed_evidence_and_normal_failure_exit():
     functions = []
     for name in ("redact_log", "verify_failure", "run_expect_failure"):
@@ -152,6 +154,11 @@ def test_missed_fault_reaps_inspector_before_proxy_clear():
     script = cleanup + r'''
 set -eu
 local_root=$1
+artifact=$1/artifact
+fault_phase=token-cancel
+fault_started=10
+fault_hits() { echo hits=0; return 1; }
+monotonic_ms() { echo 15; }
 inspect_binary=$1/inspect
 hdfs_storage=unused
 fault() {
@@ -171,6 +178,78 @@ cleanup_fault_run 0
         probe.write_text('#!/bin/bash\necho "$$" >"$(dirname "$0")/pid"\nexec sleep 3\n')
         probe.chmod(0o700)
         subprocess.run(["bash", "-c", script, "_", root], check=True, timeout=5)
+        log = (Path(root) / "artifact").read_text()
+        assert "outcome=failed hits=0 elapsed_ms=5" in log
+        assert "cleanup_status=0" in log
+
+
+def test_fault_evidence_requires_target_hits_and_independent_readback():
+    functions = RUNNER[RUNNER.index("monotonic_ms() {"):RUNNER.index("cleanup_fault_run() {")]
+    script = functions + r'''
+artifact="$1/artifact"
+expected=digest
+fault() {
+  case "$1" in
+    down) [[ "$2" == datanodes ]] ;;
+    state) echo "$STATE" ;;
+    clear) touch "$root/clear" ;;
+  esac
+}
+wait_for_hdfs_write() { test -e "$root/clear"; touch "$root/write"; }
+wait_for_inspect() { test -e "$root/write" && echo "$digest"; }
+start_fault disconnect down datanodes
+finish_fault check-write
+'''
+    for state, digest, success in (
+        ('{"dn1":2,"dn3":1,"nn2":9}', "digest", True),
+        ('{"nn1":1}', "digest", False),
+        ('{"dn1":0}', "digest", False),
+        ('{"dn1":-1}', "digest", False),
+        ('{"dn1":1}', "wrong", False),
+    ):
+        with tempfile.TemporaryDirectory() as root:
+            result = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", script, "_", root],
+                env={**os.environ, "root": root, "digest": digest, "STATE": '{"rejected":' + state + '}'},
+                capture_output=True, text=True, timeout=5,
+            )
+            log = (Path(root) / "artifact").read_text()
+            assert (result.returncode == 0) == success, (result, log)
+            assert ("readback=verified" in log) == success
+            if success:
+                assert "phase=disconnect injection=down target=datanodes" in log
+                assert "hits=3 dn1=2 dn2=0 dn3=1" in log
+                for metric in ("exit_elapsed_ms", "recovery_elapsed_ms"):
+                    assert int(log.split(metric + "=")[1].split()[0]) >= 0
+            elif digest != "digest":
+                assert "readback=failed" in log
+            else:
+                assert "outcome=unconfirmed" in log
+                assert not (Path(root) / "clear").exists()
+
+
+def test_mutation_checkpoint_does_not_claim_a_network_hit():
+    start = RUNNER.index("kill_mutation_at_checkpoint() {")
+    function = RUNNER[start:RUNNER.index("\n}", start) + 2]
+    script = function + r'''
+local_root=$1
+artifact=$1/artifact
+mutation_binary=$1/mutation
+hdfs_storage=unused
+wait_for_hdfs_write() { :; }
+fault() { exit 99; }
+kill_mutation_at_checkpoint create fixture
+'''
+    with tempfile.TemporaryDirectory() as root:
+        probe = Path(root) / "mutation"
+        probe.write_text('#!/bin/bash\ntouch "$8"\nexec sleep 3\n')
+        probe.chmod(0o700)
+        result = subprocess.run(["bash", "-eu", "-c", script, "_", root],
+                                capture_output=True, text=True, timeout=5)
+        assert result.returncode == 0, result.stderr
+        log = (Path(root) / "artifact").read_text()
+        assert "injection=process-only signal=SIGKILL exit_status=137" in log
+        assert not (Path(root) / "create.go").exists()
 
 
 if __name__ == "__main__":

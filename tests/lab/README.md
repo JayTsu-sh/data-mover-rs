@@ -883,11 +883,18 @@ and cancels a read whose DataNode connections accept requests without answering.
 The inspector must return exit code 1 and the expected typed scope, operation,
 class and transience. After the proxy confirms a stalled connection, the inspector
 cancels its read token and waits up to two seconds for that read to return Cancelled.
-SIGTERM tests process termination separately. Each recovery uses an independent content check. All fixtures stay inside the
-confined run root. A fresh tunnel can remove that root after interruption.
+SIGTERM tests process termination separately. Each recovery uses an independent content check.
+For each network injection, `hdfs-fault.log` records the target, per-node and total connection
+hits, milliseconds from injection to observed client exit, and milliseconds from clearing
+the proxy to verified readback (including the write probe for role outages). Only hits on
+the selected nodes count. A missing hit or a failed check fails the run. Token cancellation
+latency and final cleanup status are recorded separately. All remote fixtures stay inside
+the confined run root. A fresh tunnel can remove that root after interruption.
 The client still uses its normal Kerberos identity. The fault proxy leaves the
 KDC path and cluster services available for other clients.
 
+Mutation checkpoints are process-only SIGKILL tests. The harness never releases the
+barrier and makes no claim that the pending mutation encountered a network fault.
 The raw append probe opens a writer and stops at the pre-write checkpoint.
 After SIGKILL the harness recovers only that writer's file lease, with a
 120-second RPC budget and a 125-second outer bound. Independent readback must

@@ -16,26 +16,85 @@ LAB_HDFS_RUN_ROOT="$(hdfs_run_root "$run_id")"
 : >"$artifact"
 
 child_pid=
+fault_phase=
 fault() {
   python3 "$LAB_HDFS_CLIENT_FAULT_PROXY" "$LAB_HDFS_CLIENT_FAULT_SOCKET" "$@"
 }
 
-require_fault_hit() {
+monotonic_ms() {
+  python3 -c 'import time; print(time.monotonic_ns() // 1000000)'
+}
+
+start_fault() {
+  fault_started="$(monotonic_ms)"
+  fault_phase="$1"
+  fault_target="$3"
+  echo "phase=$fault_phase injection=$2 target=$fault_target" >>"$artifact"
+  fault "$2" "$fault_target" >/dev/null
+}
+
+# The proxy resets its counters on each injection. Count only the requested nodes.
+fault_hits() {
   fault state | python3 -c '
 import json, sys
-if not any(json.load(sys.stdin)["rejected"].values()):
-    sys.exit("No client connection encountered the injected fault")
-'
+target = sys.argv[1]
+nodes = {"namenodes": ["nn1", "nn2"], "datanodes": ["dn1", "dn2", "dn3"]}.get(target, [target])
+counts = json.load(sys.stdin)["rejected"]
+hits = {node: counts.get(node, 0) for node in nodes}
+if any(type(n) is not int or n < 0 for n in hits.values()):
+    sys.exit("Invalid proxy hit counters")
+print("hits=" + str(sum(hits.values())), *(f"{node}={count}" for node, count in hits.items()))
+sys.exit(0 if any(hits.values()) else 1)
+' "$fault_target"
 }
+
+require_fault_hit() {
+  fault_hits >/dev/null || {
+    echo "No confirmed proxy hit for $fault_phase" >&2
+    return 1
+  }
+}
+
+finish_fault() {
+  local ended hits recovery_start recovered
+  ended="$(monotonic_ms)"
+  if ! hits="$(fault_hits)"; then
+    echo "phase=$fault_phase ${hits:-hits=unknown} outcome=unconfirmed" >>"$artifact"
+    return 1
+  fi
+  echo "phase=$fault_phase $hits exit_elapsed_ms=$((ended - fault_started))" >>"$artifact"
+  fault clear >/dev/null
+  recovery_start="$(monotonic_ms)"
+  if [[ "${1:-}" == check-write ]]; then
+    wait_for_hdfs_write
+  fi
+  [[ "$(wait_for_inspect replicated.bin)" == "$expected" ]] || {
+    echo "phase=$fault_phase readback=failed" >>"$artifact"
+    return 1
+  }
+  recovered="$(monotonic_ms)"
+  echo "phase=$fault_phase recovery_elapsed_ms=$((recovered - recovery_start)) readback=verified" >>"$artifact"
+  fault_phase=
+}
+
 cleanup_fault_run() {
   local original_status="$1" cleanup_status=0
   if [[ -n "$child_pid" ]]; then
     kill -KILL "$child_pid" 2>/dev/null || true
     wait "$child_pid" 2>/dev/null || true
   fi
+  if [[ -n "$fault_phase" ]]; then
+    local final_hits failed_at
+    final_hits="$(fault_hits)" || final_hits="${final_hits:-hits=unknown}"
+    local elapsed=unknown
+    if failed_at="$(monotonic_ms)"; then elapsed=$((failed_at - fault_started)); fi
+    echo "phase=$fault_phase outcome=failed $final_hits elapsed_ms=$elapsed" \
+      >>"$artifact" || cleanup_status=1
+  fi
   fault clear >/dev/null || cleanup_status=1
   cargo test --test hdfs_native_contract nightly_lab_cleanup_confined_run_root -- \
     --ignored --exact --test-threads=1 || cleanup_status=1
+  echo "run_status=$original_status cleanup_status=$cleanup_status" >>"$artifact" || cleanup_status=1
   if (( original_status != 0 )); then exit "$original_status"; fi
   exit "$cleanup_status"
 }
@@ -126,7 +185,7 @@ wait_for_hdfs_write() {
 }
 
 kill_mutation_at_checkpoint() {
-  local phase="$1" target="$2" path="$3" destination="${4:-}"
+  local phase="$1" path="$2" destination="${3:-}"
   local ready="$local_root/$phase.ready" go="$local_root/$phase.go"
   local log_file="$local_root/$phase.log" pid status
   local -a args
@@ -146,13 +205,13 @@ kill_mutation_at_checkpoint() {
   done
   if [[ ! -f "$ready" ]]; then
     redact_log "$log_file" >&2
-    wait "$pid" 2>/dev/null || true
+    # The EXIT trap kills and reaps a late writer still waiting for its go file.
     echo "$phase mutation did not reach its checkpoint" >&2
     return 1
   fi
+  # Never release the barrier. This checks process death before the mutation,
+  # independently of the proxy tests that require observed network hits.
   kill -STOP "$pid"
-  fault down "$target" >/dev/null
-  : >"$go"
   kill -KILL "$pid" 2>/dev/null || true
   set +e
   wait "$pid"
@@ -164,9 +223,8 @@ kill_mutation_at_checkpoint() {
     echo "$phase mutation was not terminated by SIGKILL (status $status)" >&2
     return 1
   fi
-  fault clear >/dev/null
+  echo "phase=$phase injection=process-only signal=SIGKILL exit_status=$status" >>"$artifact"
   wait_for_hdfs_write
-  echo "$phase checkpoint: client SIGKILL and connection recovery verified" >>"$artifact"
 }
 
 recover_killed_append() {
@@ -245,7 +303,7 @@ if [[ -z "$active_datanode" ]]; then
   echo "could not resolve the active DataNode connection" >&2
   exit 1
 fi
-fault down "$active_datanode" >/dev/null
+start_fault replica-read down "$active_datanode"
 require_fault_hit
 for _ in {1..900}; do
   kill -0 "$inspect_pid" 2>/dev/null || break
@@ -261,11 +319,11 @@ wait "$inspect_pid"
 child_pid=
 actual="$(cat "$single_output")"
 [[ "$actual" == "$expected" ]]
+finish_fault
 echo "single replica connection dropped during read: digest verified" >>"$artifact"
-fault clear >/dev/null
 
 for role in datanodes namenodes; do
-  fault down "$role" >/dev/null
+  start_fault "$role-disconnect" down "$role"
   # BlocksMissing/DataTransfer is mapped to transient entry corruption by HDFS.
   expected_failure='Entry Read Corruption Transient|Session Read (Connectivity|Timeout) Transient'
   if [[ "$role" == namenodes ]]; then
@@ -273,24 +331,18 @@ for role in datanodes namenodes; do
   fi
   run_expect_failure "$role unavailable to client" 45 "$local_root/$role.log" "$expected_failure" \
     "$inspect_binary" --storage "$hdfs_storage" --path replicated.bin
-  require_fault_hit
-  fault clear >/dev/null
-  wait_for_hdfs_write
-  actual="$(wait_for_inspect replicated.bin)"
-  [[ "$actual" == "$expected" ]]
+  finish_fault check-write
   echo "$role connection loss: bounded failure and recovery verified" >>"$artifact"
 done
 
-fault stall datanodes >/dev/null
+start_fault silent-timeout stall datanodes
 run_expect_failure 'silent DataNode connections' 25 "$local_root/stalled.log" 'Session Read Timeout Transient'  \
   "$inspect_binary" --storage "$hdfs_storage" --path replicated.bin
 
-require_fault_hit
-fault clear >/dev/null
-[[ "$(wait_for_inspect replicated.bin)" == "$expected" ]]
+finish_fault
 echo "silent DataNode connections: bounded failure and readback verified" >>"$artifact"
 
-fault stall datanodes >/dev/null
+start_fault token-cancel stall datanodes
 cancel_file="$(mktemp -d "$local_root/cancel.XXXXXXXX")/trigger"
 # Track the inspector itself so the EXIT trap can kill and reap it before proxy recovery.
 "$inspect_binary" --storage "$hdfs_storage" --path replicated.bin --cancel-file "$cancel_file" \
@@ -310,11 +362,10 @@ wait "$child_pid" || status=$?
 child_pid=
 verify_failure 'cancel stalled read' 12 "$local_root/token-read.log" 'Entry Read Cancelled Transient' "$status"
 grep -Eq '^cancel_elapsed_ms=[0-9]+$' "$local_root/token-read.log"
-fault clear >/dev/null
-[[ "$(wait_for_inspect replicated.bin)" == "$expected" ]]
+finish_fault
 echo "silent DataNode connection: token cancellation and readback verified" >>"$artifact"
 
-fault stall datanodes >/dev/null
+start_fault sigterm stall datanodes
 "$inspect_binary" --storage "$hdfs_storage" --path replicated.bin \
   >"$local_root/cancelled-read.log" 2>&1 &
 child_pid=$!
@@ -329,34 +380,32 @@ status=0
 wait "$child_pid" || status=$?
 child_pid=
 [[ "$status" == 143 ]] || { echo "stalled DataNode read cancellation returned status $status" >&2; exit 1; }
-fault clear >/dev/null
-[[ "$(wait_for_inspect replicated.bin)" == "$expected" ]]
+finish_fault
 echo "silent DataNode connection: SIGTERM and readback verified" >>"$artifact"
 
-kill_mutation_at_checkpoint create namenodes create-killed.bin
+kill_mutation_at_checkpoint create create-killed.bin
 run_expect_failure "killed create final path" 15 "$local_root/create-inspect.log" 'Entry Observe NotFound Permanent'  \
   "$inspect_binary" --storage "$hdfs_storage" --path create-killed.bin
 
-kill_mutation_at_checkpoint close namenodes close-killed.bin
+kill_mutation_at_checkpoint close close-killed.bin
 "$inspect_binary" --storage "$hdfs_storage" --path close-killed.bin >/dev/null
 
 "$mutation_binary" --storage "$hdfs_storage" --path append-killed.bin --phase seed
 before_append="$("$inspect_binary" --storage "$hdfs_storage" --path append-killed.bin)"
-kill_mutation_at_checkpoint append datanodes append-killed.bin
+kill_mutation_at_checkpoint append append-killed.bin
 recover_killed_append append-killed.bin
 after_append="$(wait_for_inspect append-killed.bin)"
-# The barrier is before write_bytes and SIGSTOP precedes releasing it: no append
-# payload was sent. Recovery must retain the exact seeded length AND digest.
+# The barrier before write_bytes was never released. Recovery must retain the seeded length and digest.
 [[ "$after_append" == "$before_append" ]]
 
 "$mutation_binary" --storage "$hdfs_storage" --path rename-source.bin --phase seed
 rename_source="$("$inspect_binary" --storage "$hdfs_storage" --path rename-source.bin)"
-kill_mutation_at_checkpoint rename namenodes rename-source.bin rename-destination.bin
+kill_mutation_at_checkpoint rename rename-source.bin rename-destination.bin
 [[ "$("$inspect_binary" --storage "$hdfs_storage" --path rename-source.bin)" == "$rename_source" ]]
 run_expect_failure "killed rename destination" 15 "$local_root/rename-inspect.log" 'Entry Observe NotFound Permanent'  \
   "$inspect_binary" --storage "$hdfs_storage" --path rename-destination.bin
 
 "$mutation_binary" --storage "$hdfs_storage" --path metadata-killed.bin --phase seed
-kill_mutation_at_checkpoint metadata namenodes metadata-killed.bin
+kill_mutation_at_checkpoint metadata metadata-killed.bin
 mode="$("$inspect_binary" --storage "$hdfs_storage" --path metadata-killed.bin --print-mode)"
 [[ "$mode" == 644 ]]
