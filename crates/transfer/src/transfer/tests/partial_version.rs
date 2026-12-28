@@ -12,8 +12,9 @@ use tokio_util::sync::CancellationToken;
 use super::{
     interrupt_after_hash_checkpoint, test_destination_storage_with_role, test_source_storage,
 };
+use crate::metadata::RefusalCause;
 use crate::model::{
-    FailureClass, MetadataObservation, MetadataProvenance, Operation, StoragePath,
+    FailureClass, MetadataFamily, MetadataObservation, MetadataProvenance, Operation, StoragePath,
     StorageTimestamp, TimestampMetadata, Transience,
 };
 use crate::storage::artifacts::{ArtifactKind, artifact_name};
@@ -287,5 +288,50 @@ async fn metadata_failure_precedes_missing_recovery_evidence() -> TestResult {
     assert_eq!(observations.load(Ordering::Relaxed), 1);
     assert_eq!(failure.phase(), TransferPhase::Metadata);
     assert_eq!(failure.side(), TransferSide::Source);
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_mtime_refusal_precedes_changed_ctime() -> TestResult {
+    for verification in CHECKS {
+        let fixture = Interrupted::new(verification, Duration::ZERO).await?;
+        let mut descriptor = fixture.original.clone();
+        let times = descriptor
+            .inline_timestamps
+            .as_mut()
+            .ok_or("missing original times")?;
+        times.accessed = None;
+        let mut later = *times;
+        let before = later.changed.ok_or("missing original ctime")?;
+        later.modified = None;
+        later.changed = Some(StorageTimestamp::new(
+            before.unix_nanos() + 1_000_000_000,
+            before.precision(),
+        )?);
+        let retry = fixture.retry(descriptor, later).await?;
+        let pointer = fixture
+            .target_root
+            .path()
+            .join(artifact_name(NAME, ArtifactKind::Pointer));
+        let checkpoint = std::fs::read(&pointer)?;
+        let failure = transfer(retry).await.err().ok_or("unexpected success")?;
+        assert_eq!(failure.phase(), TransferPhase::Metadata);
+        assert_eq!(failure.side(), TransferSide::Source);
+        let refusal = failure.metadata_refusal().ok_or("lost metadata refusal")?;
+        assert_eq!(refusal.family(), MetadataFamily::Timestamps);
+        assert_eq!(
+            refusal.cause(),
+            RefusalCause::SourceObservationFailed {
+                class: FailureClass::Protocol,
+                transience: Transience::Permanent,
+            }
+        );
+        assert!(!failure.final_destination_changed());
+        assert_eq!(std::fs::read(&pointer)?, checkpoint);
+        assert_eq!(
+            std::fs::read(fixture.target_root.path().join(NAME))?,
+            b"previous target"
+        );
+    }
     Ok(())
 }

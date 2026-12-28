@@ -97,7 +97,7 @@ fn different_time(left: Option<StorageTimestamp>, right: Option<StorageTimestamp
 }
 
 /// A second stat may already contradict the version used to bind the checkpoint.
-/// Compare only evidence returned by both calls, before the copy plan drops read-only fields.
+/// Compare only evidence returned by both calls, including read-only fields absent from the copy plan.
 pub(super) fn validate_bound_times(
     descriptor: &SourceDescriptor,
     observed: Option<&TimestampMetadata>,

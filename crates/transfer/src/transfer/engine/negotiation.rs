@@ -169,10 +169,6 @@ pub(super) async fn copied_metadata_plan(
             failure.message = "observing source metadata failed";
             failure
         })?;
-    super::observation::validate_bound_times(
-        descriptor,
-        observations.observations.timestamps().value(),
-    )?;
     let owner_permitted = owner_permitted(
         |uid, gid| destination.may_set_owner(uid, gid),
         &observations.observations,
@@ -185,7 +181,7 @@ pub(super) async fn copied_metadata_plan(
         observations.mode_without_ownership.is_some(),
         timestamps_stored,
     );
-    compile_copied_metadata_plan(
+    let plan = compile_copied_metadata_plan(
         &MetadataPlanRequest {
             observations: &observations.observations,
             target,
@@ -197,8 +193,13 @@ pub(super) async fn copied_metadata_plan(
         requested.acl() && descriptor.kind == EntryKind::File,
         descriptor.kind,
     )
-    .map(|plan| Some(CopiedMetadataPlan::Automatic(plan)))
-    .map_err(TransferFailure::refused_metadata)
+    .map_err(TransferFailure::refused_metadata)?;
+    // Planning refusals take precedence. Compare the original observations, including ctime.
+    super::observation::validate_bound_times(
+        descriptor,
+        observations.observations.timestamps().value(),
+    )?;
+    Ok(Some(CopiedMetadataPlan::Automatic(plan)))
 }
 
 fn unavailable_roles_plan(
