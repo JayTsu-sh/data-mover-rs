@@ -537,10 +537,10 @@ impl MetadataRole for LocalObservationAdapter {
                 (!cancel.is_cancelled()).then(|| metadata_failure(path, FailureClass::Unsupported)),
             ));
         }
-        if let Some(failed_index) = mutations
-            .iter()
-            .position(MetadataMutation::has_read_only_fields)
-        {
+        if let Some(failed_index) = mutations.iter().position(|mutation| {
+            matches!(mutation, MetadataMutation::Timestamps(value)
+                    if !super::staged::local_timestamps_supported(value))
+        }) {
             return Err(MetadataBatchFailure {
                 failed_index,
                 completed: 0,

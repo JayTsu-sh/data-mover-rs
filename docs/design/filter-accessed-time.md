@@ -63,7 +63,7 @@ finishes the observation before deciding.
 observation-only. The built-in adapters use `has_read_only_fields()` to refuse it in
 `Metadata::apply` and preflight the entire `apply_bound_entry` batch before any destination
 mutation. CIFS maps writable `created` to `CreationTime`. Local and NFS reject it.
-When preflight identifies an invalid timestamp mutation, Local and NFS report its zero-based
+Local and NFS check both fields in batch order. For the first invalid timestamp they report the zero-based
 `failed_index`, `completed = 0` and `write_unconfirmed = false`. This lets the planner record
 the timestamp refusal and resend the other pending families in order. Unsupported binding
 kinds still fail the whole batch.
@@ -188,9 +188,11 @@ changes are accepted rather than bridged:
 - NFS `partially_missing_timestamps_keep_the_returned_field` exercises individual fields on
   both paths. `readonly_times_are_refused_before_direct_or_bound_writes` checks refusal before
   SETATTR. Local and NFS check that a valid mode preceding the invalid timestamp in a bound
-  batch stays untouched and the refusal points at the timestamp. The directory plan tests
-  check that only the unapplied mode is resent. Unix and Windows run the Local direct refusal
-  test with an unchanged mtime. CIFS rejects one direct update combining mtime and change time.
+  batch stays untouched and the refusal points at the timestamp. Local covers each unsupported
+  field alone and both orders of separate created and changed mutations. The directory plan tests
+  check that only the unapplied mode is resent. Unix and Windows check the Local change-time
+  capability against observation and verify that direct refusal preserves mtime. CIFS rejects
+  one direct update combining mtime and change time.
 - The [protected NFS removal contract](../../tests/lab/README.md#protected-nfs-source-removal)
   restores only mtime after a same-size rewrite. It checks identity, mtime and a changed ctime
   before expecting a conflict and verifying the rewritten source remains in place.

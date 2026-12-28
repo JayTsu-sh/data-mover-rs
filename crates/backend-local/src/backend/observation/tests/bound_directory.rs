@@ -256,7 +256,7 @@ async fn bound_directory_metadata_updates_mode_and_time() -> io::Result<()> {
 }
 
 #[tokio::test]
-async fn bound_directory_refuses_readonly_changed_without_touching_mtime() -> io::Result<()> {
+async fn bound_directory_refuses_first_unsupported_timestamp_before_any_write() -> io::Result<()> {
     let root = TestRoot::new()?;
     let directory = root.0.join("directory");
     fs::create_dir(&directory)?;
@@ -271,35 +271,46 @@ async fn bound_directory_refuses_readonly_changed_without_touching_mtime() -> io
     let before = fs::metadata(&directory)?;
     let epoch = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let stamp = system_time_to_timestamp(epoch).ok_or_else(|| io::Error::other("timestamp"))?;
-    let Err(failure) = adapter
-        .apply_bound_entry(
-            EntryKind::Directory,
-            &path,
-            expected,
-            vec![
-                MetadataMutation::Mode(0o700),
-                MetadataMutation::Timestamps(TimestampMetadata {
-                    accessed: None,
-                    modified: Some(stamp),
-                    changed: Some(stamp),
-                    created: None,
-                }),
-            ],
-            CancellationToken::new(),
-        )
-        .await
-    else {
-        panic!("read-only changed must be refused");
+    let times = |changed, created| {
+        MetadataMutation::Timestamps(TimestampMetadata {
+            accessed: None,
+            modified: Some(stamp),
+            changed,
+            created,
+        })
     };
-    assert!(
-        matches!(failure.error, Some(StorageRoleFailure::Entry(error)) if error.class() == FailureClass::Unsupported)
-    );
-    assert_eq!(failure.failed_index, 1);
-    assert_eq!(failure.completed, 0);
-    assert!(!failure.write_unconfirmed);
-    let after = fs::metadata(&directory)?;
-    assert_eq!(after.permissions().mode(), before.permissions().mode());
-    assert_eq!(after.modified()?, before.modified()?);
+    let changed = times(Some(stamp), None);
+    let created = times(None, Some(stamp));
+    for batch in [
+        vec![changed.clone()],
+        vec![created.clone()],
+        vec![created.clone(), changed.clone()],
+        vec![changed, created],
+    ] {
+        let mut mutations = vec![MetadataMutation::Mode(0o700)];
+        mutations.extend(batch);
+        let Err(failure) = adapter
+            .apply_bound_entry(
+                EntryKind::Directory,
+                &path,
+                expected,
+                mutations,
+                CancellationToken::new(),
+            )
+            .await
+        else {
+            panic!("unsupported timestamps must be refused");
+        };
+        assert!(
+            matches!(failure.error, Some(StorageRoleFailure::Entry(error)) if error.class() == FailureClass::Unsupported)
+        );
+        assert_eq!(failure.failed_index, 1);
+        assert_eq!(failure.completed, 0);
+        assert!(!failure.write_unconfirmed);
+        let after = fs::metadata(&directory)?;
+        assert_eq!(after.permissions().mode(), before.permissions().mode());
+        assert_eq!(after.modified()?, before.modified()?);
+    }
     Ok(())
 }
 
