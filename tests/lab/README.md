@@ -323,10 +323,8 @@ provide client-scoped configuration for that backend. The keytab must be mounted
 into the process running the test and is never embedded in the URL. Stateful HDFS
 cases run with one test thread to limit contention for the shared DataNodes
 while creating, appending, deleting blocks and recovering leases.
-Root lifecycle cases use `LAB_HDFS_ADMIN_USER` (default
-`hdfs/hdfs-namenode@HDFS.LOCAL`) only to create
-and remove their isolated `/tmp/data-mover-nightly` namespace; read-only smoke
-coverage continues to use the user embedded in `LAB_HDFS_LOCATION`.
+Root lifecycle cases use the selected lab's `LAB_HDFS_ADMIN_USER` within the
+isolated run root. Read-only smoke coverage uses the user in `LAB_HDFS_LOCATION`.
 
 By default, Nightly and Release check out the same pinned JayTsu-sh/deepsync-rs lab tunnel for the
 functional HDFS checks against `hdfscluster`. The tunnel supplies the logical
@@ -404,11 +402,12 @@ changed), then runs the cluster-free API/config/error contracts. Nightly invokes
 the same entry point with `--nightly --run-id "$RUN_ID"`, which additionally
 runs the complete real HDFS lab. A new resolved commit is accepted only after those contracts, bounded
 streaming tests, the Windows build job, and the real lab all pass.
-Both HDFS runners require a validated `nightly-*` or `release-*` identifier and
-derive exactly one remote root at
-`/tmp/data-mover-{nightly|release}/<run-id>/hdfs`. Every HDFS fixture is a
-validated child of that root, and an EXIT trap performs idempotent exact-root
-cleanup. Manual runs must therefore supply their own unique safe ID, for
+Both HDFS runners require a validated `nightly-*` or `release-*` identifier.
+The remote root is `data-mover-{nightly|release}/<run-id>/hdfs` beneath
+`/tmp/terrasync-nightly/terrasync-lab-ci` in shared mode or `/tmp` in dedicated mode.
+Local smoke fixtures use `<temp-dir>/data-mover-lab/<run-id>/hdfs/<case>` in either mode.
+Every remote HDFS fixture is a validated child of that root. An EXIT trap performs
+idempotent exact-root cleanup. Manual runs must therefore supply their own unique safe ID, for
 example `nightly-local-$(date +%s)-$$`; no shared fallback namespace exists.
 `run-hdfs-s3-metadata.sh <run-id>` adds the real S3-to-HDFS metadata contract using the
 standard `LAB_S3_ACCESS_KEY`, `LAB_S3_SECRET_KEY`, and `LAB_S3_BUCKET` secrets.
@@ -437,9 +436,11 @@ session-limited effective `wsize`.
 
 `run-nfs3-contract.sh <run-id>` is the dedicated `DM-NFS3-CONTRACT` gate. It bypasses
 the legacy storage enum and validates the public NFS role handle, protocol-neutral traversal,
-POSIX ACL observation when the mount supports it, typed unsupported metadata, streaming
-overwrite publication, and recovery
-of a remotely re-observed durable prefix after a fresh mount.
+POSIX ACL observation when the mount supports it, streaming overwrite publication, and
+recovery of a remotely re-observed durable prefix after a fresh mount. Across all three
+NFS versions, traversal requests extended attributes. An advertised family must return a
+value (possibly an empty list for xattrs), and an unadvertised family must return typed
+`Unsupported`. Failed observations fail the gate.
 
 `run-nfs40-contract.sh <run-id>` is the independent `DM-NFS40-CONTRACT` gate against the
 DXN `10.128.135.141:/labenv-nfs` fixture using the exact `version=4.0` selector. The runner must be
@@ -451,14 +452,13 @@ observed and SETACL must succeed with identical ACL read-back, both through raw 
 through a fresh production role connection. The fixture must support this round-trip;
 `--expect-setacl-unsupported` is reserved for explicitly unsupported fixtures, not selected by
 the nightly runner. Typed permanent `Unsupported` mapping is covered by a cluster-free
-metadata-adapter test. Named attributes are also typed `Unsupported`.
+metadata-adapter test.
 
 `run-nfs41-contract.sh <run-id>` is the independent `DM-NFS41-CONTRACT` gate across the source
 and destination Linux NFS servers using exact `version=4.1` URLs. It replaces a source directory
 after the role has cached its old file handle, then covers ACL operation results, traversal,
 streaming integrity, in-flight cancellation, restart upload, reconnect recovery, and competing
-recovery claims. Named attributes must return typed `Unsupported` until the adapter implements
-that operation.
+recovery claims. Both NFSv4 fixtures require NFSv4-encoded ACL observations.
 
 For NFSv4 cancellation, restart is a new transfer attempt on freshly connected
 source and destination handles. The native client can fence session slots whose
@@ -959,8 +959,14 @@ The self-hosted runner may provide `LAB_S3_ACCESS_KEY` and
 `LAB_S3_SECRET_KEY`. When both are absent, the lab reads the active values from
 `/etc/default/rustfs` over the existing root SSH channel, verifies that source
 and destination use the same credentials, and exports them only to the current
-test process. A partially supplied pair is rejected. Credentials must not be
+test process. The non-HDFS cleanup step loads them again in its own process. Incomplete
+or missing credentials fail cleanup while the independent NFS cleanup still runs. Credentials must not be
 committed, printed, or written to artifacts.
+
+Both S3 contract scripts put the run prefix in the storage URL. The source key
+`objects/published.bin` and the native destination `copy-target/objects/published.bin`
+therefore share the same cleanup scope. Cleanup attempts both multipart abort and object
+deletion. DXN also lists both again before recording a passing result.
 
 `run-s3-architecture-contract.sh` is the `DM-S3-CONTRACT` gate for the
 ArchitectureReady roles. It exercises multipart staging, interruption and

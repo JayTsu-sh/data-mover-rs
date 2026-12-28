@@ -189,9 +189,11 @@ before prepare and during an active source read.
 
 The gate uses the public role-based storage, traversal, and transfer seams. It covers
 mount/reconnect, stable-write durability, file handles, symlink observation, streaming
-rename/replace, safe RPC retry, and checkpoint recovery after reconnect. The current NFSv3
-protocol adapter reports ACL and xattr as typed `Unsupported`; the gate verifies that truth
-without issuing unavailable enrichment calls.
+rename/replace, safe RPC retry, and checkpoint recovery after reconnect. Traversal checks
+the mount's advertised observation capabilities. A mount advertising POSIX ACLs must
+return a POSIX ACL value.
+A mount advertising extended attributes must return a value, which may be an empty list.
+Each unadvertised family must return typed `Unsupported`. A failed observation fails the gate.
 
 ### NFSv4.0
 
@@ -201,13 +203,13 @@ without issuing unavailable enrichment calls.
 
 The gate independently covers v4.0 state/reconnect, file handles, stable writes, ACL/xattr,
 rename/replace, replay safety, and recovery. ACL support is determined by the actual GETACL and
-SETACL results, not by a backend-name branch or a capability short-circuit. The current DXN
-fixture must pass GETACL/SETACL with identical read-back through both raw `nfs-rs` and a fresh
-production role connection. Historical `Unsupported` observations do not override current
+SETACL results. The DXN CI fixture on `10.128.135.141:/labenv-nfs` must pass GETACL/SETACL
+with identical read-back through both raw `nfs-rs` and a fresh production role connection.
+Historical `Unsupported` observations do not override current
 operation results. Explicitly unsupported fixtures can select `--expect-setacl-unsupported`;
 cluster-free tests independently verify typed permanent `Unsupported` mapping.
-Named attributes are typed `Unsupported` on the current v4.0 adapter. NFSv3 or v4.1 evidence
-cannot substitute.
+Traversal requires an NFSv4 ACL value. Named attributes must return a value when
+advertised by the mount and typed `Unsupported` otherwise. NFSv3 or v4.1 evidence cannot substitute.
 
 ### NFSv4.1
 
@@ -217,8 +219,8 @@ cannot substitute.
 
 The gate independently covers v4.1 sessions/state, file handles, reconnect, stable writes,
 operation-result ACL behavior, rename/replace, replay safety, in-flight cancellation, restart
-upload, and recovery. Named attributes are typed `Unsupported` by the current adapter and are
-requested by the gate so the result cannot be inferred from the NFS minor version.
+upload, and recovery. Traversal requires an NFSv4 ACL value. The gate requests named
+attributes and requires a value when advertised by the mount and typed `Unsupported` otherwise.
 
 ### CIFS / ONTAP FAS2750
 

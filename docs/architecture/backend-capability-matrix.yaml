@@ -75,8 +75,8 @@ profiles:
       hardlink_topology: unsupported
       rename: required
       delete: required
-      acl: {state: unsupported, reason: current_nfs3_protocol_adapter_has_no_acl_operation}
-      xattr: {state: unsupported, reason: current_nfs3_protocol_adapter_has_no_xattr_operation}
+      acl: {state: instance_operation_result, observation: posix_acl_when_negotiated, otherwise: typed_unsupported}
+      xattr: {state: instance_operation_result, observation: named_attributes_when_negotiated, otherwise: typed_unsupported}
       tags: not_applicable
       uid_gid_mode: required
       timestamps: required
@@ -109,8 +109,8 @@ profiles:
       hardlink_topology: unsupported
       rename: required
       delete: required
-      acl: {state: instance_operation_result, dxn: {get: supported, set: unsupported}, fas2750: supported}
-      xattr: {state: unsupported, reason: current_nfs40_protocol_adapter_has_no_named_attribute_operation}
+      acl: {state: instance_operation_result, dxn_ci_141: {get: required, set: required, readback: required}, fas2750: supported}
+      xattr: {state: instance_operation_result, observation: named_attributes_when_negotiated, otherwise: typed_unsupported}
       tags: not_applicable
       uid_gid_mode: required
       timestamps: required
@@ -144,7 +144,7 @@ profiles:
       rename: required
       delete: required
       acl: required
-      xattr: {state: unsupported, reason: current_nfs41_protocol_adapter_has_no_named_attribute_operation}
+      xattr: {state: instance_operation_result, observation: named_attributes_when_negotiated, otherwise: typed_unsupported}
       tags: not_applicable
       uid_gid_mode: required
       timestamps: required
