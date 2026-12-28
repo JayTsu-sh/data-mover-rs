@@ -244,7 +244,7 @@ async fn nightly_lab_local_source_metadata_to_hdfs_policies() -> TestResult {
     use data_mover::transfer::ReadBackVerification;
 
     let (raw, destination) = fixture("local-source-metadata-policies").await?;
-    let local_root = hdfs_lab_local_path("local-source-metadata-policies")?;
+    let local_root = hdfs_lab_root()?.local_path("local-source-metadata-policies")?;
     tokio::fs::create_dir_all(&local_root).await?;
     let source_path = local_root.join("source");
     tokio::fs::write(&source_path, b"local metadata payload").await?;
