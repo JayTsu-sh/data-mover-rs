@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use super::{
     CompareOp, FilterASTNode, FilterCondition, FilterExpression, TimeValue, parse_filter_expression,
 };
+use crate::model::TimestampField;
 use crate::{Result, error::StorageError};
 
 type NodeId = usize;
@@ -17,13 +18,24 @@ enum ConditionKey<'a> {
     Name(CompareOp, &'a str),
     Path(CompareOp, &'a str),
     Type(CompareOp, &'a str),
-    ModifiedRelative(CompareOp, u64),
-    ModifiedAbsolute(CompareOp, i64),
-    AccessedRelative(CompareOp, u64),
-    AccessedAbsolute(CompareOp, i64),
+    RelativeTime(TimestampField, CompareOp, u64),
+    AbsoluteTime(TimestampField, CompareOp, i64),
     Size(CompareOp, u64),
     Extension(CompareOp, &'a str),
     DirDate(CompareOp, i64),
+}
+
+impl ConditionKey<'_> {
+    fn time(field: TimestampField, operator: CompareOp, value: &TimeValue) -> Self {
+        match value {
+            TimeValue::RelativeDays(days) => {
+                // Numeric equality treats positive and negative zero alike.
+                let bits = if *days == 0.0 { 0 } else { days.to_bits() };
+                Self::RelativeTime(field, operator, bits)
+            }
+            TimeValue::AbsoluteEpoch(epoch) => Self::AbsoluteTime(field, operator, *epoch),
+        }
+    }
 }
 
 impl<'a> From<&'a FilterCondition> for ConditionKey<'a> {
@@ -36,26 +48,11 @@ impl<'a> From<&'a FilterCondition> for ConditionKey<'a> {
                 ..
             } => Self::Path(*operator, raw_value),
             FilterCondition::Type { operator, value } => Self::Type(*operator, value),
-            FilterCondition::Modified { operator, value }
-            | FilterCondition::Accessed { operator, value } => {
-                let (relative, absolute) = match condition {
-                    FilterCondition::Modified { .. } => (
-                        Self::ModifiedRelative as fn(CompareOp, u64) -> Self,
-                        Self::ModifiedAbsolute as fn(CompareOp, i64) -> Self,
-                    ),
-                    _ => (
-                        Self::AccessedRelative as fn(CompareOp, u64) -> Self,
-                        Self::AccessedAbsolute as fn(CompareOp, i64) -> Self,
-                    ),
-                };
-                match value {
-                    TimeValue::RelativeDays(days) => {
-                        // Numeric equality treats positive and negative zero alike.
-                        let bits = if *days == 0.0 { 0 } else { days.to_bits() };
-                        relative(*operator, bits)
-                    }
-                    TimeValue::AbsoluteEpoch(epoch) => absolute(*operator, *epoch),
-                }
+            FilterCondition::Modified { operator, value } => {
+                Self::time(TimestampField::Modified, *operator, value)
+            }
+            FilterCondition::Accessed { operator, value } => {
+                Self::time(TimestampField::Accessed, *operator, value)
             }
             FilterCondition::Size { operator, value } => Self::Size(*operator, *value),
             FilterCondition::Extension { operator, pattern } => {
@@ -439,6 +436,8 @@ mod tests {
         assert_equivalence("accessed < 3d", "accessed < 3.0", true);
         assert_equivalence("accessed < 3d", "accessed <= 3d", false);
         assert_equivalence("modified < 3d", "accessed < 3d", false);
+        assert_equivalence("modified == 20250115", "accessed == 20250115", false);
+        assert_equivalence("accessed == 20250115", "accessed == '2025-01-15'", true);
         assert_equivalence("size > 100", "size < 100", false);
     }
 

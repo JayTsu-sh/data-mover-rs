@@ -211,18 +211,20 @@ fn test_accessed_has_condition_and_referenced_fields() {
     let expr = FilterExpression::parse("accessed < 3d and name == \"*.txt\"").assert_value("parse");
     assert!(expr.referenced_fields().accessed);
     assert!(expr.has_relative_time_condition());
-    assert!(expr.referenced_fields().accessed);
     assert!(!expr.referenced_fields().modified);
 
     let absolute = FilterExpression::parse("accessed >= '2025-01-15'").assert_value("parse");
     assert!(absolute.referenced_fields().accessed);
     assert!(!absolute.has_relative_time_condition());
-    assert!(absolute.referenced_fields().accessed);
 
     let modified = FilterExpression::parse("modified < 3d").assert_value("parse");
     assert!(!modified.referenced_fields().accessed);
-    assert!(!modified.referenced_fields().accessed);
     assert!(modified.referenced_fields().modified);
+
+    let combined = FilterExpression::parse("modified < 3d or accessed >= 20250115")
+        .assert_value("parse")
+        .referenced_fields();
+    assert!(combined.modified && combined.accessed);
 }
 
 #[test]

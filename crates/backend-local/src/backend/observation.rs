@@ -9,6 +9,8 @@ use std::{collections::HashMap, time::Duration};
 
 use async_trait::async_trait;
 use cap_std::ambient_authority;
+#[cfg(unix)]
+use cap_std::fs::MetadataExt as _;
 use cap_std::fs::{Dir, Metadata};
 #[cfg(unix)]
 use tokio_util::sync::CancellationToken;
@@ -30,6 +32,8 @@ use crate::storage::MetadataBatchFailure;
 use crate::storage::{
     Metadata as MetadataRole, MetadataMutation, SourceDescriptor, StorageRoleFailure,
 };
+#[cfg(unix)]
+use crate::time_util::NANOS_PER_SEC;
 
 #[cfg(unix)]
 mod bound_entry;
@@ -644,7 +648,6 @@ fn inline_ownership(
     mode: ObservationMode,
     metadata: &Metadata,
 ) -> MetadataObservation<OwnershipMode> {
-    use cap_std::fs::MetadataExt as _;
     inline_value(
         mode,
         OwnershipMode {
@@ -696,9 +699,8 @@ pub(super) fn timestamp_metadata(metadata: &Metadata) -> TimestampMetadata {
 /// exposes it here.
 #[cfg(unix)]
 fn changed_time(metadata: &Metadata) -> Option<StorageTimestamp> {
-    use cap_std::fs::MetadataExt as _;
     let nanos = i128::from(metadata.ctime())
-        .checked_mul(1_000_000_000)?
+        .checked_mul(i128::from(NANOS_PER_SEC))?
         .checked_add(i128::from(metadata.ctime_nsec()))?;
     StorageTimestamp::new(nanos, TimePrecision::Nanoseconds).ok()
 }
@@ -827,7 +829,6 @@ pub fn source_identity(
     _path: &StoragePath,
     metadata: &Metadata,
 ) -> Result<SourceIdentity, StorageRoleFailure> {
-    use cap_std::fs::MetadataExt as _;
     Ok(SourceIdentity::from_u64_pair_le(
         backend.clone(),
         IdentityStrength::StableWithinBackend,
@@ -951,7 +952,6 @@ pub(super) fn content_version(metadata: &Metadata) -> bytes::Bytes {
     let mut version = Vec::new();
     #[cfg(unix)]
     {
-        use cap_std::fs::MetadataExt as _;
         for value in [
             metadata.mtime(),
             metadata.mtime_nsec(),
