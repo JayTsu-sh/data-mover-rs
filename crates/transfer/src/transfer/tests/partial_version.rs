@@ -108,6 +108,30 @@ impl Interrupted {
         })
     }
 
+    fn changed_evidence(
+        &self,
+        change_mtime: bool,
+    ) -> TestResult<(SourceDescriptor, TimestampMetadata)> {
+        let mut descriptor = self.original.clone();
+        let times = descriptor
+            .inline_timestamps
+            .as_mut()
+            .ok_or("missing original times")?;
+        times.accessed = None;
+        let mut later = *times;
+        let field = if change_mtime {
+            &mut later.modified
+        } else {
+            &mut later.changed
+        };
+        let before = field.ok_or("missing original evidence")?;
+        *field = Some(StorageTimestamp::new(
+            before.unix_nanos() + 1_000_000_000,
+            before.precision(),
+        )?);
+        Ok((descriptor, later))
+    }
+
     async fn retry(
         &self,
         descriptor: SourceDescriptor,
@@ -245,23 +269,7 @@ async fn bound_stat_change_refuses_old_prefix_even_with_nonempty_version() -> Te
     for verification in CHECKS {
         let fixture = Interrupted::new(verification, Duration::ZERO).await?;
         for change_mtime in [false, true] {
-            let mut descriptor = fixture.original.clone();
-            let times = descriptor
-                .inline_timestamps
-                .as_mut()
-                .ok_or("missing original times")?;
-            times.accessed = None;
-            let mut later = *times;
-            let field = if change_mtime {
-                &mut later.modified
-            } else {
-                &mut later.changed
-            };
-            let before = field.ok_or("missing original evidence")?;
-            *field = Some(StorageTimestamp::new(
-                before.unix_nanos() + 1_000_000_000,
-                before.precision(),
-            )?);
+            let (descriptor, later) = fixture.changed_evidence(change_mtime)?;
             let retry = fixture.retry(descriptor, later).await?;
             fixture
                 .assert_rejected(retry, FailureClass::Conflict)
@@ -295,19 +303,8 @@ async fn metadata_failure_precedes_missing_recovery_evidence() -> TestResult {
 async fn missing_mtime_refusal_precedes_changed_ctime() -> TestResult {
     for verification in CHECKS {
         let fixture = Interrupted::new(verification, Duration::ZERO).await?;
-        let mut descriptor = fixture.original.clone();
-        let times = descriptor
-            .inline_timestamps
-            .as_mut()
-            .ok_or("missing original times")?;
-        times.accessed = None;
-        let mut later = *times;
-        let before = later.changed.ok_or("missing original ctime")?;
+        let (descriptor, mut later) = fixture.changed_evidence(false)?;
         later.modified = None;
-        later.changed = Some(StorageTimestamp::new(
-            before.unix_nanos() + 1_000_000_000,
-            before.precision(),
-        )?);
         let retry = fixture.retry(descriptor, later).await?;
         let pointer = fixture
             .target_root
