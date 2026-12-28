@@ -73,6 +73,8 @@ use the returned fields even when another field is missing. For automatic and ca
 requiring a stored mtime, a nonempty partial timestamp value without mtime fails plan compilation
 with a permanent protocol error. This preserves the object-store case where all timestamps are
 absent. The general planner reports dropped fields without queuing an empty timestamp mutation.
+An empty or change-only observation has no writable times to lose. For a timestamp target
+marked `NotApplicable`, all three copy policies report `NotApplicable` with no loss or skip.
 
 | backend | `accessed` | `modified` | `changed` | `created` |
 |---|---|---|---|---|

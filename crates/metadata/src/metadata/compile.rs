@@ -474,16 +474,7 @@ fn compile_timestamps(
         ),
     };
     if mapped == NO_TIMES {
-        if !losses.is_empty() {
-            // Report dropped fields without issuing an empty timestamp update.
-            return drop_with_losses(plan, family, policy, losses);
-        }
-        // A source such as an object without Last-Modified supplied no writable time.
-        plan.mappings.push(FamilyMapping {
-            family,
-            decision: MappingDecision::NotApplicable,
-        });
-        return Ok(());
+        return drop_with_losses(plan, family, policy, losses);
     }
     if losses.is_empty() {
         exact(plan, family, MetadataMutation::Timestamps(mapped));
@@ -610,6 +601,15 @@ fn drop_with_losses(
     losses: Vec<SemanticLoss>,
 ) -> Result<(), MetadataPlanError> {
     match policy {
+        // Nothing to lose — no value was there to drop — so nothing for a policy to refuse, and
+        // "lossy" or "omitted" would both misreport it.
+        _ if losses.is_empty() => {
+            plan.mappings.push(FamilyMapping {
+                family,
+                decision: MappingDecision::NotApplicable,
+            });
+            Ok(())
+        }
         MetadataPolicy::AllowKnownLoss | MetadataPolicy::BestEffort => {
             plan.losses
                 .0
@@ -617,15 +617,6 @@ fn drop_with_losses(
             plan.mappings.push(FamilyMapping {
                 family,
                 decision: MappingDecision::Lossy(losses),
-            });
-            Ok(())
-        }
-        // Nothing to lose — no value was there to drop — so nothing for a policy to refuse, and
-        // "lossy" or "omitted" would both misreport it.
-        _ if losses.is_empty() => {
-            plan.mappings.push(FamilyMapping {
-                family,
-                decision: MappingDecision::NotApplicable,
             });
             Ok(())
         }

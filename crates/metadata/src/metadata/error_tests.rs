@@ -126,41 +126,42 @@ fn a_rejected_loss_names_the_loss() {
     );
 }
 
-/// A destination where timestamps do not apply, and a source with none to give: nothing is lost,
-/// so no policy has anything to refuse, and the report must not call it lossy or omitted.
+/// Read-only change time is evidence, so a source with only that time has nothing to lose.
 #[test]
 fn nothing_to_lose_is_not_applicable_under_any_policy() {
-    let observations = MetadataObservations::new(
-        value(AclMetadata::new(AclEncoding::Posix, vec![1]).unwrap()),
-        value(Vec::new()),
-        value(vec![ObjectTag::new("class", "secret").unwrap()]),
-        value(OwnershipMode {
-            uid: 1000,
-            gid: 1001,
-            mode: 0o640,
-        }),
-        value(TimestampMetadata {
+    let stamp = StorageTimestamp::new(1_000_000_000, TimePrecision::Nanoseconds).unwrap();
+    for changed in [None, Some(stamp)] {
+        let mut observations = MetadataObservations::default();
+        observations.set_timestamps(value(TimestampMetadata {
             accessed: None,
             modified: None,
-            changed: None,
+            changed,
             created: None,
-        }),
-    )
-    .unwrap();
-    let plan = compile_metadata_plan(&MetadataPlanRequest {
-        observations: &observations,
-        target: MetadataTarget {
-            timestamps: TimestampTargetCapability::NotApplicable,
-            ..exact_target()
-        },
-        policies: all_exact(),
-        principal_mapper: None,
-    })
-    .unwrap();
-    assert_eq!(
-        decision_for(&plan, MetadataFamily::Timestamps),
-        MappingDecision::NotApplicable
-    );
+        }));
+        for policy in [
+            MetadataPolicy::RequireExact,
+            MetadataPolicy::AllowKnownLoss,
+            MetadataPolicy::BestEffort,
+        ] {
+            let plan = compile_metadata_plan(&MetadataPlanRequest {
+                observations: &observations,
+                target: MetadataTarget {
+                    timestamps: TimestampTargetCapability::NotApplicable,
+                    ..exact_target()
+                },
+                policies: MetadataPolicies::default().with_timestamps(policy),
+                principal_mapper: None,
+            })
+            .unwrap();
+            assert_eq!(
+                decision_for(&plan, MetadataFamily::Timestamps),
+                MappingDecision::NotApplicable
+            );
+            assert!(!plan.has_mutations());
+            assert!(plan.loss_report().is_empty());
+            assert_eq!(plan.skipped(), []);
+        }
+    }
 }
 
 /// Differing encodings are about how the two ends pair, not one end lacking something.
