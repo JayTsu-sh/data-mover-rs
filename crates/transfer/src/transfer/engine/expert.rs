@@ -647,9 +647,11 @@ async fn prepare_destination_stage(
     let spec = at_destination::Spec {
         policy: request.transfer_policy,
         identity: request.identity,
-        resumable: request.transfer_policy == TransferPolicy::Checkpointed && recovery_enabled,
+        discovery: at_destination::Discovery {
+            resumable: recovery_enabled,
+            checkpoint_hash: false,
+        },
         recoverable: recovery_enabled,
-        checkpoint_hash: false,
         cancel: request.cancel.clone(),
     };
     let prepare = PrepareRequest {

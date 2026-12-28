@@ -50,15 +50,30 @@ pub(super) fn acquire_for(
     })
 }
 
+/// One decision for source validation and destination prepare, including hash-only discovery.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Discovery {
+    pub(super) resumable: bool,
+    pub(super) checkpoint_hash: bool,
+}
+
+impl Discovery {
+    pub(super) fn mode(self) -> ResumeMode {
+        if self.resumable || self.checkpoint_hash {
+            ResumeMode::Discover
+        } else {
+            ResumeMode::Restart
+        }
+    }
+}
+
 /// What an at-destination prepare needs beyond the stage inputs.
 pub(super) struct Spec {
     pub(super) policy: TransferPolicy,
     pub(super) identity: TransferIdentity,
-    /// Whether an equal binding found at the destination may be continued.
-    pub(super) resumable: bool,
+    pub(super) discovery: Discovery,
     /// Whether a fresh stage writes its pointer from the start.
     pub(super) recoverable: bool,
-    pub(super) checkpoint_hash: bool,
     pub(super) cancel: CancellationToken,
 }
 
@@ -76,16 +91,8 @@ pub(super) async fn prepare(
     let spec = Spec {
         policy: request.transfer_policy,
         identity: request.identity(),
-        // Only a checkpointed transfer that keeps checkpoints may continue a stage; AtomicReplace
-        // cleans up whatever it finds and starts from zero. Direct writes the final file in place
-        // through `prepare_direct`; a destination that keeps artifacts cleans them there (Local
-        // since ADR-0006 C9c).
-        resumable: request.transfer_policy == TransferPolicy::Checkpointed
-            && (plan.recovery_enabled || plan.automatic_interval.is_some()),
+        discovery: plan.discovery,
         recoverable: plan.recovery_enabled,
-        checkpoint_hash: request.transfer_policy == TransferPolicy::Checkpointed
-            && destination.supports_hash_checkpoint()
-            && destination.resumable_at_destination(),
         cancel: request.cancel.clone(),
     };
     let prepare = PrepareRequest {
@@ -115,14 +122,10 @@ pub(super) async fn prepare_with(
         destination
             .prepare_at_destination(
                 DestinationPrepareRequest::new(prepare, *spec.identity.as_bytes())
-                    .with_resume(if spec.resumable || spec.checkpoint_hash {
-                        ResumeMode::Discover
-                    } else {
-                        ResumeMode::Restart
-                    })
+                    .with_resume(spec.discovery.mode())
                     .with_recoverable(spec.recoverable)
-                    .with_checkpoint_hash(spec.checkpoint_hash)
-                    .with_legacy_restart(!spec.resumable),
+                    .with_checkpoint_hash(spec.discovery.checkpoint_hash)
+                    .with_legacy_restart(!spec.discovery.resumable),
             )
             .await
     };

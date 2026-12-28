@@ -10,7 +10,8 @@ use super::{
 };
 use crate::model::{EntryKind, StoragePath};
 use crate::storage::{
-    NativePair, PreparedStage, ReadSource, SourceDescriptor, SourceQosBudget, StagedDestination,
+    NativePair, PreparedStage, ReadSource, ResumeMode, SourceDescriptor, SourceQosBudget,
+    StagedDestination,
 };
 use crate::transfer::identity::{BindingSource, binding_hash};
 use crate::transfer::{TransferIdentity, TransferPolicy, TransferRequest};
@@ -106,22 +107,21 @@ pub(super) fn plan_request(
             plan.automatic_interval = Some(interval);
         }
     }
-    if request.transfer_policy == TransferPolicy::Checkpointed
-        && !destination.resumable_at_destination()
-    {
-        // Nothing is looked for or kept at the destination: the prepare restarts (`resumable` in
-        // `at_destination::prepare` follows from these two), every attempt starts from zero, and
-        // the outcome says why whatever the size or route.
-        plan.recovery_enabled = false;
-        plan.automatic_interval = None;
-        plan.effective_recovery = EffectiveRecovery::UnsupportedByDestination;
-    } else if request.transfer_policy == TransferPolicy::Checkpointed
-        && (plan.recovery_enabled
-            || plan.automatic_interval.is_some()
-            || native_pair.is_some()
-            || destination.supports_hash_checkpoint())
-    {
-        // Hash discovery can find an older checkpoint even below today's creation threshold.
+    if request.transfer_policy == TransferPolicy::Checkpointed {
+        if destination.resumable_at_destination() {
+            plan.discovery = super::at_destination::Discovery {
+                resumable: native_pair.is_some()
+                    || plan.recovery_enabled
+                    || plan.automatic_interval.is_some(),
+                checkpoint_hash: destination.supports_hash_checkpoint(),
+            };
+        } else {
+            plan.recovery_enabled = false;
+            plan.automatic_interval = None;
+            plan.effective_recovery = EffectiveRecovery::UnsupportedByDestination;
+        }
+    }
+    if plan.discovery.mode() == ResumeMode::Discover {
         super::observation::validate_recovery_source(descriptor)?;
     }
     Ok((plan, native_pair))
@@ -235,6 +235,7 @@ pub(super) fn plan_transfer(
     })?;
     let chunk_bytes = backend_chunk_bytes.max(1);
     Ok(TransferPlan {
+        discovery: super::at_destination::Discovery::default(),
         data_path: if native {
             TransferDataPath::Native
         } else {

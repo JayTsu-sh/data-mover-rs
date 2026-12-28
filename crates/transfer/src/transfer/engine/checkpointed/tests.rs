@@ -98,6 +98,7 @@ fn request() -> TransferRequest {
 
 fn plan(size: u64) -> TransferPlan {
     TransferPlan {
+        discovery: super::super::at_destination::Discovery::default(),
         data_path: super::super::TransferDataPath::Streaming,
         source_size: size,
         chunk_bytes: 4,

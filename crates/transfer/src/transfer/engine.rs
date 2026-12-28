@@ -119,6 +119,7 @@ pub(crate) enum TransferDataPath {
 
 #[derive(Clone, Copy)]
 struct TransferPlan {
+    discovery: at_destination::Discovery,
     data_path: TransferDataPath,
     source_size: u64,
     chunk_bytes: usize,

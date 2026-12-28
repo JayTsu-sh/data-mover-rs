@@ -7,7 +7,7 @@ use super::{
 };
 use crate::storage::{
     DestinationPrepareRequest, FinalDestination, NativeSourceBinding, NativeStageEvidence,
-    PrepareRequest, PreparedStage, ResumeMode, StorageRoleFailure, WriteEvidence,
+    PrepareRequest, PreparedStage, StorageRoleFailure, WriteEvidence,
 };
 
 pub(super) fn eligible_native_pair(request: &TransferRequest) -> Option<NativePair> {
@@ -71,13 +71,6 @@ async fn prepare_native_destination(
     input: &NativeTransferInput,
     prepare: PrepareRequest,
 ) -> Result<PreparedStage, StorageRoleFailure> {
-    let resume = if request.transfer_policy == TransferPolicy::Checkpointed
-        && input.destination.resumable_at_destination()
-    {
-        ResumeMode::Discover
-    } else {
-        ResumeMode::Restart
-    };
     if request.transfer_policy == TransferPolicy::Direct {
         input
             .destination
@@ -88,9 +81,9 @@ async fn prepare_native_destination(
             .pair
             .prepare_native(
                 DestinationPrepareRequest::new(prepare, *request.identity().as_bytes())
-                    .with_resume(resume)
+                    .with_resume(input.plan.discovery.mode())
                     .with_recoverable(false)
-                    .with_checkpoint_hash(defer_source_hash(request, input)),
+                    .with_checkpoint_hash(input.plan.discovery.checkpoint_hash),
             )
             .await
     }
@@ -110,7 +103,7 @@ pub(super) async fn transfer_native(
         })?;
     let digest = initial_digest(request, &input).await?;
     let mut stage = prepare_native_stage(request, &input, lease).await?;
-    if (stage.restored_checkpoint().is_some() || hash_checkpoint_eligible(request, &input))
+    if (stage.restored_checkpoint().is_some() || hash_checkpoint_eligible(&input))
         && input.destination.stage_supports_hash_checkpoint(&stage)
     {
         let binding = super::negotiation::checkpoint_metadata_binding(
@@ -134,7 +127,7 @@ async fn initial_digest(
     request: &TransferRequest,
     input: &NativeTransferInput,
 ) -> Result<Option<[u8; 32]>, TransferFailure> {
-    if request.needs_source_digest() && !defer_source_hash(request, input) {
+    if request.needs_source_digest() && !input.plan.discovery.checkpoint_hash {
         return hash_source(
             &*input.source,
             &input.descriptor,
@@ -154,8 +147,7 @@ async fn prepared_digest(
     stage: &PreparedStage,
     digest: Option<[u8; 32]>,
 ) -> Result<Option<[u8; 32]>, TransferFailure> {
-    let checkpoint_hash =
-        stage.restored_checkpoint().is_some() || hash_checkpoint_eligible(request, input);
+    let checkpoint_hash = stage.restored_checkpoint().is_some() || hash_checkpoint_eligible(input);
     if checkpoint_hash && input.destination.stage_supports_hash_checkpoint(stage) {
         return super::checkpointed::hash_only(
             request,
@@ -169,7 +161,7 @@ async fn prepared_digest(
         .await
         .map(Some);
     }
-    if defer_source_hash(request, input) && request.needs_source_digest() {
+    if input.plan.discovery.checkpoint_hash && request.needs_source_digest() {
         return hash_source(
             &*input.source,
             &input.descriptor,
@@ -229,9 +221,8 @@ async fn copy_and_finish(
     finish_native(request, input, stage, native, digest).await
 }
 
-fn hash_checkpoint_eligible(request: &TransferRequest, input: &NativeTransferInput) -> bool {
-    request.transfer_policy == TransferPolicy::Checkpointed
-        && input.destination.supports_hash_checkpoint()
+fn hash_checkpoint_eligible(input: &NativeTransferInput) -> bool {
+    input.plan.discovery.checkpoint_hash
         && input.pair.supports_hash_checkpoint(&input.descriptor)
         && input.descriptor.size.is_some_and(|size| {
             size > input.source.maximum_read_chunk_bytes() as u64
@@ -240,12 +231,6 @@ fn hash_checkpoint_eligible(request: &TransferRequest, input: &NativeTransferInp
                     .automatic_checkpoint_interval_bytes()
                     .is_none_or(|interval| size > interval)
         })
-}
-
-fn defer_source_hash(request: &TransferRequest, input: &NativeTransferInput) -> bool {
-    request.transfer_policy == TransferPolicy::Checkpointed
-        && input.destination.supports_hash_checkpoint()
-        && input.destination.resumable_at_destination()
 }
 
 fn native_failure(
