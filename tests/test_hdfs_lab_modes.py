@@ -80,32 +80,36 @@ class LabModes(unittest.TestCase):
         self.assertEqual(self.launch("--client-faults", "probe", cwd=self.home,
                                      LAB_HDFS_HA_LOCATION="old"), "--client-faults probe unset")
 
-    def test_nightly_cleanup_uses_shared_tunnel_and_preserves_failures(self):
-        workflow = yaml.safe_load((ROOT / ".github/workflows/nightly.yml").read_text())
-        job = workflow["jobs"]["storage-contracts"]
-        cleanup = next(step for step in job["steps"] if step.get("name") == "Cleanup")
-        # Run the actual workflow shell with an isolated lock and no storage access.
-        command = cleanup["run"].replace("/tmp/terrasync-lab-tests.lock", '"$HOME/lab.lock"')
+    def test_workflow_cleanup_uses_shared_tunnel_and_preserves_failures(self):
         self.script(".lab/terrasync-hdfs/tests/lab/with-hdfs-tunnel.sh",
                     'export TUNNELED=yes; exec "$@"')
         self.script("tests/lab/cleanup-run.sh", """
             echo "$1 $2 ${TUNNELED:-no}"
             if [[ $2 == --hdfs-only ]]; then exit "$HDFS_STATUS"; fi
+            exit "$OTHER_STATUS"
         """)
         (self.home / "tests/lab/with-hdfs-lab.sh").symlink_to(LAUNCH)
-        env = {**self.env, "HDFS_LAB": job["env"].get("HDFS_LAB", "")}
-        env.pop("LAB_HDFS_MODE")
-        for status in (0, 42):
-            with self.subTest(hdfs_status=status):
-                result = subprocess.run(
-                    ["bash", "-eo", "pipefail", "-c", command], cwd=self.home,
-                    env={**env, "HDFS_STATUS": str(status)}, capture_output=True,
-                    text=True, timeout=5,
-                )
-                self.assertEqual(result.returncode, status, result)
-                self.assertEqual(result.stdout.splitlines(), [
-                    f"{self.run_id} --hdfs-only yes", f"{self.run_id} --non-hdfs no",
-                ])
+        for workflow, job_name, run in (
+            ("nightly", "storage-contracts", self.run_id),
+            ("release-validation", "release", "release-123-1"),
+        ):
+            path = ROOT / f".github/workflows/{workflow}.yml"
+            job = yaml.safe_load(path.read_text())["jobs"][job_name]
+            cleanup = next(step for step in job["steps"] if step.get("name") == "Cleanup")
+            command = cleanup["run"].replace("/tmp/terrasync-lab-tests.lock", '"$HOME/lab.lock"')
+            env = {**self.env, "HDFS_LAB": job["env"]["HDFS_LAB"], "RUN_ID": run}
+            env.pop("LAB_HDFS_MODE")
+            for hdfs, other in ((0, 0), (42, 0), (0, 43), (42, 43)):
+                with self.subTest(workflow=workflow, hdfs=hdfs, other=other):
+                    result = subprocess.run(
+                        ["bash", "-eo", "pipefail", "-c", command], cwd=self.home,
+                        env={**env, "HDFS_STATUS": str(hdfs), "OTHER_STATUS": str(other)},
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    self.assertEqual(result.returncode, other or hdfs, result)
+                    self.assertEqual(result.stdout.splitlines(), [
+                        f"{run} --hdfs-only yes", f"{run} --non-hdfs no",
+                    ])
 
     def test_release_preserves_admin_override(self):
         self.assertEqual(self.launch("printenv", "LAB_HDFS_HA_LOCATION", RUN_ID="release-42",
