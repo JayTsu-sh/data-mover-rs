@@ -115,6 +115,9 @@ The model owns the capability rule. Traversal and consumers share it at their re
   The caller still chooses the observation mode.
 - `configuration::validate` composes both on every `TraversalRequest` startup and returns
   `TraversalConfigurationError::UnsupportedTimestampField(field)` before any listing or metadata I/O.
+  Omission of a filter dependency takes precedence. Field validation then runs before the
+  required-family check, so even an unsupported timestamp family names the offending filter
+  field. A required family with no field dependency still reports `UnsupportedMetadata`.
 
 After opening the source, consumers must run
 `capabilities.validate_timestamp_fields(filter.required_timestamp_fields())` **before** any

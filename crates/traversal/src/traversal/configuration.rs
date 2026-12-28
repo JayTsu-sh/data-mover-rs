@@ -82,17 +82,17 @@ pub(super) fn validate(
             return Err(TraversalConfigurationError::OmittedFilterMetadata(family));
         }
     }
+    if let Err(field) = capabilities.validate_timestamp_fields(fields) {
+        return Err(TraversalConfigurationError::UnsupportedTimestampField(
+            field,
+        ));
+    }
     for family in MetadataFamily::ALL {
         if request.observation_plan.mode(family) == ObservationMode::Required
             && capabilities.support(family) == ObservationSupport::Unsupported
         {
             return Err(TraversalConfigurationError::UnsupportedMetadata(family));
         }
-    }
-    if let Err(field) = capabilities.validate_timestamp_fields(fields) {
-        return Err(TraversalConfigurationError::UnsupportedTimestampField(
-            field,
-        ));
     }
     Ok(requirements)
 }
@@ -143,6 +143,39 @@ mod tests {
         fn decide(&self, candidate: &TraversalCandidate<'_>) -> TraversalDecision {
             self.inner.decide(candidate)
         }
+    }
+
+    #[test]
+    fn unsupported_filter_field_precedes_required_family_but_not_omission()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let caps = MetadataCapabilities::default()
+            .with(MetadataFamily::Timestamps, ObservationSupport::Unsupported);
+        let filter = Arc::new(DslTraversalFilter::parse(Some("accessed > 7d"), None)?);
+        let request = required_timestamps_request(filter);
+        assert_eq!(
+            validate(&request, caps),
+            Err(TraversalConfigurationError::UnsupportedTimestampField(
+                TimestampField::Accessed
+            ))
+        );
+        let omitted = request
+            .observation_plan(ObservationPlan::default().with_timestamps(ObservationMode::Omit));
+        assert_eq!(
+            validate(&omitted, caps),
+            Err(TraversalConfigurationError::OmittedFilterMetadata(
+                MetadataFamily::Timestamps
+            ))
+        );
+        let unfiltered = TraversalRequest::new(StoragePath::root()).observation_plan(
+            ObservationPlan::default().with_timestamps(ObservationMode::Required),
+        );
+        assert_eq!(
+            validate(&unfiltered, caps),
+            Err(TraversalConfigurationError::UnsupportedMetadata(
+                MetadataFamily::Timestamps
+            ))
+        );
+        Ok(())
     }
 
     #[test]
