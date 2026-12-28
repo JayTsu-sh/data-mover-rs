@@ -1,3 +1,6 @@
+#[cfg(unix)]
+mod partial_version;
+
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

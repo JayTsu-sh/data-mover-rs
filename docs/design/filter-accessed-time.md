@@ -76,6 +76,12 @@ absent. The general planner reports dropped fields without queuing an empty time
 An empty or change-only observation has no writable times to lose. For a timestamp target
 marked `NotApplicable`, all three copy policies report `NotApplicable` with no loss or skip.
 
+An mtime-only NFS observation permits copying that timestamp. Checkpoint discovery also
+requires a nonempty content version for a stable file handle. Without ctime, the ordinary
+transfer returns a permanent source `Unsupported` before preparing the destination, preserving
+existing progress and the final file. Explicit `AtomicReplace` copies from zero. See the
+[recovery binding rules](../architecture/storage-transfer-architecture.md).
+
 | backend | `accessed` | `modified` | `changed` | `created` |
 |---|---|---|---|---|
 | Local | `atime` | `mtime` | unix `ctime` (`statx`/`stat`) | `btime` (`statx` when the filesystem reports it) |
@@ -201,7 +207,12 @@ changes are accepted rather than bridged:
   before expecting a conflict and verifying the rewritten source remains in place.
 - `crates/transfer/src/transfer/caller_metadata_tests.rs` uses a partial source observation
   with Local data and a real destination. Missing mtime leaves the old destination intact with
-  no staged file. The mtime-only case publishes the new content and verifies mtime on disk.
+  no staged file. With `AtomicReplace` the mtime-only case publishes and verifies mtime on disk.
+- `crates/transfer/src/transfer/tests/partial_version.rs` interrupts a real Local transfer after
+  64 KiB, rewrites the same inode at the same size, then retries with missing or empty version
+  evidence. It checks unchanged and advanced mtime, read-back on and off, discovery below a
+  changed threshold, retained pointer and final file, and byte equality after explicit restart.
+  A fresh attempt with no pointer also fails before the first data read or write.
 - `crates/traversal/src/traversal/storage/tests/metadata.rs` checks both traversal orders
   reject unknown field support before listing or observation. Checkpoint tests distinguish
   different field sets under the same filter key and bind the observation mode.
@@ -221,7 +232,9 @@ no device evidence.
 
 The DSL collects dependencies once per expression tree at construction. Startup checks at most
 four fields. A bound write preflight scans at most the batch length, without adding locks or
-network calls. CIFS keeps one extra `SystemTime` per temporary listing record and converts the
+network calls. Recovery admission checks existing descriptor fields once per transfer, without
+additional source requests or per-entry storage. CIFS keeps one extra `SystemTime` per temporary
+listing record and converts the
 existing response. Encoding a newly present `changed` adds 17 bytes per snapshot before
 compression. Compare peak RSS, CPU, listing throughput and request counts on identical fixtures
 before claiming performance parity.

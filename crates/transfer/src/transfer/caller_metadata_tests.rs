@@ -130,7 +130,7 @@ async fn caller_managed_copy_publishes_data_without_source_metadata_calls()
 }
 
 #[cfg(unix)]
-async fn source_with_partial_times(
+pub(super) async fn source_with_partial_times(
     original: &Storage,
     path: &StoragePath,
     has_mtime: bool,

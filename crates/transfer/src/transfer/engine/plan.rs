@@ -115,6 +115,14 @@ pub(super) fn plan_request(
         plan.recovery_enabled = false;
         plan.automatic_interval = None;
         plan.effective_recovery = EffectiveRecovery::UnsupportedByDestination;
+    } else if request.transfer_policy == TransferPolicy::Checkpointed
+        && (plan.recovery_enabled
+            || plan.automatic_interval.is_some()
+            || native_pair.is_some()
+            || destination.supports_hash_checkpoint())
+    {
+        // Hash discovery can find an older checkpoint even below today's creation threshold.
+        super::observation::validate_recovery_source(descriptor)?;
     }
     Ok((plan, native_pair))
 }

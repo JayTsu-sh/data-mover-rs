@@ -312,6 +312,9 @@ LDAP/NIS 的 SVM 会让普通用户都走名字形式，拷过去就全是 nobod
   绑定批次预检返回首项非法时间的索引且已写条数为零。删源改写测试只恢复 mtime，
   保留原观察的 ctime，核对等长改写后旧观察触发冲突且源文件仍在。
   拷贝计划、持久化和删源各自校验必需的时间字段。
+  普通传输可发现目标进度时，`Checkpointed` 要求文件句柄之外的内容版本。
+  NFS 仅在 mtime 和 ctime 齐备时提供该版本。只有 mtime 时仍能过滤和显式
+  `AtomicReplace`，尝试恢复则在目标准备前返回源端永久 `Unsupported`，保留已有断点和最终文件。
 - role `List` 的描述符带 `inline_timestamps` + `inline_ownership`（P7 C0）：同一份 READDIRPLUS 属性，owner / group
   经同一个 `owner_id` 映射（映射不了 → `Unmapped`，与 GETATTR 路径一样报 `Unsupported`，`Required` 时同样拒绝）。
   v4 READDIR 与 GETATTR 请求同一个 `standard_getattr_bitmap`，v3 READDIRPLUS 带完整 fattr3，所以

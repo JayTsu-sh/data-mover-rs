@@ -33,6 +33,8 @@ impl std::error::Error for TransferValueError {}
 pub enum TransferPolicy {
     /// Use destination-selected checkpoints and retain final durability barriers.
     /// Single-source-chunk and below-threshold transfers may omit checkpoints.
+    /// When ordinary transfers can discover prior progress, a stable backend file identity
+    /// requires a nonempty content version, even below the checkpoint creation threshold.
     #[default]
     Checkpointed,
     /// Restart interrupted transfers from zero without creating checkpoints.

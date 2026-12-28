@@ -747,9 +747,14 @@ the requested verification guarantee. The destination pointer is versioned, inte
 
 Recovery bindings also include a source content-version observation, separate from object identity.
 Local captures mtime and ctime from the same stat as its descriptor (mtime and creation time on
-non-Unix platforms); NFS captures the server's mtime and ctime. Atime is excluded. A same-size
-in-place edit therefore selects a fresh binding instead of reusing an old durable prefix, even
-when read-back verification is disabled.
+non-Unix platforms). NFS needs both server mtime and ctime to supply a version. Atime is excluded.
+For an ordinary `Checkpointed` transfer that can discover progress, a `StableWithinBackend`
+identity requires a nonempty `content_version`. A missing or empty version fails at source
+description with permanent `Unsupported` before the destination lease or prepare. This also
+covers hash discovery below the current checkpoint creation threshold. The caller can request
+`AtomicReplace` to discard owned progress and copy from zero. Transfers to destinations that
+keep no progress do not require this evidence. A version change alters the recovery binding
+even when read-back verification is disabled.
 
 Local (since ADR-0006 C8) records its checkpoint in the destination pointer beside the final file,
 bound to the recovery binding and transfer identity; nothing is kept where data-mover runs. Its pointer records only a contiguous prefix after the

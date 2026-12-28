@@ -2,7 +2,8 @@
 
 use super::{TransferFailure, TransferPhase, TransferSide};
 use crate::model::{
-    EntryKind, EntryOperationFailure, FailureClass, ObservedEntry, Operation, Transience,
+    EntryKind, EntryOperationFailure, FailureClass, IdentityStrength, ObservedEntry, Operation,
+    Transience,
 };
 use crate::storage::{ReadSource, SourceDescriptor, StorageRoleFailure};
 use crate::transfer::model::ObservationConstraint;
@@ -98,22 +99,52 @@ pub(super) fn refuse_unreadable(descriptor: &SourceDescriptor) -> Result<(), Tra
     if !descriptor.listing.listing_only {
         return Ok(());
     }
-    let error = EntryOperationFailure::new(
+    Err(observation_failure(
+        descriptor,
+        FailureClass::NotFound,
+        "selected source has no readable object content",
+    ))
+}
+
+/// A stable handle survives in-place edits. Only the adapter can supply its content version.
+pub(super) fn validate_recovery_source(
+    descriptor: &SourceDescriptor,
+) -> Result<(), TransferFailure> {
+    if descriptor.source_identity.strength() == IdentityStrength::StableWithinBackend
+        && descriptor
+            .content_version
+            .as_ref()
+            .is_none_or(bytes::Bytes::is_empty)
+    {
+        return Err(observation_failure(
+            descriptor,
+            FailureClass::Unsupported,
+            "checkpoint recovery requires a content version for this stable source identity",
+        ));
+    }
+    Ok(())
+}
+
+fn observation_failure(
+    descriptor: &SourceDescriptor,
+    class: FailureClass,
+    message: &'static str,
+) -> TransferFailure {
+    let Ok(error) = EntryOperationFailure::new(
         descriptor.path.clone(),
         Operation::Observe,
-        FailureClass::NotFound,
+        class,
         Transience::Permanent,
-        "selected source has no readable object content",
-    )
-    .map_err(|_| {
-        TransferFailure::orchestration(
+        message,
+    ) else {
+        return TransferFailure::orchestration(
             TransferPhase::Describe,
-            "invalid non-data source diagnostic",
-        )
-    })?;
-    Err(TransferFailure::role(
+            "invalid source observation diagnostic",
+        );
+    };
+    TransferFailure::role(
         TransferPhase::Describe,
         TransferSide::Source,
         StorageRoleFailure::Entry(error),
-    ))
+    )
 }
