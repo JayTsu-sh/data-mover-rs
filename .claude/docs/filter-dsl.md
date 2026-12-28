@@ -89,7 +89,7 @@ DSL 续扫指纹绑定解析后的表达式和过滤语义版本（当前为 v3�
 依赖需要 I/O 时，完成一次选定计划的观察后再决策。候选的 `metadata`、`modified` 与 `accessed`
 来自同一份观察结果，两条路径一致。
 非空的时间字段依赖同时绑定到遍历检查点。仅保存族级依赖的旧时间过滤检查点会触发
-`ResumeRefusal::Mismatch`，需要重扫。没有时间字段依赖的任务保留原指纹。
+`ResumeRefusal::Mismatch`，需要重扫。没有时间字段依赖时不增加字段掩码，但任何非空 DSL（包括仅按名称过滤）仍使用 v3 指纹。
 
 **最终缺失值保持放行方向**：`Required` 要求元数据族可用，不保证其中每个字段存在。
 `InlineOnly` 缺少列举时间、或已完成的 timestamps 没有 `modified` / `accessed` 时，过滤器收到最终 `None`：
@@ -165,7 +165,7 @@ enum TimeValue {
 }
 ```
 
-- `RelativeDays(7.0)` = "7 天内修改／访问的"。
+- `RelativeDays(7.0)` 仅表示七天的间隔。`accessed > 7d` 选上次访问距今超过七天的条目，`modified < 7d` 选最近七天内修改的条目。
 - `AbsoluteEpoch(1704067200)` = "2024-01-01 UTC 之后修改／访问的"。
 
 值的形式按下面的顺序判定：

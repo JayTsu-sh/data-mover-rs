@@ -1,5 +1,5 @@
-//! The current entry snapshot format, byte for byte (P7 §10.4): four v11 golden fixtures under
-//! `tests/data/snapshot/` — a plain NFS file, an S3 key's whole history (versions, delete markers,
+//! The current entry snapshot format, byte for byte (P7 §10.4): five v12 golden fixtures under
+//! `tests/data/snapshot/` — a plain NFS file, a CIFS file with distinct change and creation times, an S3 key's whole history (versions, delete markers,
 //! the `"null"` version, an inferred order) and a later, incomplete segment whose records carry
 //! metadata, and a directory carrying a current marker object with metadata. Any change to the
 //! layout must bump the version byte and these fixtures together; bytes
@@ -16,6 +16,7 @@ use crate::model::{
 };
 
 const NFS_FILE: &str = include_str!("../../../tests/data/snapshot/v12-nfs-file.hex");
+const CIFS_TIMES: &str = include_str!("../../../tests/data/snapshot/v12-cifs-times.hex");
 const S3_HISTORY: &str = include_str!("../../../tests/data/snapshot/v12-s3-history.hex");
 const S3_SEGMENT: &str = include_str!("../../../tests/data/snapshot/v12-s3-history-segment.hex");
 const S3_MARKER: &str = include_str!("../../../tests/data/snapshot/v12-s3-directory-marker.hex");
@@ -56,6 +57,32 @@ fn nfs_file() -> ObservedEntry {
         source,
     )
     .unwrap_or_else(|error| panic!("{error}"))
+}
+
+fn cifs_times() -> ObservedEntry {
+    let backend = BackendIdentity::new(BackendKind::Cifs, "cifs://fixture/share")
+        .unwrap_or_else(|error| panic!("{error}"));
+    let source = SourceIdentity::new(backend, IdentityStrength::StableWithinBackend, b"file-id")
+        .unwrap_or_else(|error| panic!("{error}"));
+    let mut metadata = MetadataObservations::default();
+    metadata.set_timestamps(MetadataObservation::Value {
+        value: TimestampMetadata {
+            accessed: Some(at(3_000)),
+            modified: Some(at(2_000)),
+            changed: Some(at(4_000)),
+            created: Some(at(1_000)),
+        },
+        provenance: MetadataProvenance::Inline,
+    });
+    ObservedEntry::new(
+        StoragePath::new("file").unwrap_or_else(|error| panic!("{error}")),
+        EntryKind::File,
+        Some(7),
+        Some(at(2_000)),
+        source,
+    )
+    .unwrap_or_else(|error| panic!("{error}"))
+    .with_metadata(metadata)
 }
 
 fn s3() -> BackendIdentity {
@@ -150,9 +177,10 @@ fn s3_segment() -> ObservedEntry {
         .unwrap_or_else(|error| panic!("{error}"))
 }
 
-fn fixtures() -> [(&'static str, ObservedEntry, &'static str); 4] {
+fn fixtures() -> [(&'static str, ObservedEntry, &'static str); 5] {
     [
         ("v12-nfs-file", nfs_file(), NFS_FILE),
+        ("v12-cifs-times", cifs_times(), CIFS_TIMES),
         ("v12-s3-history", s3_history(), S3_HISTORY),
         ("v12-s3-history-segment", s3_segment(), S3_SEGMENT),
         (

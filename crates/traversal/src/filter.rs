@@ -1310,7 +1310,8 @@ impl FilterExpression {
 
     /// 报告表达式引用了哪些需要额外元数据的字段。
     ///
-    /// `modified` 与 `size` 在 `FilterInput` 里缺失时会产生 `LazyMatch`，而 `LazyMatch`
+    /// 缺失的 `modified` 或 `accessed` 在排除条件中不命中，在匹配条件中与缺失的 `size` 一样
+    /// 产生 `LazyMatch`。后者
     /// 会被 `AND` / `OR` 吸收 (`Match & Lazy = Match`)，所以“字段缺失时先评估一次”得到的
     /// 三元组既不是上界也不是下界。调用方必须在拿到这些字段之前**完全不使用**评估结果。
     #[must_use]

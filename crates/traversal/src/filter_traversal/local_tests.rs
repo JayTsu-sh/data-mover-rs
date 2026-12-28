@@ -226,10 +226,11 @@ async fn accessed_conditions_select_real_files_by_access_time() -> io::Result<()
     Ok(())
 }
 
-fn anchored_request(order: TraversalOrder, epoch: i64) -> TraversalRequest {
-    request(order, "modified < 7d", None)
+fn anchored_request(order: TraversalOrder, epoch: i64, expression: &str) -> TraversalRequest {
+    TraversalRequest::new(StoragePath::root())
+        .order(order)
         .filter(Arc::new(
-            DslTraversalFilter::parse(Some("modified < 7d"), None)
+            DslTraversalFilter::parse(Some(expression), None)
                 .assert_value("filter")
                 .with_time_anchor(epoch),
         ))
@@ -244,29 +245,43 @@ async fn fixed_windows_select_real_files_and_refuse_checkpoints_from_another_win
 -> io::Result<()> {
     let root = tempfile::tempdir()?;
     std::fs::write(root.path().join("payload"), b"window-bound")?;
-    set_file_mtime(
-        root.path().join("payload"),
-        FileTime::from_unix_time(10 * 86_400, 0),
-    )?;
-    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
-        let first = scan(root.path(), anchored_request(order, 16 * 86_400)).await?;
-        assert_completed(&first);
-        assert_eq!(first.paths, ["payload"]);
-        assert_ne!(first.saved, [] as [(Vec<String>, Checkpoint); 0]);
-        let later = scan(root.path(), anchored_request(order, 18 * 86_400)).await?;
-        assert_completed(&later);
-        assert_eq!(later.paths, [] as [String; 0]);
-        for (_, checkpoint) in first.saved {
-            let resumed = scan(
+    let file = root.path().join("payload");
+    let inside = FileTime::from_unix_time(10 * 86_400, 0);
+    let outside = FileTime::from_unix_time(0, 0);
+    for (expression, atime, mtime) in [
+        ("modified < 7d", outside, inside),
+        ("accessed < 7d", inside, outside),
+    ] {
+        set_file_atime(&file, atime)?;
+        set_file_mtime(&file, mtime)?;
+        for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+            let first = scan(
                 root.path(),
-                anchored_request(order, 18 * 86_400).resume_from(checkpoint),
+                anchored_request(order, 16 * 86_400, expression),
             )
             .await?;
-            assert_eq!(resumed.paths, [] as [String; 0]);
-            assert_eq!(
-                resumed.outcome,
-                Err(TraversalTerminalFailure::Resume(ResumeRefusal::Mismatch))
-            );
+            assert_completed(&first);
+            assert_eq!(first.paths, ["payload"]);
+            assert_ne!(first.saved, [] as [(Vec<String>, Checkpoint); 0]);
+            let later = scan(
+                root.path(),
+                anchored_request(order, 18 * 86_400, expression),
+            )
+            .await?;
+            assert_completed(&later);
+            assert_eq!(later.paths, [] as [String; 0]);
+            for (_, checkpoint) in first.saved {
+                let resumed = scan(
+                    root.path(),
+                    anchored_request(order, 18 * 86_400, expression).resume_from(checkpoint),
+                )
+                .await?;
+                assert_eq!(resumed.paths, [] as [String; 0]);
+                assert_eq!(
+                    resumed.outcome,
+                    Err(TraversalTerminalFailure::Resume(ResumeRefusal::Mismatch))
+                );
+            }
         }
     }
     Ok(())

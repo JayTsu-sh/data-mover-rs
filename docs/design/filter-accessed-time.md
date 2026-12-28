@@ -150,8 +150,8 @@ changes are accepted rather than bridged:
 - A nonempty field dependency adds a four-byte mask in `TimestampField::ALL` order to the
   traversal checkpoint fingerprint. Older family-only checkpoints for these filters must be
   rescanned. In particular, a partial NFS observation may now change an exclusion decision.
-  Filters with no timestamp dependencies retain the old fingerprint.
-- `modified` / `accessed` no longer advertise `==` / `!=`; a client that built a relative-day equality
+  Without timestamp dependencies this mask is omitted. A nonempty DSL expression still selects v3, even for a name-only filter.
+- `modified` / `accessed` do not advertise `==` / `!=`; a client that built a relative-day equality
   from the field list would have produced a filter that could never match.
 - A reference to `accessed` on a backend without atime is now a hard failure for new jobs and scans
   instead of a silently ineffective condition.
@@ -226,7 +226,10 @@ changes are accepted rather than bridged:
   cannot store it, mtime alone and loss reporting without empty writes.
 - `crates/traversal/src/filter_traversal/local_tests.rs` runs `accessed > 7d or type == dir` through
   the real Local backend and both traversal orders, so the listing's inline `accessed` reaches the
-  adapter and selects exactly the file whose atime was pushed back.
+  adapter and selects exactly the file whose atime was pushed back. Both timestamp fields
+  are tested with opposite file times across two fixed anchors. Both traversal orders reject
+  a checkpoint made under the other anchor.
+- The v12 CIFS golden snapshot uses four distinct times to detect field reordering.
 ## Acceptance and resource costs
 
 Run `make ci` for deterministic tests, architecture checks, features and Local contracts.
@@ -241,8 +244,12 @@ four fields. A bound write preflight scans at most the batch length, without add
 network calls. Recovery admission checks existing descriptor fields once per transfer, without
 additional source requests or per-entry storage. CIFS keeps one extra `SystemTime` per temporary
 listing record and converts the
-existing response. Encoding a newly present `changed` adds 17 bytes per snapshot before
-compression. Compare peak RSS, CPU, listing throughput and request counts on identical fixtures
+existing response. A v12 timestamp record uses one presence byte for `changed`, plus 16 bytes of
+nanoseconds and one precision byte when present. With all other fields unchanged, this adds
+1 or 18 bytes compared with v11. Within v12 the difference is 17 bytes. NFS moves ctime
+from `created` to `changed`, so do not count the same value twice. On Linux x86_64 the
+observed entry grew from 360 to 376 bytes. This affects simultaneously resident entries,
+not every file in the namespace. Compare peak RSS, CPU, listing throughput and request counts on identical fixtures
 before claiming performance parity.
 
 ## Not covered
