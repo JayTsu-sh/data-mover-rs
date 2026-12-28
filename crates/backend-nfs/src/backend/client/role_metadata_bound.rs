@@ -13,6 +13,7 @@ use crate::model::{
 };
 use crate::storage::MetadataMutation;
 use crate::storage::backends::nfs::acl;
+use crate::storage::backends::nfs::metadata::nfs_timestamps_supported;
 use crate::storage::backends::nfs::protocol::{classify_error, classify_mutation_error};
 use crate::storage::backends::nfs::source::NfsProtocolFailure;
 
@@ -65,7 +66,7 @@ impl NFSStorage {
                 )
                 .await
                 .map_err(classify_mutation_error),
-            MetadataMutation::Timestamps(times) if times.created.is_none() => self
+            MetadataMutation::Timestamps(times) if nfs_timestamps_supported(&times) => self
                 .mount
                 .setattr(
                     handle.clone(),

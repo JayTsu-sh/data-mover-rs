@@ -79,7 +79,7 @@ DSL 续扫指纹绑定解析后的表达式和过滤语义版本（当前为 v3�
 | `file_type` | `file` / `dir` / `symlink` / `special` |
 | `extension` | 与 `Path::extension` 一致：最后一个 `.` 之后，且该 `.` 前必须有内容，所以 `.bashrc` 没有扩展名。永不为 `None` |
 | `size` | 目录取 `Some(0)`，否则 `size` 条件会退化成放行的 `LazyMatch`。S3 版本化桶上一个 key 一项（P7 C11b）：`size` = 当前版本的大小，`modified` = 最新一条记录的时间；当前已删的 key（最新是删除标记）`size` 取 `None`、`modified` 是删除标记的时间（会命中“最近修改”类条件），**有意保留**这个 `LazyMatch`（用户决定 2026-09-25）：`size` 条件本身从不滤掉标记（表达式里的其他条件照常判断），这样历史迁移会带上大文件的删除记录 —— 标记不带数据；目的端该 key 上没有对象时，重放一个从没拷过的 key 的删除不改任何数据（有对象时重放会把它藏到新标记后面，是否重放由调用方判断） |
-| `modified` / `accessed` | 条目修改／访问时间（epoch 秒）。取不到时白名单按 `LazyMatch` 放行，黑名单里该叶子直接判不命中（缺值不能证明排除，见下）。S3 对象没有访问时间：后端在 `MetadataCapabilities` 里把 `TimestampField::Accessed` 声明为 `NotApplicable`，产品层据此在拷贝编译和扫描启动时直接拒绝带 `accessed` 条件的任务，而不是静默跑成全量。NFS 没有出生时间：`TimestampField::Created` 声明为 `NotApplicable`，ctime 只作为变更证据保存在 `TimestampMetadata::changed`，不会被当作创建时间 |
+| `modified` / `accessed` | 条目修改／访问时间（epoch 秒）。取不到时白名单按 `LazyMatch` 放行，黑名单里该叶子直接判不命中（缺值不能证明排除，见下）。S3 对象没有访问时间：后端在 `MetadataCapabilities` 里把 `TimestampField::Accessed` 声明为 `NotApplicable`，data-mover 由 `TraversalFilter::required_timestamp_fields()` 汇总字段、`configuration::validate` 在遍历启动时拒绝带 `accessed` 条件的任务。包装器须转发字段依赖，产品层还须在重置扫描、创建代次或写入前调用同一 `validate_timestamp_fields` 规则。NFS 没有出生时间：`TimestampField::Created` 声明为 `NotApplicable`，ctime 只作为变更证据保存在 `TimestampMetadata::changed`，不会被当作创建时间 |
 
 **待观察的时间不能先评估**：`FilterExpression::referenced_fields()` 的 `modified` 或
 `accessed` 为真时，适配器通过 `TraversalFilter::required_metadata()` 声明 `Timestamps` 依赖。
@@ -88,6 +88,8 @@ DSL 续扫指纹绑定解析后的表达式和过滤语义版本（当前为 v3�
 在信息不足时允许额外观察。依赖已由 inline 信息确定的条目立即决策，被过滤的条目不做仅为输出准备的观察；
 依赖需要 I/O 时，完成一次选定计划的观察后再决策。候选的 `metadata`、`modified` 与 `accessed`
 来自同一份观察结果，两条路径一致。
+非空的时间字段依赖同时绑定到遍历检查点。仅保存族级依赖的旧时间过滤检查点会触发
+`ResumeRefusal::Mismatch`，需要重扫。没有时间字段依赖的任务保留原指纹。
 
 **最终缺失值保持放行方向**：`Required` 要求元数据族可用，不保证其中每个字段存在。
 `InlineOnly` 缺少列举时间、或已完成的 timestamps 没有 `modified` / `accessed` 时，过滤器收到最终 `None`：
@@ -177,7 +179,7 @@ enum TimeValue {
 
 `==` / `!=` 只对绝对日期有意义（按 UTC 日比较）；相对天数配 `==` / `!=` 直接报错。
 对外暴露的字段定义（`get_filter_field_definitions`）遵循这一点，时间字段只给
-`>` / `<` / `>=` / `<=`。缺值策略、后端能力声明与产品层拒绝见
+`>` / `<` / `>=` / `<=`。缺值策略、后端能力声明与 data-mover 的字段级校验见
 [`accessed` 时间条件](../../docs/design/filter-accessed-time.md)。
 
 解析后，相对条件保留为 `RelativeDays`；`should_skip` 及未设时间基准的

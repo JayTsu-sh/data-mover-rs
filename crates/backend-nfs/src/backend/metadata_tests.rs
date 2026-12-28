@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::super::acl;
 use super::super::source::role_failure;
 use super::*;
-use crate::model::{FailureClass, Transience};
+use crate::model::{FailureClass, TimestampField, TimestampFields, Transience};
 
 #[path = "metadata_cancel_tests.rs"]
 mod metadata_cancel_tests;
@@ -15,7 +15,9 @@ mod native_acl_tests;
 #[path = "permission_tests.rs"]
 mod permission_tests;
 
+#[derive(Default)]
 struct CancellingProtocol {
+    missing_times: TimestampFields,
     cancel: tokio_util::sync::CancellationToken,
     sets: AtomicUsize,
     xattrs_supported: bool,
@@ -25,10 +27,8 @@ struct CancellingProtocol {
 
 fn xattr_removal_adapter(supported: bool) -> (NfsMetadataAdapter, Arc<CancellingProtocol>) {
     let protocol = Arc::new(CancellingProtocol {
-        cancel: tokio_util::sync::CancellationToken::new(),
-        sets: AtomicUsize::new(0),
         xattrs_supported: supported,
-        owner_unmapped: false,
+        ..CancellingProtocol::default()
     });
     let identity = crate::model::BackendIdentity::new(crate::model::BackendKind::Nfs, "xattr")
         .unwrap_or_else(|error| panic!("{error}"));
@@ -50,7 +50,11 @@ fn capabilities_declare_no_creation_time() {
         capabilities.timestamp_field_support(TimestampField::Created),
         ObservationSupport::NotApplicable
     );
-    for field in [TimestampField::Accessed, TimestampField::Modified] {
+    for field in [
+        TimestampField::Accessed,
+        TimestampField::Modified,
+        TimestampField::Changed,
+    ] {
         assert_eq!(
             capabilities.timestamp_field_support(field),
             ObservationSupport::Supported
@@ -104,9 +108,12 @@ impl NfsMetadataProtocol for CancellingProtocol {
             uid: (!self.owner_unmapped).then_some(12345),
             gid: (!self.owner_unmapped).then_some(12346),
             mode: Some(0o640),
-            atime: Some(1_700_000_000_123_456_789),
-            mtime: Some(1_700_000_001_123_456_789),
-            ctime: Some(1_700_000_002_123_456_789),
+            atime: (!self.missing_times.contains(TimestampField::Accessed))
+                .then_some(1_700_000_000_123_456_789),
+            mtime: (!self.missing_times.contains(TimestampField::Modified))
+                .then_some(1_700_000_001_123_456_789),
+            ctime: (!self.missing_times.contains(TimestampField::Changed))
+                .then_some(1_700_000_002_123_456_789),
         })
     }
     fn supports_acl(&self) -> bool {
@@ -191,12 +198,7 @@ impl NfsMetadataProtocol for CancellingProtocol {
 /// class step is `classify_error`'s.
 #[tokio::test]
 async fn a_refused_setacl_stays_entry_scoped_and_only_a_lost_connection_does_not() {
-    let protocol = Arc::new(CancellingProtocol {
-        cancel: tokio_util::sync::CancellationToken::new(),
-        sets: AtomicUsize::new(0),
-        xattrs_supported: false,
-        owner_unmapped: false,
-    });
+    let protocol = Arc::new(CancellingProtocol::default());
     let identity = crate::model::BackendIdentity::new(crate::model::BackendKind::Nfs, "dest")
         .unwrap_or_else(|error| panic!("{error}"));
     let adapter = NfsMetadataAdapter::new(protocol.clone(), identity);
@@ -237,10 +239,8 @@ async fn a_refused_setacl_stays_entry_scoped_and_only_a_lost_connection_does_not
 
 fn unmapped_owner_adapter() -> (NfsMetadataAdapter, crate::model::SourceIdentity) {
     let protocol = Arc::new(CancellingProtocol {
-        cancel: tokio_util::sync::CancellationToken::new(),
-        sets: AtomicUsize::new(0),
-        xattrs_supported: false,
         owner_unmapped: true,
+        ..CancellingProtocol::default()
     });
     let identity = crate::model::BackendIdentity::new(crate::model::BackendKind::Nfs, "source")
         .unwrap_or_else(|error| panic!("{error}"));
@@ -299,10 +299,8 @@ async fn an_unmapped_owner_is_copied_as_mode_only() {
 #[tokio::test]
 async fn automatic_metadata_is_bound_to_the_described_handle() {
     let protocol = Arc::new(CancellingProtocol {
-        cancel: tokio_util::sync::CancellationToken::new(),
-        sets: AtomicUsize::new(0),
         xattrs_supported: true,
-        owner_unmapped: false,
+        ..CancellingProtocol::default()
     });
     let identity = crate::model::BackendIdentity::new(crate::model::BackendKind::Nfs, "source")
         .unwrap_or_else(|error| panic!("{error}"));
@@ -351,10 +349,8 @@ async fn automatic_metadata_is_bound_to_the_described_handle() {
 #[tokio::test]
 async fn automatic_metadata_does_not_substitute_root_for_unknown_ownership() {
     let protocol = Arc::new(CancellingProtocol {
-        cancel: tokio_util::sync::CancellationToken::new(),
-        sets: AtomicUsize::new(0),
         xattrs_supported: true,
-        owner_unmapped: false,
+        ..CancellingProtocol::default()
     });
     let identity = crate::model::BackendIdentity::new(crate::model::BackendKind::Nfs, "source")
         .unwrap_or_else(|error| panic!("{error}"));
@@ -448,9 +444,8 @@ async fn xattr_apply_stops_before_the_next_remote_mutation_after_cancel() {
     let cancel = tokio_util::sync::CancellationToken::new();
     let protocol = Arc::new(CancellingProtocol {
         cancel: cancel.clone(),
-        sets: AtomicUsize::new(0),
         xattrs_supported: true,
-        owner_unmapped: false,
+        ..CancellingProtocol::default()
     });
     let adapter = NfsMetadataAdapter::new(
         protocol.clone(),
@@ -476,12 +471,7 @@ async fn xattr_apply_stops_before_the_next_remote_mutation_after_cancel() {
 #[tokio::test]
 async fn mode_only_apply_never_observes_or_rewrites_numeric_ownership()
 -> Result<(), Box<dyn std::error::Error>> {
-    let protocol = Arc::new(CancellingProtocol {
-        cancel: tokio_util::sync::CancellationToken::new(),
-        sets: AtomicUsize::new(0),
-        xattrs_supported: false,
-        owner_unmapped: false,
-    });
+    let protocol = Arc::new(CancellingProtocol::default());
     let adapter = NfsMetadataAdapter::new(
         protocol.clone(),
         crate::model::BackendIdentity::new(crate::model::BackendKind::Nfs, "mode-only")?,
@@ -516,10 +506,9 @@ async fn a_listed_child_is_observed_exactly_as_a_getattr_would() {
     let mut answered = 0;
     for (owner_unmapped, xattrs_supported) in [(false, false), (false, true), (true, true)] {
         let protocol = Arc::new(CancellingProtocol {
-            cancel: tokio_util::sync::CancellationToken::new(),
-            sets: AtomicUsize::new(0),
             xattrs_supported,
             owner_unmapped,
+            ..CancellingProtocol::default()
         });
         let identity = crate::model::BackendIdentity::new(crate::model::BackendKind::Nfs, "src")
             .unwrap_or_else(|error| panic!("{error}"));
@@ -643,4 +632,48 @@ fn missing_metadata_is_failed_only_when_the_plan_requests_it() {
         MetadataObservation::NotRequested
     ));
     assert_eq!(facts.failures().count(), 0);
+}
+
+#[tokio::test]
+async fn partially_missing_timestamps_keep_the_returned_field()
+-> Result<(), Box<dyn std::error::Error>> {
+    let path = StoragePath::new("file")?;
+    let identity = crate::model::BackendIdentity::new(crate::model::BackendKind::Nfs, "partial")?;
+    for field in [
+        TimestampField::Accessed,
+        TimestampField::Modified,
+        TimestampField::Changed,
+    ] {
+        let missing_times = TimestampField::ALL
+            .into_iter()
+            .filter(|f| *f != field)
+            .collect();
+        let protocol = Arc::new(CancellingProtocol {
+            missing_times,
+            ..CancellingProtocol::default()
+        });
+        let adapter = NfsMetadataAdapter::new(protocol.clone(), identity.clone());
+        let listed = listed_like_stat(&protocol, &path, identity.clone()).await;
+        let expected = listed.inline_timestamps().ok_or("missing fixture times")?;
+        let plan = ObservationPlan::default().with_timestamps(ObservationMode::InlineOnly);
+        let inline = adapter
+            .observe_listed(&listed, plan)
+            .ok_or("unexpected I/O")??;
+        assert_eq!(inline.timestamps().value(), Some(&expected), "{field:?}");
+        let bound = adapter
+            .observe_copy_bound(
+                &path,
+                &listed.source_identity,
+                adapter
+                    .copied_metadata_observation_plan()
+                    .ok_or("missing copy plan")?,
+            )
+            .await?;
+        assert_eq!(
+            bound.observations.timestamps().value(),
+            Some(&expected),
+            "{field:?}"
+        );
+    }
+    Ok(())
 }

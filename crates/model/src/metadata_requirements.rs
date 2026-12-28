@@ -72,19 +72,69 @@ pub enum ObservationSupport {
     Unknown,
 }
 
-/// One timestamp field a backend may report independently of the other two.
+/// One field of [`crate::TimestampMetadata`] a backend may report independently of the others.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum TimestampField {
     Accessed,
     Modified,
+    /// POSIX change time (`ctime` / SMB `ChangeTime`): change evidence, never a birth time.
+    Changed,
     Created,
+}
+
+impl TimestampField {
+    /// Timestamp fields in their stable declaration order.
+    pub const ALL: [Self; 4] = [Self::Accessed, Self::Modified, Self::Changed, Self::Created];
+}
+
+/// Timestamp fields read by a filter or required by a caller. This declares dependencies without
+/// requesting any I/O.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TimestampFields(u8);
+
+impl TimestampFields {
+    /// No timestamp dependencies.
+    pub const NONE: Self = Self(0);
+    /// Last access time (atime).
+    pub const ACCESSED: Self = Self(1 << TimestampField::Accessed as u8);
+    /// Last content modification time (mtime).
+    pub const MODIFIED: Self = Self(1 << TimestampField::Modified as u8);
+    /// Last status change time (POSIX ctime or SMB `ChangeTime`).
+    pub const CHANGED: Self = Self(1 << TimestampField::Changed as u8);
+    /// Birth time (SMB `CreationTime` or filesystem btime).
+    pub const CREATED: Self = Self(1 << TimestampField::Created as u8);
+
+    /// Adds a field, preserving the existing dependencies.
+    #[must_use]
+    pub const fn with(self, field: TimestampField) -> Self {
+        Self(self.0 | (1 << field as u8))
+    }
+
+    /// Whether this set contains the field.
+    #[must_use]
+    pub const fn contains(self, field: TimestampField) -> bool {
+        self.0 & (1 << field as u8) != 0
+    }
+
+    /// Iterates over dependencies in [`TimestampField::ALL`] order.
+    pub fn iter(self) -> impl Iterator<Item = TimestampField> {
+        TimestampField::ALL
+            .into_iter()
+            .filter(move |field| self.contains(*field))
+    }
+}
+
+impl FromIterator<TimestampField> for TimestampFields {
+    fn from_iter<T: IntoIterator<Item = TimestampField>>(fields: T) -> Self {
+        fields.into_iter().fold(Self::NONE, Self::with)
+    }
 }
 
 /// No-I/O facts about the five metadata families of one connected backend.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MetadataCapabilities {
     families: [ObservationSupport; 5],
-    timestamp_fields: [ObservationSupport; 3],
+    timestamp_fields: [Option<ObservationSupport>; 4],
 }
 
 impl MetadataCapabilities {
@@ -102,24 +152,55 @@ impl MetadataCapabilities {
     }
 
     /// Records support for one timestamp field, e.g. a backend that reports mtime but no atime.
+    /// Explicitly declared `Unknown` is distinct from an undeclared field and does not inherit
+    /// the family support.
     #[must_use]
     pub const fn with_timestamp_field(
         mut self,
         field: TimestampField,
         support: ObservationSupport,
     ) -> Self {
-        self.timestamp_fields[field as usize] = support;
+        self.timestamp_fields[field as usize] = Some(support);
         self
     }
 
-    /// Returns support for one timestamp field. An undeclared field inherits the `Timestamps`
-    /// family support, so a family-wide `Unsupported` covers every field.
+    /// Returns support for one timestamp field. Only an undeclared field inherits the
+    /// `Timestamps` family support, so a family-wide `Unsupported` covers every field unless a
+    /// field declares its own support.
     #[must_use]
     pub const fn timestamp_field_support(self, field: TimestampField) -> ObservationSupport {
         match self.timestamp_fields[field as usize] {
-            ObservationSupport::Unknown => self.families[MetadataFamily::Timestamps as usize],
-            support => support,
+            Some(support) => support,
+            None => self.families[MetadataFamily::Timestamps as usize],
         }
+    }
+
+    /// Decides whether this backend can observe every required timestamp field. Only
+    /// `Supported` is sufficient: `Unsupported`, `NotApplicable` and `Unknown` all mean the field
+    /// cannot be relied on. Returns the first offending field so callers can report a precise
+    /// configuration error without re-implementing the support rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first required [`TimestampField`] whose support is not `Supported`.
+    pub const fn validate_timestamp_fields(
+        self,
+        required: TimestampFields,
+    ) -> Result<(), TimestampField> {
+        let mut index = 0;
+        while index < TimestampField::ALL.len() {
+            let field = TimestampField::ALL[index];
+            if required.contains(field)
+                && !matches!(
+                    self.timestamp_field_support(field),
+                    ObservationSupport::Supported
+                )
+            {
+                return Err(field);
+            }
+            index += 1;
+        }
+        Ok(())
     }
 }
 
@@ -176,7 +257,9 @@ impl ObservationMode {
 
 #[cfg(test)]
 mod tests {
-    use super::{MetadataCapabilities, MetadataFamily, ObservationSupport, TimestampField};
+    use super::{
+        MetadataCapabilities, MetadataFamily, ObservationSupport, TimestampField, TimestampFields,
+    };
 
     #[test]
     fn undeclared_timestamp_field_inherits_the_family_support() {
@@ -209,6 +292,58 @@ mod tests {
         assert_eq!(
             capabilities.support(MetadataFamily::Timestamps),
             ObservationSupport::Supported
+        );
+    }
+
+    #[test]
+    fn explicit_unknown_timestamp_field_does_not_inherit_family_support() {
+        let capabilities = MetadataCapabilities::default()
+            .with(MetadataFamily::Timestamps, ObservationSupport::Supported)
+            .with_timestamp_field(TimestampField::Accessed, ObservationSupport::Unknown);
+        assert_eq!(
+            capabilities.timestamp_field_support(TimestampField::Accessed),
+            ObservationSupport::Unknown
+        );
+        assert_eq!(
+            capabilities.timestamp_field_support(TimestampField::Modified),
+            ObservationSupport::Supported
+        );
+        assert_eq!(
+            capabilities.validate_timestamp_fields(TimestampFields::ACCESSED),
+            Err(TimestampField::Accessed)
+        );
+        assert!(
+            capabilities
+                .validate_timestamp_fields(TimestampFields::MODIFIED)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn timestamp_field_validation_returns_first_unsupported_field() {
+        let s3 = MetadataCapabilities::default()
+            .with(MetadataFamily::Timestamps, ObservationSupport::Supported)
+            .with_timestamp_field(TimestampField::Accessed, ObservationSupport::NotApplicable)
+            .with_timestamp_field(TimestampField::Changed, ObservationSupport::NotApplicable)
+            .with_timestamp_field(TimestampField::Created, ObservationSupport::NotApplicable);
+        assert_eq!(
+            s3.validate_timestamp_fields(TimestampFields::MODIFIED),
+            Ok(())
+        );
+        assert_eq!(
+            s3.validate_timestamp_fields(TimestampFields::MODIFIED.with(TimestampField::Accessed)),
+            Err(TimestampField::Accessed)
+        );
+        assert_eq!(
+            s3.validate_timestamp_fields(TimestampFields::CREATED),
+            Err(TimestampField::Created)
+        );
+        assert_eq!(s3.validate_timestamp_fields(TimestampFields::NONE), Ok(()));
+
+        let unknown = MetadataCapabilities::default();
+        assert_eq!(
+            unknown.validate_timestamp_fields(TimestampFields::CHANGED),
+            Err(TimestampField::Changed)
         );
     }
 }

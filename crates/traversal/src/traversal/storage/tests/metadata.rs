@@ -61,7 +61,9 @@ struct Observed {
 #[async_trait]
 impl Metadata for Observed {
     fn observation_capabilities(&self) -> MetadataCapabilities {
-        MetadataCapabilities::default().with(F::Tags, self.support)
+        MetadataCapabilities::default()
+            .with(F::Tags, self.support)
+            .with_timestamp_field(crate::model::TimestampField::Modified, S::Supported)
     }
 
     async fn observe(
@@ -204,6 +206,14 @@ impl TraversalFilter for Depends {
         MetadataRequirements::NONE.with(self.family)
     }
 
+    fn required_timestamp_fields(&self) -> crate::model::TimestampFields {
+        if self.family == F::Timestamps {
+            crate::model::TimestampFields::MODIFIED
+        } else {
+            crate::model::TimestampFields::NONE
+        }
+    }
+
     fn decide(&self, candidate: &TraversalCandidate<'_>) -> TraversalDecision {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let state = match self.family {
@@ -292,6 +302,38 @@ fn depends(family: F, emit: bool) -> Depends {
         calls: Arc::new(AtomicUsize::new(0)),
         observed_state: Arc::new(Mutex::new(Vec::new())),
     }
+}
+
+#[tokio::test]
+async fn missing_field_support_refuses_traversal_before_io()
+-> Result<(), Box<dyn std::error::Error>> {
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        let fixture = fixture(true, S::Supported, Reply::Value, None);
+        let filter = crate::DslTraversalFilter::parse(None, Some("accessed > 7d"))?;
+        let request = TraversalRequest::new(StoragePath::root())
+            .order(order)
+            .filter(Arc::new(filter))
+            .observation_plan(ObservationPlan::default().with_timestamps(M::Required));
+        let (items, outcome) = run(&fixture.source, request).await;
+        assert_eq!(items, [] as [TraversalItem; 0]);
+        assert_eq!(
+            outcome,
+            Err(TraversalTerminalFailure::Configuration(
+                TraversalConfigurationError::UnsupportedTimestampField(
+                    crate::model::TimestampField::Accessed
+                )
+            ))
+        );
+        assert_eq!(fixture.listings.load(Ordering::SeqCst), 0);
+        assert!(
+            fixture
+                .observations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]

@@ -252,13 +252,21 @@ async fn published_file_commits_with_fresh_binding_checks_without_reading_data()
 async fn stale_facts_and_missing_required_metadata_are_refused_before_open() -> Result {
     let (namespace, state, path) = fixture()?;
     let expected = namespace.stat(&path, false).await?;
-    for mode in 0..5 {
+    for mode in 0..7 {
         let mut changed = expected.clone();
         match mode {
             0 => changed.size = Some(4),
             1 => changed.kind = EntryKind::Directory,
             2 => changed.inline_timestamps = None,
-            3 => {
+            3 | 4 => {
+                let times = changed.inline_timestamps.as_mut().ok_or("missing times")?;
+                if mode == 3 {
+                    times.modified = None;
+                } else {
+                    times.changed = None;
+                }
+            }
+            5 => {
                 changed.source_identity = SourceIdentity::new(
                     BackendIdentity::new(BackendKind::Nfs, "other")?,
                     IdentityStrength::StableWithinBackend,

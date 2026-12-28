@@ -56,36 +56,83 @@ A pending observation is not a missing value: `DslTraversalFilter::required_meta
 `Timestamps` family whenever either expression references `modified` or `accessed`, so the traversal
 finishes the observation before deciding.
 
-## Capability declaration and product-layer refusal
+## Timestamp fields and backend assignments
 
-`MetadataCapabilities` now records per-field support through
+`TimestampMetadata` carries four independent fields: `{ accessed, modified, changed, created }`.
+`changed` is POSIX `ctime` / SMB `ChangeTime` (change evidence), never a creation time; it is
+observation-only. The built-in adapters use `has_read_only_fields()` to refuse it in
+`Metadata::apply` and preflight the entire `apply_bound_entry` batch before any destination
+mutation. CIFS maps writable `created` to `CreationTime`. Local and NFS reject it.
+
+NFS keeps any returned subset of atime, mtime and ctime for listing and GETATTR. A filter may
+use the returned fields even when another field is missing. For automatic and captured copies
+requiring a stored mtime, a nonempty partial timestamp value without mtime fails plan compilation
+with a permanent protocol error. This preserves the object-store case where all timestamps are
+absent. The general planner reports dropped fields without queuing an empty timestamp mutation.
+
+| backend | `accessed` | `modified` | `changed` | `created` |
+|---|---|---|---|---|
+| Local | `atime` | `mtime` | unix `ctime` (`statx`/`stat`) | `btime` (`statx` when the filesystem reports it) |
+| NFS | `atime` | `mtime` | `ctime` (`time_metadata`) | none — NFSv3 has no birth time and NFSv4 `time_create` is unused |
+| S3 | none | `Last-Modified` | none | none |
+| HDFS | `atime` | `mtime` | none | none |
+| CIFS | `LastAccessTime` | `LastWriteTime` | `ChangeTime` | `CreationTime` |
+
+Snapshot format `VERSION` rises to 12 to encode `changed`; v11 snapshots are refused.
+
+## Capability declaration and startup refusal
+
+`MetadataCapabilities` records per-field support through
 `with_timestamp_field(TimestampField, ObservationSupport)` and
-`timestamp_field_support(TimestampField)`. An undeclared field inherits the `Timestamps` family
-support, so existing family-wide declarations keep their meaning and a family-level `Unsupported`
-still covers every field.
+`timestamp_field_support(TimestampField)` for all four fields. An undeclared field inherits the
+`Timestamps` family support, so existing family-wide declarations keep their meaning for these fields.
+An explicit `Unknown` overrides the family and fails validation. Custom roles that use the
+default `Unknown` must declare support before a filter can depend on even `modified`. Field
+support describes backend capability. It does not guarantee a value on each entry.
 
 S3 declares `Accessed = NotApplicable` while keeping `Timestamps = Supported`: object listings have
 `Last-Modified` but no atime at all. The same inheritance would otherwise advertise fields a backend
-never observes, so S3 and HDFS also declare `Created = NotApplicable` — neither can report a birth
-time, and a consumer validating requested timestamps must not be told otherwise.
+never observes, so S3 declares `Changed` / `Created = NotApplicable`, HDFS declares `Changed` /
+`Created = NotApplicable`, NFS declares `Created = NotApplicable`, and non-unix Local declares
+`Changed = NotApplicable`. A consumer validating requested timestamps must not be told otherwise.
 
-The product layer (deepsync `storage_factory::validate_accessed_time_support`) refuses a task whose
-source declares `Accessed` as `Unsupported` or `NotApplicable` while its match/exclude expression
-references `accessed`. Refusal is a `ConfigError` raised after the source is opened and before
-anything is enumerated, so the task fails instead of silently degrading to "no filter". Both task
-types that accept filters call it: copy (`compile_selection`, from the already-parsed expressions)
-and scan (`walk_options`, for persisted and streaming scans). Only the source side is checked: the
-destination's atime never feeds the DSL. The check is deliberately not run when a job is saved — a
-job may be written against one source and executed against another.
+The model owns the capability rule. Traversal and consumers share it at their respective boundaries.
+
+- `MetadataCapabilities::validate_timestamp_fields(TimestampFields)` is the single no-I/O support
+  rule: only `Supported` is sufficient, while `Unsupported`, `NotApplicable` and `Unknown` are
+  refused, and it returns the first offending `TimestampField`.
+- `TraversalFilter::required_timestamp_fields()` declares which individual fields `decide` reads;
+  `DslTraversalFilter` derives it from `referenced_fields()` (`accessed` / `modified`). The default
+  is `TimestampFields::NONE` for filters that never read timestamps; wrappers that compose another
+  filter must forward its dependencies explicitly so no traversal path bypasses the check.
+  Declaring any timestamp field also makes the family a dependency for admission and resume.
+  The caller still chooses the observation mode.
+- `configuration::validate` composes both on every `TraversalRequest` startup and returns
+  `TraversalConfigurationError::UnsupportedTimestampField(field)` before any listing or metadata I/O.
+
+After opening the source, consumers must run
+`capabilities.validate_timestamp_fields(filter.required_timestamp_fields())` **before** any
+scan reset, generation creation or destination mutation that can precede traversal. Keep this
+check in deepsync even though traversal checks again before listing. A rejected request must
+leave prior results intact. Only the source supplies filter timestamps. Saving a job does not
+establish what a later execution's source supports.
 
 ## Compatibility tightening
 
 Both repositories state that the first release carries no historical compatibility, so the following
 changes are accepted rather than bridged:
 
-- `filter_traversal` resume fingerprint rises to `data-mover DSL traversal filter v3`. Checkpoints
-  written under the previous evaluation semantics (including the v2 subtree-admission gate) are
-  refused with `ResumeRefusal::Mismatch` and the caller rescans from the start.
+- Observation snapshot format rises to v12 (`TimestampMetadata.changed` is encoded). Older
+  snapshots are refused by the decoder.
+- `filter_traversal` resume fingerprint rises to `data-mover DSL traversal filter v3` for any job
+  with a match or exclude expression. Checkpoints written under the previous evaluation semantics
+  (including the v2 subtree-admission gate) are refused with `ResumeRefusal::Mismatch` and the
+  caller rescans from the start. Unfiltered traversals (both expressions absent) keep the v2 key so
+  they can still resume across the change.
+- A nonempty field dependency adds a four-byte mask in `TimestampField::ALL` order to the
+  traversal checkpoint fingerprint. Older family-only checkpoints for these filters must be
+  rescanned. In particular, a partial NFS observation may now change an exclusion decision.
+  Filters with no timestamp dependencies retain the old fingerprint.
 - `modified` / `accessed` no longer advertise `==` / `!=`; a client that built a relative-day equality
   from the field list would have produced a filter that could never match.
 - A reference to `accessed` on a backend without atime is now a hard failure for new jobs and scans
@@ -97,6 +144,11 @@ changes are accepted rather than bridged:
 - `FilterInput` gains a public `accessed_epoch` field, so every literal construction must be updated;
   the workspace has no other consumers. `MetadataCapabilities` gained a private per-field array, so
   its construction and comparison surface is unchanged.
+- `TraversalFilter` gains `required_timestamp_fields()` (default `TimestampFields::NONE`), so
+  custom filters and wrappers that read timestamps must declare their dependencies explicitly
+  (including deepsync’s `PackageFilter`). `TimestampField` gains `Changed`,
+  shifting the `Created` discriminant; the enum is only an in-memory index into
+  `MetadataCapabilities`, never serialized.
 
 ## Tests
 
@@ -107,19 +159,55 @@ changes are accepted rather than bridged:
 - `crates/traversal/src/filter.rs`: field-definition test now generates only comparison operators for
   `duration_or_date`, and each generated expression must parse.
 - `crates/model/src/metadata_requirements.rs`: undeclared field inherits the family support; a
-  per-field declaration overrides only that field.
-- `crates/backend-s3/src/backend/metadata_tests.rs` pins the S3 declaration: `Accessed` and `Created`
-  are `NotApplicable` while `Modified` stays `Supported`, so the product-layer refusal cannot be
-  disarmed by silently dropping the declaration.
-- `crates/backend-hdfs/src/backend/contract_tests.rs` pins the same for HDFS `Created`.
+  per-field declaration overrides only that field; `validate_timestamp_fields` returns the first
+  unsupported field.
+- `crates/traversal/src/traversal/configuration.rs`: startup refusal
+  (`UnsupportedTimestampField`) for an `accessed` filter on S3-like capabilities, including exclude
+  and compound expressions, a `modified`-only pass-through, and a wrapping `TraversalFilter` that
+  forwards `required_timestamp_fields()`.
+- `crates/backend-s3/src/backend/metadata_tests.rs` pins the S3 declaration: `Accessed`, `Changed`
+  and `Created` are `NotApplicable` while `Modified` stays `Supported`, so the capability refusal
+  cannot be disarmed by silently dropping the declaration.
+- `crates/backend-hdfs/src/backend/contract_tests.rs` pins the same for HDFS `Changed` / `Created`.
+- `crates/backend-cifs/src/backend/metadata.rs` pins `ChangeTime` → `changed` independent of
+  `CreationTime` → `created` (both the `observe_inline` path and the `inline_timestamps`
+  conversion).
+- `crates/backend-cifs/src/backend/directory.rs` pins the `QUERY_DIRECTORY` listing path with
+  `changed != created`, plus the `(modified, changed)` identity payload;
+  `crates/backend-cifs/src/backend/source_tests.rs` pins that `namespace::describe_listed`
+  forwards `changed` into `SourceDescriptor::inline_timestamps()` distinct from `created`. The real-share test
+  `tests/cifs_namespace_contract.rs::real_share_namespace_verbs_roundtrip` sets a distinct
+  creation time and compares the SMB listing with fresh bound observation and stat identity.
+- NFS `partially_missing_timestamps_keep_the_returned_field` exercises individual fields on
+  both paths. `readonly_times_are_refused_before_direct_or_bound_writes` checks refusal before
+  SETATTR. Local and NFS check that a valid mode preceding the invalid timestamp in a bound
+  batch stays untouched. CIFS rejects one direct update combining mtime and change time.
+- `crates/transfer/src/transfer/caller_metadata_tests.rs` uses a partial source observation
+  with Local data and a real destination. Missing mtime leaves the old destination intact with
+  no staged file. The mtime-only case publishes the new content and verifies mtime on disk.
+- `crates/traversal/src/traversal/storage/tests/metadata.rs` checks both traversal orders
+  reject unknown field support before listing or observation. Checkpoint tests distinguish
+  different field sets under the same filter key and bind the observation mode.
+- `crates/metadata/src/metadata/skip_tests.rs` covers missing required mtime, a target that
+  cannot store it, mtime alone and loss reporting without empty writes.
 - `crates/traversal/src/filter_traversal/local_tests.rs` runs `accessed > 7d or type == dir` through
   the real Local backend and both traversal orders, so the listing's inline `accessed` reaches the
   adapter and selects exactly the file whose atime was pushed back.
-- deepsync `storage_factory::tests::accessed_filter_is_rejected_when_the_source_has_no_access_time`
-  covers include and exclude, the non-`accessed` pass-through, a missing expression, and a source
-  that does support atime; both callers (copy and scan) route through that one helper.
-- deepsync `filter_handler::time_fields_expose_duration_or_date_and_comparisons` pins the exposed
-  operator list for both time fields.
+## Acceptance and resource costs
+
+Run `make ci` for deterministic tests, architecture checks, features and Local contracts.
+Use `make e2e-cifs` on a writable share for the listing conversion. Verify NFS partial
+attributes with the protocol fixture and validate publication and mtime on a real transfer.
+Record device, consumer, nightly and performance evidence for the exact candidate following
+[the acceptance gates](../architecture/acceptance-gates.md). A compiled ignored test supplies
+no device evidence.
+
+The DSL collects dependencies once per expression tree at construction. Startup checks at most
+four fields. A bound write preflight scans at most the batch length, without adding locks or
+network calls. CIFS keeps one extra `SystemTime` per temporary listing record and converts the
+existing response. Encoding a newly present `changed` adds 17 bytes per snapshot before
+compression. Compare peak RSS, CPU, listing throughput and request counts on identical fixtures
+before claiming performance parity.
 
 ## Not covered
 
@@ -136,4 +224,8 @@ changes are accepted rather than bridged:
 deepsync consumes this filter through a pinned `rev`, so its side lands after this repository merges:
 a `path` dependency cannot be checked out by CI, which makes the path-based manifest a local
 integration setup only. The follow-up deepsync change restores the pinned revision, regenerates
-`Cargo.lock`, and adds the product-layer refusal described above.
+`Cargo.lock`, and forwards `required_timestamp_fields()` in `PackageFilter` so the mandatory
+startup capability check covers packaged walks too. This is a consumer requirement. Test an
+S3 source with an `accessed` filter and reset enabled, with and without packaging. Assert zero
+resets, generation starts, listings and writes. Exercise a supported `modified` filter as the
+positive control and verify the exposed time operators in the consumer.

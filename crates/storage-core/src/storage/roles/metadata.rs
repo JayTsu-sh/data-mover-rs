@@ -250,6 +250,21 @@ pub enum MetadataMutation {
     Mode(u32),
     Timestamps(TimestampMetadata),
 }
+
+impl MetadataMutation {
+    /// Whether this mutation carries an observation-only timestamp field.
+    ///
+    /// A direct `Metadata::apply` or an identity-bound batch carrying observation-only
+    /// `TimestampMetadata::changed` must be refused before any side effect. Writability of
+    /// `created` remains backend-specific.
+    #[must_use]
+    pub const fn has_read_only_fields(&self) -> bool {
+        match self {
+            Self::Timestamps(value) => value.has_read_only_fields(),
+            _ => false,
+        }
+    }
+}
 #[cfg(test)]
 #[path = "metadata_tests.rs"]
 mod tests;

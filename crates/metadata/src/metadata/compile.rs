@@ -8,12 +8,14 @@ use super::{
     RefusalCause, SemanticLoss, SkippedFamily, TimestampTargetCapability, ValueTarget,
 };
 use crate::model::{
-    EntryKind, MetadataObservation, StorageTimestamp, TimePrecision, TimestampMetadata,
-    without_unowned_set_id,
+    EntryKind, FailureClass, MetadataObservation, StorageTimestamp, TimePrecision,
+    TimestampMetadata, Transience, without_unowned_set_id,
 };
 use crate::storage::MetadataMutation;
 
 /// Compiles captured copy facts without fabricating numeric owner/group IDs.
+/// A partial timestamp observation must include mtime when the copy requires it and the
+/// target stores it. Scans and explicit metadata updates may still use individual fields.
 /// Directory setgid controls inheritance; file set-id requires the corresponding owner.
 ///
 /// # Errors
@@ -25,6 +27,25 @@ pub fn compile_copied_metadata_plan(
     auto_acl_mapping: bool,
     entry_kind: EntryKind,
 ) -> Result<MetadataPlan, MetadataPlanError> {
+    let policy = request.policies.get(MetadataFamily::Timestamps);
+    if matches!(
+        policy,
+        MetadataPolicy::RequireExact | MetadataPolicy::AllowKnownLoss
+    ) && let TimestampTargetCapability::Supported(target) = request.target.timestamps
+        && target.modified
+        && let Some(times) = request.observations.timestamps().value()
+        && times.modified.is_none()
+        && *times != NO_TIMES
+    {
+        return Err(MetadataPlanError::new(
+            MetadataFamily::Timestamps,
+            policy,
+            RefusalCause::SourceObservationFailed {
+                class: FailureClass::Protocol,
+                transience: Transience::Permanent,
+            },
+        ));
+    }
     let mut plan = compile_copied_observations(
         request,
         mode_without_ownership,
@@ -452,9 +473,12 @@ fn compile_timestamps(
             &mut losses,
         ),
     };
-    if losses.is_empty() && mapped == NO_TIMES {
-        // The source gave no time at all (an S3 server that sent no `Last-Modified`): nothing to
-        // carry, and nothing to report as applied.
+    if mapped == NO_TIMES {
+        if !losses.is_empty() {
+            // Report dropped fields without issuing an empty timestamp update.
+            return drop_with_losses(plan, family, policy, losses);
+        }
+        // A source such as an object without Last-Modified supplied no writable time.
         plan.mappings.push(FamilyMapping {
             family,
             decision: MappingDecision::NotApplicable,

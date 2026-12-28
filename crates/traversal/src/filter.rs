@@ -4917,6 +4917,12 @@ mod tests {
     /// 单个引号不是一对：解析必须报错而不是对 `[1..len-1]` 取到倒置区间。
     #[test]
     fn test_lone_quotes_are_rejected_without_panicking() {
+        for field in ["modified", "accessed", "dir_date"] {
+            for value in ["'", "\"", "''", "\"\""] {
+                let expr = format!("{field} > {value}");
+                assert!(FilterExpression::parse(&expr).is_err(), "{expr}");
+            }
+        }
         for expr in [
             "modified > '\"'",
             "modified > \"'\"",

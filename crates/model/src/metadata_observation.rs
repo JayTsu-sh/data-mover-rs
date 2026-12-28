@@ -372,6 +372,18 @@ pub struct TimestampMetadata {
     pub created: Option<StorageTimestamp>,
 }
 
+impl TimestampMetadata {
+    /// Whether this value carries an observation-only timestamp field.
+    ///
+    /// `changed` is observation-only change evidence (POSIX ctime / SMB `ChangeTime`) and must be
+    /// rejected before any write side effect. Writability of `created` is backend-specific: CIFS
+    /// writes `CreationTime`, while Local and NFS refuse it in their own guards.
+    #[must_use]
+    pub const fn has_read_only_fields(&self) -> bool {
+        self.changed.is_some()
+    }
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub struct MetadataObservations {
     // 普通列举只携带所有权和时间；可变长度的元数据按需分配。

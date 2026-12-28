@@ -213,6 +213,15 @@ impl<P: S3Protocol + 'static> S3Metadata<P> {
                 "an explicit metadata target version must not be empty",
             ));
         }
+        if mutation.has_read_only_fields() {
+            return Err(classified_entry(
+                path,
+                Operation::Metadata,
+                FailureClass::Unsupported,
+                Transience::Permanent,
+                "read-only timestamp evidence cannot be written",
+            ));
+        }
         if matches!(self.tag_support, S3TagSupport::Unsupported)
             && matches!(mutation, MetadataMutation::Tags(_))
         {
@@ -258,7 +267,8 @@ impl<P: S3Protocol + 'static> Metadata for S3Metadata<P> {
             .with(F::Timestamps, S::Supported)
             // 对象没有访问时间：`accessed` 条件在 S3 上永远拿不到值。
             .with_timestamp_field(T::Accessed, S::NotApplicable)
-            // 对象也没有创建时间：`Last-Modified` 只是最后一次写入。
+            // 对象没有状态变更时间或创建时间：`Last-Modified` 只是最后一次写入。
+            .with_timestamp_field(T::Changed, S::NotApplicable)
             .with_timestamp_field(T::Created, S::NotApplicable)
     }
 

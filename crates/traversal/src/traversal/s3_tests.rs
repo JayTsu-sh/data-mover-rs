@@ -249,6 +249,10 @@ impl TraversalFilter for ModifiedAfter {
         MetadataRequirements::NONE.with(MetadataFamily::Timestamps)
     }
 
+    fn required_timestamp_fields(&self) -> crate::model::TimestampFields {
+        crate::model::TimestampFields::MODIFIED
+    }
+
     fn decide(&self, candidate: &TraversalCandidate<'_>) -> TraversalDecision {
         let directory = candidate.kind == EntryKind::Directory;
         TraversalDecision {

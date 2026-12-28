@@ -95,7 +95,7 @@ async fn a_missing_last_modified_is_unknown_not_now() -> Result {
 /// `accessed` condition can never be satisfied, so the declaration must say so instead of
 /// inheriting `Supported`.
 #[tokio::test]
-async fn objects_declare_no_access_or_creation_time() -> Result {
+async fn objects_declare_only_last_modified() -> Result {
     use crate::model::{ObservationSupport, TimestampField};
     use crate::storage::Metadata as _;
 
@@ -103,6 +103,10 @@ async fn objects_declare_no_access_or_creation_time() -> Result {
     let capabilities = metadata.observation_capabilities();
     assert_eq!(
         capabilities.timestamp_field_support(TimestampField::Accessed),
+        ObservationSupport::NotApplicable
+    );
+    assert_eq!(
+        capabilities.timestamp_field_support(TimestampField::Changed),
         ObservationSupport::NotApplicable
     );
     assert_eq!(
@@ -395,5 +399,32 @@ async fn updating_historical_tags_does_not_publish_or_change_the_current_version
             .map_err(|e| format!("{e:?}"))?,
         current
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn readonly_change_time_is_refused_for_current_and_versioned_objects() -> Result {
+    let stamp = modified()?;
+    let (protocol, metadata) = fixture(Some(stamp)).await?;
+    let path = StoragePath::new(PATH)?;
+    let mutation = MetadataMutation::Timestamps(TimestampMetadata {
+        accessed: None,
+        modified: Some(stamp),
+        changed: Some(stamp),
+        created: None,
+    });
+    for result in [
+        metadata
+            .apply(&path, mutation.clone(), CancellationToken::new())
+            .await,
+        metadata
+            .apply_to_version(&path, "old", mutation, CancellationToken::new())
+            .await,
+    ] {
+        assert!(matches!(result, Err(StorageRoleFailure::Entry(error))
+            if error.class() == FailureClass::Unsupported && error.transience() == Transience::Permanent));
+    }
+    assert!(protocol.head_versions.lock().await.is_empty());
+    assert_eq!(*protocol.last_modified.lock().await, Some(stamp));
     Ok(())
 }

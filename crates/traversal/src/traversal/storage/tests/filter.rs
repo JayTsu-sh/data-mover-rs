@@ -70,6 +70,13 @@ impl CountingMetadata {
 
 #[async_trait]
 impl Metadata for CountingMetadata {
+    fn observation_capabilities(&self) -> crate::model::MetadataCapabilities {
+        crate::model::MetadataCapabilities::default().with_timestamp_field(
+            crate::model::TimestampField::Modified,
+            crate::model::ObservationSupport::Supported,
+        )
+    }
+
     async fn observe(
         &self,
         _path: &StoragePath,
@@ -130,6 +137,14 @@ impl crate::traversal::TraversalFilter for PathFilter {
             MetadataRequirements::NONE.with(MetadataFamily::Timestamps)
         } else {
             MetadataRequirements::NONE
+        }
+    }
+
+    fn required_timestamp_fields(&self) -> crate::model::TimestampFields {
+        if self.needs_modified {
+            crate::model::TimestampFields::MODIFIED
+        } else {
+            crate::model::TimestampFields::NONE
         }
     }
 
@@ -356,6 +371,10 @@ struct FailingAt {
 
 #[async_trait]
 impl Metadata for FailingAt {
+    fn observation_capabilities(&self) -> crate::model::MetadataCapabilities {
+        self.inner.observation_capabilities()
+    }
+
     async fn observe(
         &self,
         observed: &StoragePath,

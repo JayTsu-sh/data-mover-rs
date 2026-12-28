@@ -352,7 +352,7 @@ type ListingStream = Pin<Box<dyn Stream<Item = Result<ListingPage, StorageRoleFa
 | `size: Option<u64>` | 文件大小；没有意义时为 `None`（S3 前缀、删除标记） | 统计字节、filter `size` 条件 |
 | `source_identity` | 稳定身份 = 哪个后端 + 强度 + 稳定字节。强度：`PathScoped`（只在路径不变时稳定，如 S3 ETag）、`StableWithinBackend`（在这个命名空间里稳定，如 NFS 文件句柄、CIFS file id）、`VersionScoped`（一个不可变版本，如 S3 version id） | 算出 32 字节 `EntryIdentityKey`（blake3）；terrasync 按它关联新旧两代（`OBSERVATION_IDENTITY_JOIN_CLAUSE`），用于识别改名 |
 | `content_version: Option<Bytes>` | 内容变化的标记，与身份分开（S3 记 ETag） | 变更检测；native copy 绑定“拷的正是列出来的那一份” |
-| `inline_timestamps: Option<TimestampMetadata>` | 列举**顺带**返回的时间（accessed / modified / created）；`None` = 列举没给 | 默认观察计划下不用再调元数据角色；有 `modified` 时 filter 可以即时决定（C0b） |
+| `inline_timestamps: Option<TimestampMetadata>` | 列举**顺带**返回的时间（accessed / modified / changed / created）；`None` = 列举没给 | 默认观察计划下不用再调元数据角色；有 `modified` 时 filter 可以即时决定（C0b） |
 | `inline_mode: Option<u32>` | 列举顺带能推出的权限位，**仅供展示**（CIFS 由只读属性推出），永远不用于拷贝元数据 | 扫描输出 |
 | `backend_fact: Option<Bytes>` | backend 私有的不透明事实（例如 NFS 文件句柄），外部不可解读 | 编进条目快照；只有同 backend 的 native 规划器会读 |
 | `history: Option<Box<ObjectHistory>>` | 多版本桶上的对象：这个 key 的全部历史，每条 `VersionRecord` 一个版本或一个删除标记，见第 10 节。其他情况为 `None` | 取代今天的 `version` / `listing.version` / `listing.rank`（每版本一个子项的设计） |

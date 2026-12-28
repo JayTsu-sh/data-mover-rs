@@ -7,10 +7,8 @@ async fn permissions_keep_mode_when_nfs_owner_names_cannot_be_mapped()
 -> Result<(), Box<dyn std::error::Error>> {
     for owner_unmapped in [false, true] {
         let protocol = Arc::new(CancellingProtocol {
-            cancel: tokio_util::sync::CancellationToken::new(),
-            sets: AtomicUsize::new(0),
-            xattrs_supported: false,
             owner_unmapped,
+            ..CancellingProtocol::default()
         });
         let identity = BackendIdentity::new(BackendKind::Nfs, "permissions")?;
         let adapter = NfsMetadataAdapter::new(protocol.clone(), identity.clone());
@@ -55,12 +53,7 @@ async fn permissions_keep_mode_when_nfs_owner_names_cannot_be_mapped()
 #[tokio::test]
 async fn permissions_reject_named_versions_before_using_current_inline_facts()
 -> Result<(), Box<dyn std::error::Error>> {
-    let protocol = Arc::new(CancellingProtocol {
-        cancel: tokio_util::sync::CancellationToken::new(),
-        sets: AtomicUsize::new(0),
-        xattrs_supported: false,
-        owner_unmapped: false,
-    });
+    let protocol = Arc::new(CancellingProtocol::default());
     let identity = BackendIdentity::new(BackendKind::Nfs, "permission-version")?;
     let adapter = NfsMetadataAdapter::new(protocol.clone(), identity.clone());
     let mut descriptor = SourceDescriptor::new(
@@ -90,10 +83,8 @@ async fn permissions_reject_named_versions_before_using_current_inline_facts()
 async fn unmapped_listing_permissions_need_no_second_stat() -> Result<(), Box<dyn std::error::Error>>
 {
     let protocol = Arc::new(CancellingProtocol {
-        cancel: tokio_util::sync::CancellationToken::new(),
-        sets: AtomicUsize::new(0),
-        xattrs_supported: false,
         owner_unmapped: true,
+        ..CancellingProtocol::default()
     });
     let identity = BackendIdentity::new(BackendKind::Nfs, "unmapped-listing")?;
     let adapter = NfsMetadataAdapter::new(protocol.clone(), identity.clone());

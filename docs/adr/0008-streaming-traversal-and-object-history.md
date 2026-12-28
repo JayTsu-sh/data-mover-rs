@@ -67,8 +67,11 @@ requests fail before listing. Unsupported best-effort observations retain their 
 sending a futile request.
 
 `TraversalFilter::required_metadata` declares families read by a decision. An omitted dependency
-is a configuration refusal; filters never upgrade the caller's plan. The DSL maps `modified`
-conditions to `Timestamps`, so callers explicitly select at least `InlineOnly`. Listed information
+is a configuration refusal; filters never upgrade the caller's plan. The DSL maps `modified` and `accessed`
+to `Timestamps`, so callers explicitly select at least `InlineOnly`. Filters and wrappers also
+declare the individual fields through `required_timestamp_fields()`. Each must resolve to
+`Supported` at startup. Undeclared fields inherit the family, while explicit `Unknown` fails
+even for a supported family. A supported field can still be absent on an entry. Listed information
 can settle a decision before unrelated observations. Pending dependencies wait for observation;
 missing, unsupported, failed and not-applicable results are final states, not pending work.
 The candidate exposes these states through `MetadataObservations`.
@@ -110,7 +113,9 @@ that precedes it. Replay is allowed; advancing beyond uncommitted output is forb
 Blocks checkpoints follow delivered blocks. Unordered checkpoints retain queued and active
 directories. Resume re-lists the necessary directories and preserves failure exclusions. Backend,
 root, filter, depth, order and the connected history capability form the fingerprint. The
-filter's metadata dependencies and their observation modes also form the fingerprint. Modes for
+filter's metadata dependencies and their observation modes also form the fingerprint. Declared
+timestamp fields imply the family and bind the individual field set even when a filter reuses
+its resume key. Empty field sets leave the fingerprint unchanged. Modes for
 unrelated metadata families, concurrency, buffering and checkpoint interval remain tunable.
 The latest-history metadata scope and directory-object output-metadata policy also bind the fingerprint.
 A mismatch refuses resume. Oversized frontiers suppress checkpoint emission rather than

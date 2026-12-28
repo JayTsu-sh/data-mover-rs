@@ -2,7 +2,7 @@
 
 use crate::model::{
     MetadataCapabilities, MetadataFamily as F, ObservationMode, ObservationPlan,
-    ObservationSupport as S,
+    ObservationSupport as S, TimestampField as T,
 };
 
 pub(super) fn observation_capabilities() -> MetadataCapabilities {
@@ -33,6 +33,15 @@ pub(super) fn observation_capabilities() -> MetadataCapabilities {
             },
         )
         .with(F::Timestamps, S::Supported)
+        // Only unix exposes POSIX ctime; other platforms leave `changed` empty.
+        .with_timestamp_field(
+            T::Changed,
+            if cfg!(unix) {
+                S::Supported
+            } else {
+                S::NotApplicable
+            },
+        )
 }
 
 pub(super) fn copied_metadata_observation_plan() -> ObservationPlan {

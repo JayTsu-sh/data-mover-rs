@@ -352,7 +352,12 @@ fn observations(
         xattrs,
         optional_not_applicable(plan.tags()),
         ownership,
-        if timestamps.accessed.is_none() || timestamps.modified.is_none() {
+        // NFSv4 reports atime, mtime and ctime independently. Copy, persistence and purge
+        // validate their own required fields after observation.
+        if timestamps.accessed.is_none()
+            && timestamps.modified.is_none()
+            && timestamps.changed.is_none()
+        {
             absent(plan.timestamps())
         } else {
             inline(plan.timestamps(), timestamps)
@@ -387,6 +392,16 @@ fn listed_optional<T>(
         }
         ObservationMode::BestEffort | ObservationMode::Required => None,
     }
+}
+
+// SETATTR can only set atime and mtime.
+pub(super) const fn nfs_timestamps_supported(times: &TimestampMetadata) -> bool {
+    times.created.is_none() && !times.has_read_only_fields()
+}
+
+fn unsupported_timestamp_write(mutation: &MetadataMutation) -> bool {
+    matches!(mutation, MetadataMutation::Timestamps(times)
+        if !nfs_timestamps_supported(times))
 }
 
 #[async_trait]
@@ -562,7 +577,8 @@ impl Metadata for NfsMetadataAdapter {
         cancel: CancellationToken,
     ) -> Result<(), MetadataBatchFailure> {
         let total = mutations.len();
-        if !self.supports_bound_metadata(kind) {
+        if !self.supports_bound_metadata(kind) || mutations.iter().any(unsupported_timestamp_write)
+        {
             return Err(MetadataBatchFailure::whole_batch(
                 total,
                 0,
@@ -623,6 +639,9 @@ impl Metadata for NfsMetadataAdapter {
                 Transience::Transient,
                 "NFS metadata cancelled before starting",
             ));
+        }
+        if unsupported_timestamp_write(&mutation) {
+            return Err(unsupported(path));
         }
         tokio::select! {
             biased;

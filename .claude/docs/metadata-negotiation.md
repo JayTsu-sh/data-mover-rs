@@ -30,6 +30,10 @@
 
 **`CopiedMetadataRequest` 里没有的，就是关不掉的。** 加一个可选功能 = 给这个结构加字段。
 atime / ctime 任何情况下都不拷；ctime 只作为观察里的 `changed` 变更证据。
+自动拷贝和从扫描结果生成拷贝计划共用 `compile_copied_metadata_plan`。目标可存 mtime 且策略为
+`AllowKnownLoss` 或 `RequireExact` 时，部分时间值缺 mtime 会在规划阶段报永久协议错误。
+S3 缺 Last-Modified 的全空值仍按无可拷时间处理。通用元数据规划若丢弃了所有可写时间，
+保留损失报告并省去空时间写入。
 
 Object tags 是独立的元数据族，不等同于 S3 `x-amz-meta-*` 用户自定义元数据，也不映射为文件系统 xattrs。
 S3→S3 时，源端用本次传输选定的版本读取 `GetObjectTagging`，目的端按兼容配置声明能否存储；其他组合

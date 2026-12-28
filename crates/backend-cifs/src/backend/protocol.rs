@@ -542,6 +542,7 @@ impl CifsMetadataProtocol for SmbDomainProtocol {
             facts: self.facts(path, kind, &metadata, u32::MAX),
             accessed: metadata.accessed(),
             modified: metadata.written(),
+            changed: metadata.changed(),
             created: metadata.created(),
             readonly: Some(metadata.is_readonly()),
             reparse_point: metadata.is_reparse_point(),

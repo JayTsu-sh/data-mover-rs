@@ -22,7 +22,9 @@
 //! final missing value.
 
 use crate::filter::{FilterExpression, FilterInput, parse_filter_expression, should_skip};
-use crate::model::{EntryKind, MetadataFamily, MetadataRequirements};
+use crate::model::{
+    EntryKind, MetadataFamily, MetadataRequirements, TimestampField, TimestampFields,
+};
 use crate::time_util::unix_nanos_to_secs;
 use crate::traversal::{TraversalCandidate, TraversalDecision, TraversalFilter};
 
@@ -37,7 +39,7 @@ mod local_tests;
 pub struct DslTraversalFilter {
     match_expressions: Option<FilterExpression>,
     exclude_expressions: Option<FilterExpression>,
-    requirements: MetadataRequirements,
+    timestamp_fields: TimestampFields,
     /// 有序遍历策略指纹；checkpoint 在有固定时钟时还须绑定时间基准。
     selection_key: [u8; 32],
     time_anchor: Option<i64>,
@@ -82,23 +84,24 @@ impl DslTraversalFilter {
         match_expressions: Option<FilterExpression>,
         exclude_expressions: Option<FilterExpression>,
     ) -> Self {
-        let needs_timestamps = [&match_expressions, &exclude_expressions]
+        let mut timestamp_fields = TimestampFields::NONE;
+        for expression in [&match_expressions, &exclude_expressions]
             .into_iter()
             .flatten()
-            .any(|expression| {
-                let fields = expression.referenced_fields();
-                fields.modified || fields.accessed
-            });
-        let requirements = if needs_timestamps {
-            MetadataRequirements::NONE.with(MetadataFamily::Timestamps)
-        } else {
-            MetadataRequirements::NONE
-        };
+        {
+            let referenced = expression.referenced_fields();
+            if referenced.accessed {
+                timestamp_fields = timestamp_fields.with(TimestampField::Accessed);
+            }
+            if referenced.modified {
+                timestamp_fields = timestamp_fields.with(TimestampField::Modified);
+            }
+        }
         Self {
             selection_key: selection_key(match_expressions.as_ref(), exclude_expressions.as_ref()),
             match_expressions,
             exclude_expressions,
-            requirements,
+            timestamp_fields,
             time_anchor: None,
         }
     }
@@ -193,7 +196,15 @@ fn filter_input<'a>(candidate: &TraversalCandidate<'a>) -> FilterInput<'a> {
 
 impl TraversalFilter for DslTraversalFilter {
     fn required_metadata(&self) -> MetadataRequirements {
-        self.requirements
+        if self.timestamp_fields == TimestampFields::NONE {
+            MetadataRequirements::NONE
+        } else {
+            MetadataRequirements::NONE.with(MetadataFamily::Timestamps)
+        }
+    }
+
+    fn required_timestamp_fields(&self) -> TimestampFields {
+        self.timestamp_fields
     }
 
     fn resume_key(&self) -> Option<Vec<u8>> {

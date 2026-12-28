@@ -35,7 +35,8 @@ impl Metadata for HdfsMetadata {
             .with(F::Tags, S::NotApplicable)
             .with(F::OwnershipMode, S::Unsupported)
             .with(F::Timestamps, S::Supported)
-            // HDFS 只报告 mtime 与 atime：`created` 永远为空，不能继承族级 Supported。
+            // HDFS 只报告 mtime 与 atime：`changed` 与 `created` 永远为空，不能继承族级 Supported。
+            .with_timestamp_field(T::Changed, S::NotApplicable)
             .with_timestamp_field(T::Created, S::NotApplicable)
     }
 
@@ -111,6 +112,9 @@ impl Metadata for HdfsMetadata {
     ) -> Result<(), StorageRoleFailure> {
         if cancel.is_cancelled() {
             return Err(cancelled(path, Operation::Metadata));
+        }
+        if mutation.has_read_only_fields() {
+            return Err(failure(path, FailureClass::Unsupported));
         }
         match mutation {
             MetadataMutation::MappedOwnership(value) => {

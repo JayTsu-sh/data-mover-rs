@@ -307,6 +307,9 @@ LDAP/NIS 的 SVM 会让普通用户都走名字形式，拷过去就全是 nobod
     DXN 给真目录带属性。
   - `delete_tree`：卷根列举不再带一个 `.snapshot` 子项失败，所以对**非 backend 根**的 junction 卷根 `delete_root` 会发出
     RMDIR，由 ONTAP 拒绝（之前因子项失败不发）。RMDIR 不递归，不会删掉什么。
+- READDIR 与 GETATTR 独立保留服务端返回的 atime、mtime 和 ctime。三者全缺时才按观察模式处理缺失。
+  ctime 只提供变更证据。直接写和绑定批次均在写入前拒绝 `changed` 或 `created`。
+  拷贝计划、持久化和删源各自校验必需的时间字段。
 - role `List` 的描述符带 `inline_timestamps` + `inline_ownership`（P7 C0）：同一份 READDIRPLUS 属性，owner / group
   经同一个 `owner_id` 映射（映射不了 → `Unmapped`，与 GETATTR 路径一样报 `Unsupported`，`Required` 时同样拒绝）。
   v4 READDIR 与 GETATTR 请求同一个 `standard_getattr_bitmap`，v3 READDIRPLUS 带完整 fattr3，所以

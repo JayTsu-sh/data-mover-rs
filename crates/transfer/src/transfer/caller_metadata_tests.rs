@@ -29,10 +29,14 @@ use crate::storage::{Metadata, MetadataMutation, StorageBuilder, StorageRoleFail
 use crate::transfer::{MetadataFailurePolicy, PublicationDurability, TransferPhase};
 use crate::transfer::{MetadataTransferMode, TransferPolicy, TransferRequest, transfer};
 
-struct FailingMetadata(Arc<AtomicUsize>);
+enum SourceMetadata {
+    Refuse(Arc<AtomicUsize>),
+    #[cfg(unix)]
+    Captured(MetadataObservations),
+}
 
 #[async_trait]
-impl Metadata for FailingMetadata {
+impl Metadata for SourceMetadata {
     fn copied_metadata_observation_plan(&self) -> Option<ObservationPlan> {
         Some(ObservationPlan::default().with_timestamps(ObservationMode::Required))
     }
@@ -42,7 +46,11 @@ impl Metadata for FailingMetadata {
         path: &StoragePath,
         _: ObservationPlan,
     ) -> Result<MetadataObservations, StorageRoleFailure> {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        match self {
+            #[cfg(unix)]
+            Self::Captured(facts) => return Ok(facts.clone()),
+            Self::Refuse(reads) => reads.fetch_add(1, Ordering::Relaxed),
+        };
         Err(StorageRoleFailure::Entry(
             EntryOperationFailure::new(
                 path.clone(),
@@ -74,7 +82,7 @@ async fn caller_managed_copy_publishes_data_without_source_metadata_calls()
     let reads = Arc::new(AtomicUsize::new(0));
     let source = StorageBuilder::new(original.identity().clone(), original.capabilities().clone())
         .read_source(original.read_source()?)
-        .metadata(Arc::new(FailingMetadata(Arc::clone(&reads))))
+        .metadata(Arc::new(SourceMetadata::Refuse(Arc::clone(&reads))))
         .build()?;
     let target = test_destination_storage(target_root.path(), "caller-target")?;
     let policies = [TransferPolicy::AtomicReplace, TransferPolicy::Checkpointed]
@@ -122,6 +130,99 @@ async fn caller_managed_copy_publishes_data_without_source_metadata_calls()
 }
 
 #[cfg(unix)]
+async fn source_with_partial_times(
+    original: &Storage,
+    path: &StoragePath,
+    has_mtime: bool,
+) -> Result<Storage, Box<dyn std::error::Error>> {
+    use crate::model::{MetadataObservation, MetadataProvenance};
+    let role = original.metadata()?;
+    let mut facts = role
+        .observe(
+            path,
+            role.copied_metadata_observation_plan()
+                .ok_or("no baseline")?,
+        )
+        .await?;
+    let times = *facts
+        .timestamps()
+        .value()
+        .ok_or("missing local timestamps")?;
+    let mut partial = times;
+    partial.changed = None;
+    partial.created = None;
+    if has_mtime {
+        partial.accessed = None;
+    } else {
+        partial.modified = None;
+        assert!(partial.accessed.is_some());
+    }
+    facts.set_timestamps(MetadataObservation::Value {
+        value: partial,
+        provenance: MetadataProvenance::AdditionalCall,
+    });
+    let source = StorageBuilder::new(original.identity().clone(), original.capabilities().clone())
+        .read_source(original.read_source()?)
+        .metadata(Arc::new(SourceMetadata::Captured(facts)))
+        .build()?;
+    Ok(source)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn automatic_copy_requires_mtime_before_publication_and_preserves_it_when_present()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::model::MetadataFamily;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let source_root = tempfile::tempdir()?;
+    let target_root = tempfile::tempdir()?;
+    let from = source_root.path().join("file");
+    let to = target_root.path().join("file");
+    std::fs::write(&from, b"source")?;
+    std::fs::write(&to, b"old")?;
+    let modified = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    std::fs::File::open(&from)?.set_modified(modified)?;
+    let original = test_source_storage(source_root.path(), "partial-source")?.0;
+    let target = test_destination_storage(target_root.path(), "partial-target")?;
+    let path = StoragePath::new("file")?;
+    for has_mtime in [false, true] {
+        let source = source_with_partial_times(&original, &path, has_mtime).await?;
+        let result = transfer(
+            TransferRequest::new(
+                source,
+                path.clone(),
+                target.clone(),
+                CancellationToken::new(),
+            )
+            .with_transfer_policy(TransferPolicy::AtomicReplace),
+        )
+        .await;
+        if has_mtime {
+            result?;
+            assert_eq!(std::fs::read(&to)?, b"source");
+            assert_eq!(std::fs::metadata(&to)?.modified()?, modified);
+        } else {
+            let failure = result.err().ok_or("copy accepted a missing mtime")?;
+            assert_eq!(failure.phase(), TransferPhase::Metadata);
+            assert_eq!(
+                failure
+                    .metadata_refusal()
+                    .ok_or("missing refusal")?
+                    .family(),
+                MetadataFamily::Timestamps
+            );
+            assert!(failure.published_data().is_none());
+            assert!(!failure.final_destination_changed());
+            assert_eq!(std::fs::read(&to)?, b"old");
+            assert_eq!(std::fs::read_dir(target_root.path())?.count(), 1);
+        }
+        assert_eq!(std::fs::read(&from)?, b"source");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn spied_source(
     original: &Storage,
     reads: &Arc<AtomicUsize>,
@@ -129,7 +230,7 @@ fn spied_source(
     Ok(
         StorageBuilder::new(original.identity().clone(), original.capabilities().clone())
             .read_source(original.read_source()?)
-            .metadata(Arc::new(FailingMetadata(Arc::clone(reads))))
+            .metadata(Arc::new(SourceMetadata::Refuse(Arc::clone(reads))))
             .build()?,
     )
 }

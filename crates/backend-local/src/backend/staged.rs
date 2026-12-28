@@ -20,7 +20,7 @@ use tokio::task::JoinSet;
 
 use super::creation::create_directory;
 #[cfg(any(unix, windows))]
-use crate::model::AclEncoding;
+use crate::model::{AclEncoding, TimestampMetadata};
 use crate::model::{
     BackendIdentity, EntryOperationFailure, FailureClass, Operation, StoragePath, Transience,
 };
@@ -1506,6 +1506,11 @@ pub(super) fn apply_local_mutations(
     Ok(())
 }
 
+#[cfg(any(unix, windows))]
+pub(super) const fn local_timestamps_supported(value: &TimestampMetadata) -> bool {
+    value.created.is_none() && !value.has_read_only_fields()
+}
+
 #[cfg(unix)]
 pub(super) fn local_metadata_supported(mutation: &MetadataMutation) -> bool {
     match mutation {
@@ -1513,7 +1518,7 @@ pub(super) fn local_metadata_supported(mutation: &MetadataMutation) -> bool {
         MetadataMutation::Xattrs(_)
         | MetadataMutation::NumericOwnership(_)
         | MetadataMutation::Mode(_) => true,
-        MetadataMutation::Timestamps(value) => value.created.is_none(),
+        MetadataMutation::Timestamps(value) => local_timestamps_supported(value),
         MetadataMutation::Tags(_) | MetadataMutation::MappedOwnership(_) => false,
     }
 }
@@ -1524,7 +1529,7 @@ pub(super) fn local_metadata_supported(mutation: &MetadataMutation) -> bool {
         MetadataMutation::Acl(acl) => {
             acl.encoding() == AclEncoding::WindowsSecurityDescriptor && acl.access().is_some()
         }
-        MetadataMutation::Timestamps(value) => value.created.is_none(),
+        MetadataMutation::Timestamps(value) => local_timestamps_supported(value),
         _ => false,
     }
 }
@@ -1686,7 +1691,7 @@ pub(super) fn apply_local_metadata(
                     .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?,
             )
         }
-        MetadataMutation::Timestamps(value) if value.created.is_none() => {
+        MetadataMutation::Timestamps(value) if local_timestamps_supported(&value) => {
             filetime::set_file_handle_times(
                 file,
                 value.accessed.map(local_file_time).transpose()?,

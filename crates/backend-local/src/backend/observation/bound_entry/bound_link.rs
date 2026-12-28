@@ -5,6 +5,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{metadata_failure, metadata_io_failure, source_identity};
 use crate::backend::namespace::{link_timestamp, open_metadata_link};
+use crate::backend::staged::local_timestamps_supported;
 use crate::model::{BackendIdentity, EntryIdentityKey, FailureClass, StoragePath};
 use crate::storage::{MetadataBatchFailure, MetadataMutation, StorageRoleFailure};
 
@@ -52,7 +53,7 @@ fn write(
     let flags = AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW;
     let invalid = || metadata_failure(path, FailureClass::InvalidInput);
     match mutation {
-        MetadataMutation::Timestamps(value) if value.created.is_none() => {
+        MetadataMutation::Timestamps(value) if local_timestamps_supported(value) => {
             let times = Timestamps {
                 last_access: link_timestamp(value.accessed).map_err(|_| invalid())?,
                 last_modification: link_timestamp(value.modified).map_err(|_| invalid())?,

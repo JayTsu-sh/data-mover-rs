@@ -256,6 +256,53 @@ async fn bound_directory_metadata_updates_mode_and_time() -> io::Result<()> {
 }
 
 #[tokio::test]
+async fn bound_directory_refuses_readonly_changed_without_touching_mtime() -> io::Result<()> {
+    let root = TestRoot::new()?;
+    let directory = root.0.join("directory");
+    fs::create_dir(&directory)?;
+    let adapter = adapter(&root.0).map_err(io::Error::other)?;
+    let path = StoragePath::new("directory").map_err(io::Error::other)?;
+    let expected = adapter
+        .observe(path.clone())
+        .await
+        .map_err(io::Error::other)?
+        .identity_key();
+    fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o750))?;
+    let before = fs::metadata(&directory)?;
+    let epoch = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let stamp = system_time_to_timestamp(epoch).ok_or_else(|| io::Error::other("timestamp"))?;
+    let Err(failure) = adapter
+        .apply_bound_entry(
+            EntryKind::Directory,
+            &path,
+            expected,
+            vec![
+                MetadataMutation::Mode(0o700),
+                MetadataMutation::Timestamps(TimestampMetadata {
+                    accessed: None,
+                    modified: Some(stamp),
+                    changed: Some(stamp),
+                    created: None,
+                }),
+            ],
+            CancellationToken::new(),
+        )
+        .await
+    else {
+        panic!("read-only changed must be refused");
+    };
+    assert!(
+        matches!(failure.error, Some(StorageRoleFailure::Entry(error)) if error.class() == FailureClass::Unsupported)
+    );
+    assert_eq!(failure.completed, 0);
+    assert!(!failure.write_unconfirmed);
+    let after = fs::metadata(&directory)?;
+    assert_eq!(after.permissions().mode(), before.permissions().mode());
+    assert_eq!(after.modified()?, before.modified()?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn bound_directory_metadata_reports_partial_xattrs_and_stops_batch() -> io::Result<()> {
     let root = TestRoot::new()?;
     let directory = root.0.join("directory");
