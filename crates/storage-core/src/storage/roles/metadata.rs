@@ -165,8 +165,12 @@ pub trait Metadata: Send + Sync {
     /// Applies mutations in order to the current entry identified by `kind` and `expected`.
     /// Symlink mutations must operate on the link itself, never its referent.
     ///
-    /// Resolve the current name, check stable identity, and apply every mutation through the
-    /// verified object reference. An empty batch still verifies identity. A mismatch is a
+    /// Preflight may refuse an unsupported mutation before resolving the name. In that case
+    /// the index identifies the refusal, nothing was written, and identity remains unchecked.
+    /// Any resubmission must retain the original binding.
+    ///
+    /// After preflight, resolve the current name, check stable identity, and apply every mutation
+    /// through the verified object reference. An empty batch still verifies identity. A mismatch is a
     /// whole-batch Conflict before any writes. An unavailable guarantee is a whole-batch
     /// Unsupported. A retry must preserve the binding and must not replay an uncertain write.
     /// The caller verifies the current name separately after application.

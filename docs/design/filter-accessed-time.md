@@ -66,7 +66,8 @@ mutation. CIFS maps writable `created` to `CreationTime`. Local and NFS reject i
 Local and NFS check both fields in batch order. For the first invalid timestamp they report the zero-based
 `failed_index`, `completed = 0` and `write_unconfirmed = false`. This lets the planner record
 the timestamp refusal and resend the other pending families in order. Unsupported binding
-kinds still fail the whole batch.
+kinds still fail the whole batch. Timestamp preflight does not establish identity. A retry
+keeps the original binding, so a replacement is refused even if all mutations were removed.
 
 NFS keeps any returned subset of atime, mtime and ctime for listing and GETATTR. A filter may
 use the returned fields even when another field is missing. For automatic and captured copies

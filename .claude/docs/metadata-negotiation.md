@@ -186,7 +186,8 @@ set-id 也去掉，尽管 uid 实际留住了；内核还允许 chgrp 到文件*
    静默覆盖。
    Local 和 NFS 绑定批次预检同时检查 `created` 和 `changed`，无论两者顺序如何，
    `failed_index` 都指向首条包含任一非法时间字段的变更，
-   `completed = 0`、`write_unconfirmed = false`。绑定类型不支持时仍按整批失败处理。
+   `completed = 0`、`write_unconfirmed = false`。此预检可能早于身份检查，重试仍须核对原绑定。
+   绑定类型不支持时仍按整批失败处理。
    字段约定见 `crates/storage-core/src/storage/roles.rs`，续发测试见
    `crates/metadata/src/metadata/stage_tests.rs`。
 

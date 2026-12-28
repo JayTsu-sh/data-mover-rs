@@ -315,6 +315,60 @@ async fn bound_directory_refuses_first_unsupported_timestamp_before_any_write() 
 }
 
 #[tokio::test]
+async fn timestamp_preflight_does_not_authorize_a_replaced_directory()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = TestRoot::new()?;
+    let directory = root.0.join("directory");
+    fs::create_dir(&directory)?;
+    let adapter = adapter(&root.0)?;
+    let path = StoragePath::new("directory")?;
+    let expected = adapter.observe(path.clone()).await?.identity_key();
+    fs::rename(&directory, root.0.join("original"))?;
+    fs::create_dir(&directory)?;
+    fs::set_permissions(&directory, Permissions::from_mode(0o750))?;
+    let unsupported = MetadataMutation::Timestamps(TimestampMetadata {
+        accessed: None,
+        modified: None,
+        changed: None,
+        created: Some(system_time_to_timestamp(UNIX_EPOCH).ok_or("timestamp")?),
+    });
+    let mode = MetadataMutation::Mode(0o700);
+    for (batch, class, index) in [
+        (
+            vec![mode.clone(), unsupported],
+            FailureClass::Unsupported,
+            1,
+        ),
+        (vec![mode], FailureClass::Conflict, 1),
+        (vec![], FailureClass::Conflict, 0),
+    ] {
+        let Err(failure) = adapter
+            .apply_bound_entry(
+                EntryKind::Directory,
+                &path,
+                expected,
+                batch,
+                CancellationToken::new(),
+            )
+            .await
+        else {
+            panic!("the replacement must never be authorized")
+        };
+        assert!(
+            matches!(failure.error, Some(StorageRoleFailure::Entry(error)) if error.class() == class)
+        );
+        assert_eq!(failure.failed_index, index);
+        assert_eq!(failure.completed, 0);
+        assert!(!failure.write_unconfirmed);
+        assert_eq!(
+            fs::metadata(&directory)?.permissions().mode() & 0o7777,
+            0o750
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn bound_directory_metadata_reports_partial_xattrs_and_stops_batch() -> io::Result<()> {
     let root = TestRoot::new()?;
     let directory = root.0.join("directory");
