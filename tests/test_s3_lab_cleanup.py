@@ -2,10 +2,13 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 RUN = "nightly-test-215"
@@ -53,10 +56,18 @@ from pathlib import Path
 assert os.environ['LAB_S3_ACCESS_KEY'] and os.environ['LAB_S3_SECRET_KEY']
 endpoint = sys.argv[sys.argv.index('--endpoint') + 1]
 prefix = sys.argv[sys.argv.index('--prefix') + 1]
+keys = [sys.argv[i + 1] for i, arg in enumerate(sys.argv) if arg == '--upload-key']
+expected = []
+if prefix.endswith('-architecture/'):
+    expected = ['objects/published.bin', 'objects/published.bin.restart', 'copy-target/objects/published.bin']
+    if prefix.endswith('/dxn-s3-architecture/'):
+        expected.append('objects/published.bin.rename limit destination %?# 中文.bin')
+assert keys == expected
+if sys.argv[1] == 'delete-prefix':
+    assert ('--single-delete' in sys.argv) == bool(expected)
 with open('calls', 'a') as log:
     print(endpoint, sys.argv[1], prefix, file=log)
 if sys.argv[1] == 'delete-prefix':
-    assert ('--single-delete' in sys.argv) == prefix.endswith('/dxn-s3-architecture/')
     if os.getenv('FAIL_DELETE') == endpoint:
         sys.exit(1)
     path = Path('objects') / prefix
@@ -115,6 +126,43 @@ if sys.argv[1] == 'delete-prefix':
                 self.assertFalse((self.home / "calls").exists())
                 self.assertEqual((self.home / "nfs").read_text().splitlines(), ["cleaned"] * 2)
                 (self.home / "nfs").unlink()
+
+
+class MultipartCleanupTests(unittest.TestCase):
+    prefix = f"ci/{RUN}/s3-architecture/"
+    key = "copy-target/objects/published.bin"
+
+    def run_helper(self, command, s3):
+        helper = ROOT / "tests/lab/s3_helper.py"
+        modules = {"boto3": Mock(), "botocore.config": Mock(), "botocore.exceptions": Mock()}
+        modules["boto3"].client.return_value = s3
+        argv = [str(helper), command, "--endpoint", "local", "--bucket", "test",
+                "--prefix", self.prefix, "--upload-key", self.key, "--single-delete"]
+        with patch.dict(sys.modules, modules), patch.object(sys, "argv", argv), patch.dict(
+            os.environ, LAB_S3_ACCESS_KEY="test-id", LAB_S3_SECRET_KEY="test-secret"
+        ):
+            runpy.run_path(str(helper), run_name="__main__")
+
+    def test_exact_key_finds_hidden_upload_and_reports_failed_cleanup(self):
+        s3 = Mock()
+        upload = {"Key": self.prefix + self.key, "UploadId": "unfinished"}
+        s3.list_multipart_uploads.side_effect = lambda **args: (
+            {"Uploads": [upload]} if args["Prefix"] == upload["Key"] else {}
+        )
+        self.run_helper("abort-multipart-prefix", s3)
+        s3.abort_multipart_upload.assert_called_once_with(Bucket="test", **upload)
+        s3.list_objects_v2.return_value = {}
+        with self.assertRaisesRegex(SystemExit, "still contains multipart uploads"):
+            self.run_helper("delete-prefix", s3)
+
+    def test_unrelated_upload_is_never_aborted(self):
+        s3 = Mock()
+        s3.list_multipart_uploads.return_value = {
+            "Uploads": [{"Key": f"ci/{RUN}-other/keep", "UploadId": "other"}]
+        }
+        with self.assertRaisesRegex(SystemExit, "outside the requested scope"):
+            self.run_helper("abort-multipart-prefix", s3)
+        s3.abort_multipart_upload.assert_not_called()
 
 
 if __name__ == "__main__":

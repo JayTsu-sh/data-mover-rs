@@ -16,7 +16,8 @@ cleanup() {
   local status="$1"
   if [[ -n "$prefix" ]]; then
     export LAB_S3_ACCESS_KEY="$LAB_DXN_S3_ACCESS_KEY" LAB_S3_SECRET_KEY="$LAB_DXN_S3_SECRET_KEY"
-    cleanup_s3_prefix "$endpoint" "$bucket" "$prefix" --single-delete || status=1
+    cleanup_s3_contract "$endpoint" "$bucket" "$prefix" "$LAB_DXN_S3_ARCHITECTURE_KEY" \
+      --upload-key "$LAB_DXN_S3_ARCHITECTURE_KEY.rename limit destination %?# 中文.bin" || status=1
   fi
   RUN_ID="$run_id" STARTED_AT="$started_at" EVIDENCE_PATH="$evidence_path" \
     ENDPOINT="$endpoint" python3 - "$status" <<'PY'

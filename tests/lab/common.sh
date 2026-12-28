@@ -73,9 +73,18 @@ cleanup_s3_prefix() {
   helper="$(dirname "${BASH_SOURCE[0]}")/s3_helper.py"
   local -a scope=(--endpoint "$1" --bucket "$2" --prefix "${3:?run prefix required}/")
   shift 3
-  python3 "$helper" abort-multipart-prefix "${scope[@]}" || status=1
+  python3 "$helper" abort-multipart-prefix "${scope[@]}" "$@" || status=1
   python3 "$helper" delete-prefix "${scope[@]}" "$@" || status=1
   return "$status"
+}
+
+# Some S3 servers list multipart uploads only when Prefix is the entire object key.
+cleanup_s3_contract() {
+  local endpoint="$1" bucket="$2" prefix="$3" key="$4"
+  shift 4
+  # Small contract fixtures avoid bulk deletes that require legacy Content-MD5.
+  cleanup_s3_prefix "$endpoint" "$bucket" "$prefix" --single-delete --upload-key "$key" \
+    --upload-key "$key.restart" --upload-key "copy-target/$key" "$@"
 }
 
 require_hdfs_kerberos_credentials() {

@@ -9,7 +9,8 @@ export LAB_S3_ARCHITECTURE_URL="s3://$LAB_S3_ACCESS_KEY:$LAB_S3_SECRET_KEY@$LAB_
 export LAB_S3_ARCHITECTURE_KEY="objects/published.bin"
 cleanup() {
   local status="$1"
-  cleanup_s3_prefix "$LAB_SOURCE_DATA" "$LAB_S3_BUCKET" "$prefix" || status=1
+  cleanup_s3_contract "$LAB_SOURCE_DATA" "$LAB_S3_BUCKET" "$prefix" \
+    "$LAB_S3_ARCHITECTURE_KEY" || status=1
   exit "$status"
 }
 trap 'cleanup $?' EXIT

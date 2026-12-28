@@ -20,6 +20,30 @@ def client(endpoint: str):
     )
 
 
+def abort_uploads(s3, bucket, prefix):
+    key_marker = None
+    upload_id_marker = None
+    while True:
+        kwargs = {"Bucket": bucket, "Prefix": prefix}
+        if key_marker:
+            kwargs["KeyMarker"] = key_marker
+        if upload_id_marker:
+            kwargs["UploadIdMarker"] = upload_id_marker
+        page = s3.list_multipart_uploads(**kwargs)
+        for upload in page.get("Uploads", []):
+            if not upload["Key"].startswith(prefix):
+                raise SystemExit("multipart listing returned a key outside the requested scope")
+            s3.abort_multipart_upload(
+                Bucket=bucket,
+                Key=upload["Key"],
+                UploadId=upload["UploadId"],
+            )
+        if not page.get("IsTruncated"):
+            break
+        key_marker = page.get("NextKeyMarker")
+        upload_id_marker = page.get("NextUploadIdMarker")
+
+
 parser = argparse.ArgumentParser()
 parser.add_argument(
     "command",
@@ -40,10 +64,15 @@ parser.add_argument("--bucket", required=True)
 parser.add_argument("--key")
 parser.add_argument("--prefix")
 parser.add_argument("--single-delete", action="store_true")
+parser.add_argument("--upload-key", action="append", default=[], help="MPU key relative to the run prefix")
 parser.add_argument("--value")
 parser.add_argument("--file")
 parser.add_argument("--metadata-key")
 args = parser.parse_args()
+if args.command in ("delete-prefix", "abort-multipart-prefix"):
+    if not args.prefix:
+        parser.error("cleanup requires a nonempty prefix")
+    upload_prefixes = [args.prefix, *(args.prefix + key for key in args.upload_key)]
 s3 = client(args.endpoint)
 
 if args.command == "ensure-bucket":
@@ -75,8 +104,6 @@ elif args.command == "metadata":
         raise SystemExit(1)
     print(value)
 elif args.command == "delete-prefix":
-    if not args.prefix:
-        raise SystemExit("delete-prefix requires a nonempty prefix")
     token = None
     while True:
         kwargs = {"Bucket": args.bucket, "Prefix": args.prefix}
@@ -85,7 +112,6 @@ elif args.command == "delete-prefix":
         page = s3.list_objects_v2(**kwargs)
         objects = [{"Key": item["Key"]} for item in page.get("Contents", [])]
         if args.single_delete:
-            # DXN can reject SDK bulk deletes without the legacy Content-MD5 header.
             for item in objects:
                 s3.delete_object(Bucket=args.bucket, Key=item["Key"])
         elif objects:
@@ -95,28 +121,14 @@ elif args.command == "delete-prefix":
         if not page.get("IsTruncated"):
             break
         token = page["NextContinuationToken"]
-    if args.single_delete:
+    if args.single_delete or args.upload_key:
         objects = s3.list_objects_v2(Bucket=args.bucket, Prefix=args.prefix, MaxKeys=1)
-        uploads = s3.list_multipart_uploads(Bucket=args.bucket, Prefix=args.prefix, MaxUploads=1)
-        if objects.get("Contents") or uploads.get("Uploads"):
-            raise SystemExit("DXN test prefix still contains objects or multipart uploads")
+        if objects.get("Contents"):
+            raise SystemExit("S3 test prefix still contains objects")
+        for prefix in upload_prefixes:
+            uploads = s3.list_multipart_uploads(Bucket=args.bucket, Prefix=prefix, MaxUploads=1)
+            if uploads.get("Uploads"):
+                raise SystemExit("S3 test prefix still contains multipart uploads")
 else:
-    key_marker = None
-    upload_id_marker = None
-    while True:
-        kwargs = {"Bucket": args.bucket, "Prefix": args.prefix}
-        if key_marker:
-            kwargs["KeyMarker"] = key_marker
-        if upload_id_marker:
-            kwargs["UploadIdMarker"] = upload_id_marker
-        page = s3.list_multipart_uploads(**kwargs)
-        for upload in page.get("Uploads", []):
-            s3.abort_multipart_upload(
-                Bucket=args.bucket,
-                Key=upload["Key"],
-                UploadId=upload["UploadId"],
-            )
-        if not page.get("IsTruncated"):
-            break
-        key_marker = page.get("NextKeyMarker")
-        upload_id_marker = page.get("NextUploadIdMarker")
+    for prefix in upload_prefixes:
+        abort_uploads(s3, args.bucket, prefix)

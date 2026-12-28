@@ -966,7 +966,9 @@ committed, printed, or written to artifacts.
 Both S3 contract scripts put the run prefix in the storage URL. The source key
 `objects/published.bin` and the native destination `copy-target/objects/published.bin`
 therefore share the same cleanup scope. Cleanup attempts both multipart abort and object
-deletion. DXN also lists both again before recording a passing result.
+deletion. Both scripts delete objects individually and recheck objects and uploads before passing. In addition to listing
+the run prefix, they query the exact keys of the publish, restart, native copy and applicable
+DXN rename operations for servers that only list multipart uploads by full key.
 
 `run-s3-architecture-contract.sh` is the `DM-S3-CONTRACT` gate for the
 ArchitectureReady roles. It exercises multipart staging, interruption and
