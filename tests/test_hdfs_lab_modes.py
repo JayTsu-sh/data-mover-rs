@@ -40,7 +40,9 @@ class LabModes(unittest.TestCase):
             for k, v in props.items()) + "</configuration>")
         self.active = self.home / "active"
         self.active.write_text("nn1")
-        self.script("cargo", """if [[ $1 == metadata ]]; then
+        self.script("cargo", """if [[ $1 == test ]]; then
+          echo "$LAB_HDFS_RUN_ROOT" >> "$HOME/deleted"
+        elif [[ $1 == metadata ]]; then
           echo '{"target_directory":"'"$HOME"'"}'
         fi""")
         self.script("debug/examples/hdfs_ha_probe", """
@@ -170,6 +172,8 @@ class LabModes(unittest.TestCase):
             self.active.write_text(original)
             output = self.launch(HA, self.run_id)
             self.assertIn(f"switch {original} to", output)
+            deleted = (self.home / "deleted").read_text().splitlines()
+            self.assertTrue(deleted[-1].endswith(f"@hdfs-ha/tmp/data-mover-nightly/{self.run_id}/hdfs"))
             self.assertEqual(self.active.read_text().strip(), original)
             self.assertFalse(self.receipt.exists())
 
@@ -184,9 +188,14 @@ class LabModes(unittest.TestCase):
     def test_failed_restart_requires_retry(self):
         self.launch(HA, self.run_id, success=False, FAIL_START="1")
         self.assertEqual(self.receipt.read_text().strip(), "nn1")
+        self.assertFalse((self.home / "deleted").exists())
+        self.launch("tests/lab/cleanup-run.sh", self.run_id, "--hdfs-only", success=False)
+        self.assertFalse((self.home / "deleted").exists())
         self.launch(HA, "nightly-456", RUN_ID="nightly-456", success=False)
         self.launch(HA, self.run_id, "--restore-only")
         self.assertFalse(self.receipt.exists())
+        self.launch("tests/lab/cleanup-run.sh", self.run_id, "--hdfs-only")
+        self.assertTrue((self.home / "deleted").exists())
         self.assertEqual(self.active.read_text().strip(), "nn1")
 
 

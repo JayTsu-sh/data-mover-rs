@@ -357,7 +357,7 @@ the hypervisor and both VMs. The controller checks VM 301 and 304, hostnames,
 Hadoop configuration and active/standby roles before stopping the active
 NameNode. It checks the peer and payload, starts the former active and ZKFC,
 then restores and verifies the initial roles. A failed restoration blocks
-subsequent switches. After a runner interruption, use the original runner,
+subsequent switches and leaves the run's HDFS fixtures intact until recovery succeeds. After a runner interruption, use the original runner,
 dedicated settings, lab lock and run ID to retry recovery.
 
 ```bash

@@ -11,6 +11,7 @@ case "$mode" in
     ;;
   dedicated)
     python3 tests/hdfs_dedicated_gate.py "$run_id"
+    export LAB_HDFS_LOCATION=hdfs://hdfs-ha/ LAB_HDFS_CONFIG_DIR="$LAB_HDFS_HA_CONFIG_DIR"
     source "$(dirname "$0")/hdfs-dedicated-ha.sh"
     state_dir="$HOME/.local/state/data-mover-hdfs-ha"
     mkdir -p -m 700 "$state_dir"
@@ -44,8 +45,11 @@ cleanup() {
   if [[ "$mode" == dedicated ]]; then
     ha_restore || cleanup_status=1
   fi
-  cargo test --test hdfs_native_contract nightly_lab_cleanup_confined_run_root -- \
-    --ignored --exact --test-threads=1 || cleanup_status=$?
+  # Leave the fixture intact while restoration is pending. The normal cleanup
+  # entry point also checks for outstanding service recovery receipts.
+  if (( cleanup_status == 0 )); then
+    timeout --kill-after=5s 300s "$(dirname "$0")/cleanup-run.sh" "$run_id" --hdfs-only || cleanup_status=$?
+  fi
   rm -r -- "$local_root"
   if (( status != 0 )); then exit "$status"; fi
   exit "$cleanup_status"
@@ -58,11 +62,6 @@ target_directory="$(cargo metadata --locked --no-deps --format-version 1 | \
 cargo build --locked --example hdfs_ha_probe
 probe="$target_directory/debug/examples/hdfs_ha_probe"
 args=(--storage "$LAB_HDFS_RUN_ROOT/ha" --config-dir "$LAB_HDFS_CONFIG_DIR")
-if [[ "$mode" == dedicated ]]; then
-  LAB_HDFS_RUN_ROOT="${LAB_HDFS_HA_LOCATION%/ha}"
-  export LAB_HDFS_CONFIG_DIR="$LAB_HDFS_HA_CONFIG_DIR"
-  args=(--storage "$LAB_HDFS_HA_LOCATION" --config-dir "$LAB_HDFS_HA_CONFIG_DIR")
-fi
 active_namenode() {
   if [[ "$mode" == dedicated ]]; then
     if [[ -f "$restore_file" ]]; then
