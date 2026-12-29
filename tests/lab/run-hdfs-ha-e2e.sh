@@ -138,15 +138,23 @@ for _ in {1..100}; do
 done
 [[ -f "$ready" ]] || { echo 'HDFS HA metadata observer did not start' >&2; exit 1; }
 
+require_observer() {
+  kill -0 "$observer_pid" 2>/dev/null || {
+    echo 'HDFS HA metadata observer exited early' >&2
+    return 1
+  }
+}
+
 before="$(active_namenode)"
 if [[ "$mode" == dedicated ]]; then
   ha_stop_active "$before"
 else
+  require_observer
   echo "HDFS HA observer ready. Active NameNode is $before. Operator may now perform the planned switch."
 fi
 deadline=$((SECONDS + switch_window))
 while (( (remaining = deadline - SECONDS) > 0 )); do
-  kill -0 "$observer_pid" 2>/dev/null || { echo 'HDFS HA metadata observer exited early' >&2; exit 1; }
+  require_observer
   if node="$(active_namenode "$remaining")" && (( SECONDS < deadline )) && [[ "$node" != "$before" ]]; then
     after="$node"
     break

@@ -95,6 +95,9 @@ ha_restore() {
   [[ "$original" == nn1 || "$original" == nn2 ]] || return 2
   peer=$((3 - ${original#nn}))
   ha_start "${original#nn}" || return 1
+  # Restart the original even if the peer has drifted. Recovery can run in
+  # a fresh process, so verify the peer before using its admin credentials.
+  ha_check_node "$peer" || return 1
   current="$(ha_wait_pair)" || return 1
   if [[ "$current" != "$original" ]]; then
     ha_admin 30 "$peer" -failover "$current" "$original" || return 1

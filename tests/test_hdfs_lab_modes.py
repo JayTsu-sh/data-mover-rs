@@ -516,6 +516,10 @@ socket.getaddrinfo = resolve
             echo '{"beans":[{"tag.HAState":"active"}]}'
             exit 0
         fi
+        if [[ -n ${STOP_OBSERVER:-} ]]; then
+            touch "$HOME/end-observer"
+            sleep 0.3
+        fi
         echo query >> "$HOME/$node"
         count=$(wc -l < "$HOME/$node")
         active=nn2
@@ -546,6 +550,18 @@ socket.getaddrinfo = resolve
                                  dict(fingerprint="shared/test", active_before="nn1",
                                       active_after="nn2", observation="failure" if fail_query else "success",
                                       cleanup=result))
+
+        for node in ("nn1", "nn2"):
+            (self.home / node).unlink()
+        output.write_text("")
+        process = subprocess.run([HA, self.run_id], cwd=ROOT,
+                                 env=dict(env, FAIL_QUERY="0", STOP_OBSERVER="yes"),
+                                 capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn("observer exited early", process.stderr)
+        self.assertNotIn("Operator may now", process.stdout)
+        self.assertIn("observation=failure", output.read_text())
+        self.assertIn("cleanup=success", output.read_text())
 
     def test_standalone_storage_checks_target_before_writes_and_again_on_exit(self):
         self.script("cargo", """
@@ -613,6 +629,7 @@ socket.getaddrinfo = resolve
         script = controller.replace("SECONDS + 120", "SECONDS + 1") + """
         restore_file="$HOME/receipt"
         ha_start() { return 0; }
+        ha_check_node() { return 0; }
         ha_admin() {
           echo "$1 $2" >> "$HOME/queries"
           if [[ "$2" == "$SLOW" ]]; then sleep 2; fi
@@ -652,6 +669,33 @@ socket.getaddrinfo = resolve
         self.assertFalse(self.receipt.exists())
         self.assertEqual(self.active.read_text().strip(), "nn1")
         self.assertFalse((self.home / "storage-access").exists())
+
+    def test_restore_rechecks_peer_before_admin_and_preserves_receipt_for_retry(self):
+        (self.home / "ssh").rename(self.home / "normal")
+        self.script("ssh", r"""
+        if [[ -f "$HOME/stopped" && -n ${DRIFT_VM:-} ]]; then
+          case "${!#}" in
+            "qm config '$DRIFT_VM'") echo 'name: unexpected'; exit 0 ;;
+            *-failover*) touch "$HOME/failover" ;;
+          esac
+        fi
+        exec "$HOME/normal" "$@"
+        """)
+        for original, peer, vm in (("nn1", "nn2", "304"), ("nn2", "nn1", "301")):
+            with self.subTest(original=original):
+                (self.home / "stopped").unlink(missing_ok=True)
+                self.active.write_text(original)
+                evidence = self.home / "output"
+                self.launch(HA, self.run_id, success=False, DRIFT_VM=vm, HDFS_HA_OUTPUT=str(evidence))
+                self.assertIn("restoration=failure", evidence.read_text())
+                self.assertIn("cleanup=skipped", evidence.read_text())
+                self.launch(HA, self.run_id, "--restore-only", success=False, DRIFT_VM=vm)
+                self.assertFalse((self.home / "failover").exists())
+                self.assertEqual(self.receipt.read_text().strip(), original)
+                self.assertEqual(self.active.read_text().strip(), peer)
+                self.launch(HA, self.run_id, "--restore-only")
+                self.assertFalse(self.receipt.exists())
+                self.assertEqual(self.active.read_text().strip(), original)
 
     def test_failed_restart_requires_retry(self):
         evidence = self.home / "output"
