@@ -195,6 +195,10 @@ nfs40_mount_url() {
 
 validate_run_id() {
   local run_id="$1"
+  if [[ -v RUN_ID && "$run_id" != "$RUN_ID" ]]; then
+    echo 'Run argument must match RUN_ID' >&2
+    return 2
+  fi
   [[ "$run_id" =~ ^(nightly|release)-[A-Za-z0-9._-]{1,80}$ ]] || {
     echo "unsafe run id: $run_id" >&2
     return 2
@@ -207,7 +211,7 @@ validate_run_id() {
 
 hdfs_run_root() {
   local run_id="$1"
-  validate_run_id "$run_id"
+  validate_run_id "$run_id" || return 2
   PYTHONPATH="$(dirname "${BASH_SOURCE[0]}")/.." \
     python3 - "$LAB_HDFS_LOCATION" "$LAB_HDFS_ADMIN_USER" "$run_id" "$LAB_HDFS_CONFIG_DIR" \
     "${LAB_HDFS_BASE_PATH:-}" <<'PY'

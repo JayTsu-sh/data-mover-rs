@@ -111,6 +111,31 @@ socket.getaddrinfo = resolve
                                      LAB_HDFS_HA_LOCATION="old", LAB_HDFS_MEMORY_JMX_CA_FILE="old.pem"),
                          "--client-faults probe unset unset")
 
+    def test_cleanup_binds_positional_run_to_launcher_before_any_deletion(self):
+        cleanup = "tests/lab/cleanup-run.sh"
+        deleted = self.home / "deleted"
+        other = "nightly-456-1"
+        self.launch(cleanup, other, "--hdfs-only", success=False)
+        self.assertFalse(deleted.exists())
+        self.launch(cleanup, self.run_id, "--hdfs-only")
+        self.assertTrue(deleted.read_text().strip().endswith(f"/{self.run_id}/hdfs"))
+        deleted.unlink()
+
+        # Fresh shared cleanup and recovery can also run outside the launcher.
+        for mode in ("shared", "dedicated"):
+            env = dict(self.env, LAB_HDFS_MODE=mode, LAB_HDFS_LOCATION="hdfs://ci@10.131.9.30:9000/")
+            for run in (other, "release-456-1"):
+                with self.subTest(mode=mode, run=run):
+                    result = subprocess.run([cleanup, run, "--hdfs-only"], env=env, cwd=ROOT,
+                                            text=True, capture_output=True, timeout=5)
+                    self.assertEqual(result.returncode, 2, result)
+                    self.assertIn("RUN_ID", result.stderr)
+                    self.assertFalse(deleted.exists())
+            del env["RUN_ID"]
+            subprocess.run([cleanup, other, "--hdfs-only"], env=env, cwd=ROOT, check=True, timeout=5)
+            self.assertTrue(deleted.read_text().strip().endswith(f"/{other}/hdfs"))
+            deleted.unlink()
+
     def test_workflow_cleanup_uses_shared_tunnel_and_preserves_failures(self):
         self.script(".lab/terrasync-hdfs/tests/lab/with-hdfs-tunnel.sh",
                     'export TUNNELED=yes; exec "$@"')

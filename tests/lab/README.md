@@ -353,7 +353,9 @@ HA address, client keytab and `LAB_HDFS_BASE_PATH=/tmp/terrasync-nightly/terrasy
 Each `data-mover` run writes under `data-mover-nightly/<run-id>/hdfs` or
 `data-mover-release/<run-id>/hdfs` beneath that base. The cleanup check binds
 the shared base to the `hdfscluster` nameservice and validates the run ID and
-directory shape before deleting the run root.
+directory shape before deleting the run root. When `RUN_ID` is set, lab scripts
+require the same positional run ID for setup, execution, recovery and cleanup.
+For a standalone retry, use the original run ID in both places or unset `RUN_ID`.
 NFSv4.0 contract setup records its export and AUTH_SYS identity under the local run
 directory. A retry with a different mount cannot overwrite that record. Non-HDFS cleanup checks that record, removes only `data-mover-ci/<run-id>`
 through NFSv4.0 and checks that the directory is absent. A mismatch or failed
