@@ -4,6 +4,7 @@
 import argparse
 import http.client
 import json
+import os
 import socket
 import ssl
 import subprocess
@@ -95,23 +96,47 @@ def addresses(host):
     return {record[4][0] for record in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)}
 
 
-def check_cluster(read, target):
+def configured_rpc_endpoints(target):
+    if target.port is not None:
+        return [(target.hostname, target.port)]
+    # Read the same client configuration as the copy process. The responding
+    # NameNode's own config cannot establish which cluster we planned to use.
+    site = Path(os.environ["LAB_HDFS_CONFIG_DIR"]) / "hdfs-site.xml"
+    props = {p.findtext("name"): (p.findtext("value") or "").strip()
+             for p in ElementTree.parse(site).findall("property")}
+    nodes = props[f"dfs.ha.namenodes.{target.hostname}"].split(",")
+    endpoints = []
+    for node in nodes:
+        address = props[f"dfs.namenode.rpc-address.{target.hostname}.{node.strip()}"]
+        endpoint = urlsplit("hdfs://" + address)
+        if not endpoint.hostname or not endpoint.port:
+            raise ValueError("missing HA NameNode RPC address or port")
+        endpoints.append((endpoint.hostname, endpoint.port))
+    return endpoints
+
+
+def check_cluster(read, target, *, via_gateway=False):
     if target.port is None:
         nameservices = {name.strip() for name in conf(read, "dfs.nameservices").split(",")}
         if target.hostname not in nameservices:
             raise ValueError("NameNode capacity endpoint does not serve the HDFS run nameservice")
-    else:
-        status = jmx(read, "NameNodeStatus")
-        rpc = urlsplit("hdfs://" + status["HostAndPort"])
-        if rpc.port != target.port or not addresses(rpc.hostname) & addresses(target.hostname):
-            raise ValueError("NameNode capacity endpoint does not match the direct HDFS run address")
+        if via_gateway:
+            # The restricted SSH command pins both NameNodes and has no RPC status query.
+            return
+    rpc = urlsplit("hdfs://" + jmx(read, "NameNodeStatus")["HostAndPort"])
+    if not rpc.hostname or not rpc.port:
+        raise ValueError("missing NameNode RPC address or port")
+    reported = addresses(rpc.hostname)
+    if not any(port == rpc.port and reported & addresses(host)
+               for host, port in configured_rpc_endpoints(target)):
+        raise ValueError("NameNode capacity endpoint does not match a configured HDFS RPC address")
 
 
-def read_capacity(read, target):
+def read_capacity(read, target, *, via_gateway=False):
     summary = jmx(read, "FSNamesystem")
     if summary["tag.HAState"] != "active":
         raise ValueError("NameNode capacity endpoint is not active")
-    check_cluster(read, target)
+    check_cluster(read, target, via_gateway=via_gateway)
     replication = int(conf(read, "dfs.replication"))
     if target.hostname == "hdfscluster" and target.port is None and replication != 3:
         raise ValueError("hdfscluster memory acceptance requires three replicas")
@@ -139,7 +164,7 @@ def sources(parser, args):
         for gateway in GATEWAYS:
             for node in ("nn1", "nn2"):
                 read = partial(fetch_ssh, args.ssh_dir, gateway, node)
-                yield f"{gateway}/{node}", partial(read_capacity, read, args.hdfs_root)
+                yield f"{gateway}/{node}", partial(read_capacity, read, args.hdfs_root, via_gateway=True)
         return
 
     if not args.jmx_urls:

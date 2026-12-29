@@ -828,8 +828,10 @@ active NameNode and the correct nameservice.
 
 For a direct HTTPS capacity check, set `LAB_HDFS_MEMORY_JMX_URLS` to
 comma-separated HTTPS origins for the matching NameNodes reachable from the
-runner. Set `LAB_HDFS_MEMORY_JMX_CA_FILE` when using a TLS CA file for those
-origins.
+runner. The active NameNode must report an RPC host and port matching the direct
+target or a member of the run's HA nameservice in the client `hdfs-site.xml`.
+Set `LAB_HDFS_MEMORY_JMX_CA_FILE` when using a TLS CA file for those origins.
+Tunneled runs ignore both HTTPS settings.
 
 For the long run, `hdfs_memory_sampler.py` samples only the copy child's Linux
 `VmRSS` every 100 ms into `hdfs-memory.csv.samples.csv`. The example's optional
