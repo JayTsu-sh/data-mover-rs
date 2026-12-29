@@ -35,6 +35,8 @@ local_root="$(mktemp -d "${RUNNER_TEMP:-/tmp}/hdfs-ha-observer.XXXXXXXX")"
 ready="$local_root/ready"
 stop="$local_root/stop"
 observer_pid=
+before=
+after=
 
 cleanup() {
   local status=$? cleanup_status=0
@@ -50,7 +52,13 @@ cleanup() {
   if (( cleanup_status == 0 )); then
     timeout --kill-after=5s 300s "$(dirname "$0")/cleanup-run.sh" "$run_id" --hdfs-only || cleanup_status=$?
   fi
-  rm -r -- "$local_root"
+  rm -r -- "$local_root" || cleanup_status=$?
+  if [[ "$mode" == shared && -n "${HDFS_HA_OUTPUT:-}" ]]; then
+    local outcome=success
+    if (( cleanup_status != 0 )); then outcome=failure; fi
+    printf 'fingerprint=%s\nactive_before=%s\nactive_after=%s\ncleanup=%s\n' \
+      "${LAB_HDFS_FINGERPRINT:-}" "${before:-}" "${after:-}" "$outcome" >> "$HDFS_HA_OUTPUT"
+  fi
   if (( status != 0 )); then exit "$status"; fi
   exit "$cleanup_status"
 }
@@ -99,7 +107,6 @@ else
   echo "HDFS HA observer ready. Active NameNode is $before. Operator may now perform the planned switch."
 fi
 deadline=$((SECONDS + switch_window))
-after=
 while (( SECONDS < deadline )); do
   kill -0 "$observer_pid" 2>/dev/null || { echo 'HDFS HA metadata observer exited early' >&2; exit 1; }
   if node="$(active_namenode)" && [[ "$node" != "$before" ]]; then

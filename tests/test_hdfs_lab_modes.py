@@ -42,6 +42,7 @@ class LabModes(unittest.TestCase):
         self.active.write_text("nn1")
         self.script("cargo", """if [[ $1 == test ]]; then
           echo "$LAB_HDFS_RUN_ROOT" >> "$HOME/deleted"
+          exit "${CLEANUP_STATUS:-0}"
         elif [[ $1 == metadata ]]; then
           echo '{"target_directory":"'"$HOME"'"}'
         fi""")
@@ -184,6 +185,32 @@ class LabModes(unittest.TestCase):
             self.assertTrue((self.home / "stopped").exists())
             self.assertEqual(self.active.read_text().strip(), "nn1")
             self.assertFalse(self.receipt.exists())
+
+    def test_shared_observer_reports_actual_roles_and_cleanup(self):
+        self.script("python3", """
+        if [[ $1 == tests/hdfs_ha_gate.py ]]; then
+            if [[ -e $HOME/observed ]]; then echo nn2; else touch "$HOME/observed"; echo nn1; fi
+            exit 0
+        fi
+        exec /usr/bin/python3 "$@"
+        """)
+        site = self.home / "hdfs-site.xml"
+        site.write_text(site.read_text().replace("hdfs-ha", "hdfscluster"))
+        output = self.home / "output"
+        env = dict(self.env, LAB_HDFS_MODE="shared", LAB_HDFS_LOCATION="hdfs://ci@hdfscluster/",
+                   LAB_HDFS_BASE_PATH="/tmp/terrasync-nightly/terrasync-lab-ci",
+                   LAB_HDFS_FINGERPRINT="shared/test", HDFS_HA_OUTPUT=str(output))
+        for result in ("success", "failure"):
+            with self.subTest(cleanup=result):
+                env["CLEANUP_STATUS"] = "42" if result == "failure" else "0"
+                (self.home / "observed").unlink(missing_ok=True)
+                output.write_text("")
+                process = subprocess.run([HA, self.run_id], cwd=ROOT, env=env, capture_output=True,
+                                         text=True, timeout=10)
+                self.assertEqual(process.returncode == 0, result == "success", process)
+                self.assertEqual(dict(line.split("=", 1) for line in output.read_text().splitlines()),
+                                 dict(fingerprint="shared/test", active_before="nn1",
+                                      active_after="nn2", cleanup=result))
 
     def test_failed_restart_requires_retry(self):
         self.launch(HA, self.run_id, success=False, FAIL_START="1")

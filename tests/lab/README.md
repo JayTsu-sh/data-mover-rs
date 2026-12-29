@@ -933,6 +933,13 @@ a final stat after detection and the runner confirms the new role again. The obs
 waits up to six minutes for the switch within a ten-minute process budget and deletes its confined fixture on
 exit. The cluster operator owns service changes and any rollback.
 
+Each maintenance attempt uploads `hdfs-ha-<run-id>` with a `DM-HDFS-HA` JSON record
+for the checked-out candidate, locked hdfs-native revision, tunnel revision and actual
+gateway fingerprint. It includes the observed roles, start and finish times, the workflow
+attempt link, and separate observation, cleanup and reconciliation results. A successful
+cleanup retry never changes a failed observation into a pass. Missing switch or cleanup
+evidence also prevents a pass.
+
 `run-integrity-e2e.sh` independently re-reads both the small and large complete
 4-by-4 directed matrices through Local, NFSv3, NFSv4.1, and S3: four
 same-backend paths plus all twelve cross-protocol paths in each matrix. It
