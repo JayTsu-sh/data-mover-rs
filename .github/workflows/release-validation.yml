@@ -141,6 +141,7 @@ jobs:
         with:
           name: dxn-s3-evidence-${{ github.run_id }}
           path: dxn-s3-evidence.json
+          if-no-files-found: error
       - name: Storage matrix E2E (protocol defaults)
         id: matrix_e2e
         if: ${{ !cancelled() && steps.lab_ready.outcome == 'success' && steps.lab_prepare.outcome == 'success' }}

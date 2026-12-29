@@ -18,11 +18,8 @@ cleanup_dxn_prefix() {
     --upload-key "$s3_contract_key.rename limit destination %?# 中文.bin"
 }
 
-cleanup() {
+write_evidence() {
   local status="$1"
-  if [[ -n "$prefix" ]]; then
-    cleanup_dxn_prefix || status=1
-  fi
   RUN_ID="$run_id" STARTED_AT="$started_at" EVIDENCE_PATH="$evidence_path" \
     ENDPOINT="$endpoint" python3 - "$status" <<'PY'
 import datetime
@@ -30,8 +27,10 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
-status = int(sys.argv[1])
+status = sys.argv[1]
 report = {
     "schema_version": 1,
     "gate_id": "DM-DXN-CONTRACT",
@@ -41,19 +40,34 @@ report = {
     "run_id": os.environ["RUN_ID"],
     "environment_fingerprint": f"shared-real-dxn/{os.environ['ENDPOINT']}",
     "started_at": os.environ["STARTED_AT"],
-    "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-    "outcome": "passed" if status == 0 else "failed",
+    "completed_at": None if status == "pending" else datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    "outcome": "passed" if status == "0" else "failed",
 }
-with open(os.environ["EVIDENCE_PATH"], "w", encoding="utf-8") as handle:
-    json.dump(report, handle, indent=2)
-    handle.write("\n")
+path = Path(os.environ["EVIDENCE_PATH"])
+with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+    pending = Path(directory) / "report.json"
+    pending.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    pending.replace(path)
 PY
+}
+
+cleanup() {
+  local status="$1"
+  if [[ -n "$prefix" ]]; then
+    cleanup_dxn_prefix || status=1
+  fi
+  write_evidence "$status"
   exit "$status"
 }
 if (( $# > 1 )); then
   [[ $# == 2 && "$2" == --cleanup-only ]] || { echo 'Unexpected DXN option' >&2; exit 2; }
 else
+  # Publish a fail-closed record before tests or cleanup can be interrupted.
+  write_evidence pending
   trap 'cleanup $?' EXIT
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
+  trap 'exit 129' HUP
 fi
 
 [[ "$run_id" != "missing-run-id" ]] || {

@@ -217,6 +217,28 @@ run_expect_failure "disconnected" 3 "$1/log" 'Session Connect Connectivity Trans
             assert (result.returncode == 0) == valid, (line, status, result.stderr)
 
 
+def test_controller_signal_records_interruption_and_still_attempts_cleanup():
+    cleanup = RUNNER[RUNNER.index("cleanup_fault_run() {"):RUNNER.index('local_root="/tmp/')]
+    script = r'''
+set -euo pipefail
+artifact=artifact child_pid= fault_phase= run_id=nightly-test
+fault() { echo "$1" >> actions; }
+cleanup_hdfs_run_root() { echo cleanup >> actions; return "$CLEANUP"; }
+''' + cleanup + r'''
+bash -c 'kill -"$SIGNAL" 0; sleep 1'
+echo unexpected >> actions
+'''
+    for sig, code in (("TERM", 143), ("HUP", 129), ("INT", 130)):
+        for failure in (0, 1):
+            with tempfile.TemporaryDirectory() as root:
+                result = subprocess.run(["bash", "-c", script], cwd=root, start_new_session=True,
+                                        env=dict(os.environ, SIGNAL=sig, CLEANUP=str(failure)),
+                                        text=True, capture_output=True, timeout=5)
+                assert result.returncode == code, result
+                assert Path(root, "actions").read_text().splitlines() == ["clear", "cleanup"]
+                assert Path(root, "artifact").read_text().strip() == f"run_status={code} cleanup_status={failure}"
+
+
 def test_missed_fault_reaps_inspector_before_proxy_clear():
     start = RUNNER.index("cleanup_fault_run() {")
     cleanup = RUNNER[start:RUNNER.index("\n}", start) + 2]

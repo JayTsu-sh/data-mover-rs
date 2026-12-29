@@ -109,6 +109,41 @@ if sys.argv[1] == 'delete-prefix':
                     for op in ("abort-multipart-prefix", "delete-prefix")
                 ])
 
+    def test_dxn_interruption_never_publishes_success_or_loses_evidence(self):
+        env = dict(self.env, LAB_DXN_S3_ACCESS_KEY="test-id", LAB_DXN_S3_SECRET_KEY="test-secret")
+        evidence = self.home / "dxn-s3-evidence.json"
+        # Signal only our private process group, as a runner cancelling a step would.
+        interrupt = """
+import os, signal, sys
+from pathlib import Path
+stage = sys.argv[1] if sys.argv[0].endswith("s3_helper.py") else "test"
+if stage == os.getenv("INTERRUPT"):
+    Path("interrupted").write_text(stage)
+    os.killpg(0, getattr(signal, os.environ["CANCEL_SIGNAL"]))
+"""
+        for name in ("tests/run_cargo_test.py", "tests/lab/s3_helper.py"):
+            path = self.home / name
+            path.write_text(interrupt + path.read_text())
+        script = "tests/lab/run-dxn-s3-contract.sh"
+        for stage, sig in (("test", "SIGTERM"), ("abort-multipart-prefix", "SIGTERM"),
+                           ("delete-prefix", "SIGTERM"), ("delete-prefix", "SIGKILL")):
+            with self.subTest(stage=stage, signal=sig):
+                evidence.write_text('{"outcome":"passed","run_id":"stale"}')
+                result = subprocess.run(["bash", script, RUN], cwd=self.home, start_new_session=True,
+                                        env=dict(env, INTERRUPT=stage, CANCEL_SIGNAL=sig), capture_output=True, timeout=8)
+                self.assertEqual((self.home / "interrupted").read_text(), stage)
+                self.assertNotEqual(result.returncode, 0)
+                original = evidence.read_bytes()
+                record = json.loads(original)
+                self.assertEqual((record["run_id"], record["outcome"]), (RUN, "failed"))
+                if stage != "test":
+                    self.assertIsNone(record["completed_at"])
+                retry = self.run_lab("run-dxn-s3-contract.sh", "--cleanup-only", **env)
+                self.assertEqual(retry.returncode, 0, retry.stderr)
+                self.assertEqual(evidence.read_bytes(), original)
+        self.assertEqual(self.run_lab("run-dxn-s3-contract.sh", **env).returncode, 0)
+        self.assertEqual(json.loads(evidence.read_text())["outcome"], "passed")
+
     def test_failed_dxn_cleanup_invalidates_evidence(self):
         result = self.run_lab("run-dxn-s3-contract.sh", LAB_DXN_S3_ACCESS_KEY="test-id",
                               LAB_DXN_S3_SECRET_KEY="test-secret", LAB_DXN_S3_ENDPOINT="http://dxn",
@@ -134,7 +169,11 @@ if sys.argv[1] == 'delete-prefix':
                 contract = next(s for s in steps if s.get("name") == "DM-DXN-CONTRACT")
                 cleanup = next(s for s in steps if s.get("name") == "Reconcile DXN contract fixtures")
                 self.assertIn('run-dxn-s3-contract.sh "$RUN_ID" --cleanup-only', cleanup["run"])
+                upload = next(s for s in steps if s.get("with", {}).get("path") == "dxn-s3-evidence.json")
+                self.assertEqual(upload["with"]["if-no-files-found"], "error")
+                self.assertIn("always()", upload["if"])
                 self.assertLess(steps.index(contract), steps.index(cleanup))
+                self.assertLess(steps.index(cleanup), steps.index(upload))
                 self.assertEqual(cleanup["env"], contract["env"])
                 support = "steps.dxn_supported.outcome == 'success' && " if job == "release" else ""
                 self.assertEqual(cleanup["if"], f"always() && {support}steps.{contract['id']}.outcome != 'skipped'")

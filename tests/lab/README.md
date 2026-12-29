@@ -992,7 +992,9 @@ the proxy to verified readback (including the write probe for role outages). Onl
 the selected nodes count. For each new inspector, the harness records the counters
 after injection and before launch, then requires an increase. Only the replica
 interruption test counts existing connections. A missing hit or a failed check fails the run. Token cancellation
-latency and final cleanup status are recorded separately. All remote fixtures stay inside
+latency and final cleanup status are recorded separately. Interrupting the
+controller with TERM, INT or HUP records run status 143, 130 or 129 even
+when cleanup succeeds. All remote fixtures stay inside
 the confined run root. A fresh tunnel can remove that root after interruption.
 The client still uses its normal Kerberos identity. The fault proxy leaves the
 KDC path and cluster services available for other clients.
@@ -1138,8 +1140,10 @@ Chinese text in both keys. It checks destination content and source removal on
 success. It also checks that a directory-marker target is rejected locally and
 the source survives.
 Every run writes `dxn-s3-evidence.json`, including the exact candidate SHA,
-run ID, environment fingerprint, timestamps, gate ID, and outcome. Nightly and
-release workflows upload this report even when the gate fails.
+run ID, environment fingerprint, timestamps, gate ID, and outcome. Before testing,
+the driver atomically publishes a failed record with a null completion time.
+Only completed tests and successful cleanup permit a passing replacement.
+Nightly and Release require this report even when the gate fails.
 
 The lab does not currently contain a real StorageGRID system. Request-level
 tests use a capturing Smithy connector to verify that standard S3 requests

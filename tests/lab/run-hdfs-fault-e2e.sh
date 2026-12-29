@@ -90,6 +90,8 @@ finish_fault() {
 
 cleanup_fault_run() {
   local original_status="$1" cleanup_status=0
+  # A further signal must not turn a partial cleanup into a success.
+  trap 'cleanup_status=1' TERM INT HUP
   if [[ -n "$child_pid" ]]; then
     kill -KILL "$child_pid" 2>/dev/null || true
     wait "$child_pid" 2>/dev/null || true
@@ -108,7 +110,11 @@ cleanup_fault_run() {
   if (( original_status != 0 )); then exit "$original_status"; fi
   exit "$cleanup_status"
 }
+# EXIT alone can see the last successful command on process-group cancellation.
 trap 'cleanup_fault_run $?' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
 
 local_root="/tmp/data-mover-lab/$run_id/hdfs-fault"
 mkdir -p "$local_root/source"

@@ -100,10 +100,11 @@ jobs:
           LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_S3_SECRET_KEY }}
         run: flock --wait 60 /tmp/terrasync-lab-tests.lock tests/lab/run-dxn-s3-contract.sh "$RUN_ID" --cleanup-only
       - uses: actions/upload-artifact@v6
-        if: always()
+        if: always() && steps.dxn_contract.outcome != 'skipped'
         with:
           name: dxn-s3-evidence-${{ github.run_id }}
           path: dxn-s3-evidence.json
+          if-no-files-found: error
       - name: Storage matrix E2E (protocol defaults)
         id: matrix_e2e
         if: ${{ !cancelled() && steps.lab_ready.outcome == 'success' && steps.lab_prepare.outcome == 'success' }}
