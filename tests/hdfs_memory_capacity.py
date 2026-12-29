@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
+from hdfs_lab_config import client_settings, ha_rpc_endpoints
 from hdfs_memory_budget import (
     BASELINE_LARGE_BYTES,
     BASELINE_SETTINGS,
@@ -99,20 +100,8 @@ def addresses(host):
 def configured_rpc_endpoints(target):
     if target.port is not None:
         return [(target.hostname, target.port)]
-    # Read the same client configuration as the copy process. The responding
-    # NameNode's own config cannot establish which cluster we planned to use.
-    site = Path(os.environ["LAB_HDFS_CONFIG_DIR"]) / "hdfs-site.xml"
-    props = {p.findtext("name"): (p.findtext("value") or "").strip()
-             for p in ElementTree.parse(site).findall("property")}
-    nodes = props[f"dfs.ha.namenodes.{target.hostname}"].split(",")
-    endpoints = []
-    for node in nodes:
-        address = props[f"dfs.namenode.rpc-address.{target.hostname}.{node.strip()}"]
-        endpoint = urlsplit("hdfs://" + address)
-        if not endpoint.hostname or not endpoint.port:
-            raise ValueError("missing HA NameNode RPC address or port")
-        endpoints.append((endpoint.hostname, endpoint.port))
-    return endpoints
+    settings = client_settings(os.environ["LAB_HDFS_CONFIG_DIR"])
+    return ha_rpc_endpoints(settings, target.hostname).values()
 
 
 def check_cluster(read, target, *, via_gateway=False):

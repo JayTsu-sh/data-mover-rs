@@ -191,13 +191,11 @@ validate_run_id() {
 hdfs_run_root() {
   local run_id="$1"
   validate_run_id "$run_id"
-  python3 - "$LAB_HDFS_LOCATION" "$LAB_HDFS_ADMIN_USER" "$run_id" "$LAB_HDFS_CONFIG_DIR" \
+  PYTHONPATH="$(dirname "${BASH_SOURCE[0]}")/.." \
+    python3 - "$LAB_HDFS_LOCATION" "$LAB_HDFS_ADMIN_USER" "$run_id" "$LAB_HDFS_CONFIG_DIR" \
     "${LAB_HDFS_BASE_PATH:-}" <<'PY'
-import pathlib
-import re
 import sys
 import urllib.parse
-import xml.etree.ElementTree as ET
 
 location, admin_user, run_id, config_dir, base_path = sys.argv[1:]
 parsed = urllib.parse.urlsplit(location)
@@ -212,14 +210,9 @@ if (
 if parsed.port is None:
     # A configured HA nameservice has no port. Preserve it so the client uses
     # its failover addresses and the cluster's Kerberos service principal.
-    site = pathlib.Path(config_dir) / "hdfs-site.xml"
-    nameservices = set()
-    if config_dir and site.is_file():
-        for prop in ET.parse(site).getroot().findall("property"):
-            if prop.findtext("name") == "dfs.nameservices":
-                nameservices.update(
-                    name.strip() for name in (prop.findtext("value") or "").split(",")
-                )
+    from hdfs_lab_config import client_settings
+    settings = client_settings(config_dir) if config_dir else {}
+    nameservices = {name.strip() for name in settings.get("dfs.nameservices", "").split(",")}
     if parsed.hostname not in nameservices:
         raise SystemExit("port-free HDFS URL must name a configured HA nameservice")
 kind = run_id.split("-", 1)[0]

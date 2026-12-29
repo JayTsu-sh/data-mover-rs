@@ -136,6 +136,21 @@ class LabModes(unittest.TestCase):
         self.launch(HA, self.run_id, success=False)
         self.assertFalse((self.home / "stopped").exists())
 
+    def test_ambiguous_ha_configuration_blocks_launch_before_cleanup(self):
+        site = self.home / "hdfs-site.xml"
+        valid = site.read_text()
+        for invalid in (
+            valid.replace("nn1,nn2", "nn1, nn2"),
+            valid.replace("nn1,nn2", "nn1,nn1,nn2"),
+            valid.replace("</configuration>",
+                          "<property><name> dfs.namenode.rpc-address.hdfs-ha.nn1 </name>"
+                          "<value>192.0.2.30:9000</value></property></configuration>"),
+        ):
+            with self.subTest(config=invalid):
+                site.write_text(invalid)
+                self.launch("tests/lab/cleanup-run.sh", self.run_id, "--hdfs-only", success=False)
+                self.assertFalse((self.home / "deleted").exists())
+
     def test_logical_cleanup_cannot_use_a_second_cluster(self):
         ordinary = self.home / "ordinary"
         ordinary.mkdir()

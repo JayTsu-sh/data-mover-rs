@@ -355,6 +355,10 @@ from the run ID and the admin principal, and points the memory run at
 cleanup of an HA address loads the configuration that declares that nameservice.
 A logical `hdfs-ha` endpoint requires both configuration directories to refer to the same
 directory. Only a direct RPC endpoint may use a separate ordinary client configuration.
+The preflight reads `core-site.xml` followed by `hdfs-site.xml`, trimming property
+names and values as the client does. Use `nn1,nn2` without spaces between IDs.
+Repeated IDs and conflicting definitions of the same lab setting within one file
+stop the run before any fixture or service changes.
 The memory gate derives its root from its positional run ID and rejects a mismatched
 launcher root before checking capacity, writing fixtures or installing cleanup. Preconfigure
 trusted SSH host keys for

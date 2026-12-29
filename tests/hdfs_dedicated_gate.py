@@ -6,6 +6,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
+from hdfs_lab_config import client_settings, ha_rpc_endpoints
+
 NODES = (
     ("nn1", "10.131.9.30", "301", "hdfs-namenode"),
     ("nn2", "10.131.9.33", "304", "hdfs-namenode2"),
@@ -37,27 +39,27 @@ def validate(env, run):
             or ha.path != f"/tmp/data-mover-{kind}/{run}/hdfs/ha"):
         raise ValueError("unexpected HA target")
     directory = Path(env["LAB_HDFS_HA_CONFIG_DIR"])
-    if not directory.is_absolute() or not (directory / "core-site.xml").is_file():
+    if not directory.is_absolute() or not all(
+        (directory / name).is_file() for name in ("core-site.xml", "hdfs-site.xml")
+    ):
         raise ValueError("invalid HA config directory")
     # Ordinary smoke, matrix and final cleanup resolve LAB_HDFS_LOCATION using
     # LAB_HDFS_CONFIG_DIR. Only direct RPC URLs can safely use a separate directory.
     if location.hostname == "hdfs-ha" and not directory.samefile(env["LAB_HDFS_CONFIG_DIR"]):
         raise ValueError("logical HDFS endpoint requires the validated HA config directory")
-    props = {p.findtext("name"): (p.findtext("value") or "").strip()
-             for p in ElementTree.parse(directory / "hdfs-site.xml").findall("property")}
+    props = client_settings(directory)
     if props.get("dfs.nameservices") != "hdfs-ha":
         raise ValueError("expected isolated hdfs-ha nameservice")
-    if set(props.get("dfs.ha.namenodes.hdfs-ha", "").replace(" ", "").split(",")) != {"nn1", "nn2"}:
+    endpoints = ha_rpc_endpoints(props, "hdfs-ha")
+    if set(endpoints) != {"nn1", "nn2"}:
         raise ValueError("unexpected dedicated HA node list")
     for number, node in enumerate(NODES, 1):
         prefix = f"LAB_HDFS_HA_NAMENODE{number}_"
         if tuple(env[prefix + k] for k in ("ID", "HOST", "VMID", "NAME", "SERVICE")) != (
                 *node, "hadoop-namenode.service"):
             raise ValueError(f"unexpected dedicated NameNode {number}")
-        address = props.get(f"dfs.namenode.rpc-address.hdfs-ha.{node[0]}", "")
-        host, _, port = address.partition(":")
-        if (host not in (node[1], node[3], node[3] + ".hdfs.local")
-                or not port.isdecimal() or not 1 <= int(port) <= 65535):
+        host, _ = endpoints[node[0]]
+        if host not in (node[1], node[3], node[3] + ".hdfs.local"):
             raise ValueError(f"unexpected HA RPC address for {node[0]}")
 
 

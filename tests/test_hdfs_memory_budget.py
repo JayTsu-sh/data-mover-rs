@@ -100,7 +100,7 @@ class HdfsMemoryBudgetTests(_TraceFixture):
 
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, LAB_HDFS_CONFIG_DIR=directory):
             Path(directory, "hdfs-site.xml").write_text(
-                "<configuration><property><name>dfs.ha.namenodes.hdfs-ha</name><value>nn1, nn2</value></property>"
+                "<configuration><property><name>dfs.ha.namenodes.hdfs-ha</name><value>nn1,nn2</value></property>"
                 "<property><name>dfs.namenode.rpc-address.hdfs-ha.nn1</name><value>10.131.9.30:9000</value></property>"
                 "<property><name>dfs.namenode.rpc-address.hdfs-ha.nn2</name><value>10.131.9.33:8020</value></property>"
                 "</configuration>"
@@ -123,6 +123,18 @@ class HdfsMemoryBudgetTests(_TraceFixture):
                     check_cluster(read, direct)
             rpc = "10.131.9.30:9000"
             check_cluster(read, direct)
+
+            site = Path(directory, "hdfs-site.xml")
+            valid = site.read_text()
+            for invalid in (
+                valid.replace("nn1,nn2", "nn1, nn2"),
+                valid.replace("</configuration>",
+                              "<property><name> dfs.namenode.rpc-address.hdfs-ha.nn1 </name>"
+                              "<value>192.0.2.30:9000</value></property></configuration>"),
+            ):
+                with self.subTest(config=invalid), self.assertRaises(ValueError):
+                    site.write_text(invalid)
+                    check_cluster(read, target)
 
     def test_capacity_query_uses_backup_gateway_and_active_namenode(self) -> None:
         script = Path(__file__).with_name("hdfs_memory_capacity.py")
