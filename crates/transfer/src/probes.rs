@@ -168,7 +168,7 @@ async fn write_probe(storage: &Storage, path: &StoragePath) -> Result<(), ProbeF
         identity_key: observed.identity_key(),
         source_qos: SourceQosStats::default(),
     };
-    let request = ExpertDestinationRequest::new(
+    let request = ExpertDestinationRequest::generated(
         observed,
         1,
         storage.clone(),

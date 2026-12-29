@@ -8,8 +8,9 @@ use std::path::Path;
 use data_mover::model::{ObservedEntry, SourceVersion, StoragePath};
 use data_mover::storage::{BackendConfig, LocalBackendConfig, Storage, connect_backend};
 use data_mover::transfer::{
-    ExpertDestinationRequest, ExpertDestinationSession, TransferIdentity, TransferPhase,
-    TransferPolicy, TransferRequest, transfer,
+    ExpertDestinationRequest, ExpertDestinationSession, ExpertSourceOffer, ExpertSourceRequest,
+    ExpertSourceSession, TransferIdentity, TransferPhase, TransferPolicy, TransferRequest,
+    transfer,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -117,30 +118,35 @@ async fn the_outcome_reports_the_derived_identity_or_the_override() -> TestResul
     Ok(())
 }
 
-async fn observe(storage: &Storage, path: &str) -> TestResult<ObservedEntry> {
+async fn observe(storage: &Storage, path: &str) -> TestResult<(ObservedEntry, ExpertSourceOffer)> {
     let descriptor = storage
         .read_source()?
         .describe(&StoragePath::new(path)?)
         .await?;
-    Ok(ObservedEntry::new(
+    let entry = ObservedEntry::new(
         descriptor.path,
         descriptor.kind,
         descriptor.size,
         None,
         descriptor.source_identity,
-    )?)
+    )?;
+    let source = ExpertSourceSession::open(
+        ExpertSourceRequest::new(storage.clone(), entry.clone(), CancellationToken::new())
+            .with_maximum_chunk_bytes(NonZeroUsize::new(64 * 1024).ok_or("chunk")?),
+    )
+    .await?;
+    Ok((entry, source.offer()))
 }
 
 /// The expert destination half derives its identity from the observation it receives, so a remote
-/// destination names the transfer without being told. (Its binding still differs from the ordinary
-/// route's: the observation carries no content version — a known gap, see ADR-0007.)
+/// destination names the transfer without being told. Version evidence binds progress separately.
 #[tokio::test]
 async fn the_expert_destination_derives_the_same_identity_as_a_request() -> TestResult {
     let (source, destination) = roots()?;
-    let observation = observe(&local(source.path()).await?, "out.bin").await?;
+    let (observation, offer) = observe(&local(source.path()).await?, "out.bin").await?;
     let session = ExpertDestinationSession::prepare(ExpertDestinationRequest::new(
         observation,
-        256 * 1024,
+        offer,
         local(destination.path()).await?,
         StoragePath::new("out.bin")?,
         CancellationToken::new(),
@@ -158,12 +164,12 @@ async fn the_expert_destination_derives_the_same_identity_as_a_request() -> Test
 }
 
 fn checkpointed_half(
-    observation: ObservedEntry,
+    (observation, offer): (ObservedEntry, ExpertSourceOffer),
     destination: Storage,
 ) -> TestResult<ExpertDestinationRequest> {
     Ok(ExpertDestinationRequest::new(
         observation,
-        64 * 1024,
+        offer,
         destination,
         StoragePath::new("out.bin")?,
         CancellationToken::new(),

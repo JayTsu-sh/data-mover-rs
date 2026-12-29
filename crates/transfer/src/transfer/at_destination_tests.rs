@@ -601,7 +601,7 @@ async fn expert_run(
     let prepared = ExpertDestinationSession::prepare(
         ExpertDestinationRequest::new(
             observation,
-            source_half.offer().maximum_chunk_bytes,
+            source_half.offer(),
             destination.storage()?,
             StoragePath::new("source.bin")?,
             CancellationToken::new(),

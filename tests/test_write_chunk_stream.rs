@@ -35,7 +35,7 @@ async fn expert_destination_refuses_corrupt_transport_payload_before_publish()
     let destination = ExpertDestinationSession::prepare(
         ExpertDestinationRequest::new(
             observation,
-            source.offer().maximum_chunk_bytes,
+            source.offer(),
             destination_storage,
             StoragePath::new("published.bin")?,
             CancellationToken::new(),

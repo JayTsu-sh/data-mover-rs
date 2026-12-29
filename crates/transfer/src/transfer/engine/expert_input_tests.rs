@@ -40,7 +40,7 @@ fn observation(target: &Storage) -> TestResult<ObservedEntry> {
 
 async fn prepare(target: &Storage, policy: TransferPolicy) -> TestResult<ExpertDestinationSession> {
     Ok(ExpertDestinationSession::prepare(
-        ExpertDestinationRequest::new(
+        ExpertDestinationRequest::generated(
             observation(target)?,
             4,
             target.clone(),
@@ -146,7 +146,7 @@ async fn pending_positioned_input_is_cancelled_and_joined() -> TestResult {
     let (target, _) = test_destination_storage_with_role(root.path(), "positioned-cancel")?;
     let cancel = CancellationToken::new();
     let session = ExpertDestinationSession::prepare(
-        ExpertDestinationRequest::new(
+        ExpertDestinationRequest::generated(
             observation(&target)?,
             4,
             target,

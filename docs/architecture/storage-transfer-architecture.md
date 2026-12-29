@@ -527,7 +527,11 @@ policy becomes immutable after preflight; runtime controls cannot change guarant
 
 The expert source session revalidates the advertised `ObservedEntry`, negotiates its maximum
 chunk, reads the source sequentially, hashes the complete logical content, and emits only bytes
-after the destination-reported durable prefix. The expert destination session independently
+after the destination-reported durable prefix. Pass the whole `ExpertSourceSession::offer()`
+to `ExpertDestinationRequest::new`. A transport must carry the opaque optional
+`content_version` from this session alongside identity, size and chunk limit. Upgrade both
+ends together. Size and identity must match the prepared observation before recovery.
+The expert destination session independently
 prepares or recovers backend-owned state after data-mover durably records its opaque identity,
 before returning its write offset. A caller-owned bounded transport carries only byte chunks and
 neutral source evidence between the two halves. The destination then observes its checkpoint,
@@ -750,8 +754,8 @@ Local captures mtime and ctime from the same stat as its descriptor (mtime and c
 non-Unix platforms). NFS needs both server mtime and ctime to supply a version. CIFS takes
 LastWriteTime and ChangeTime from the same CREATE response as the file ID and content version.
 A stable file ID can survive an in-place edit. Atime is excluded from version comparisons.
-For an ordinary `Checkpointed` transfer that can discover progress, a `StableWithinBackend`
-identity requires a nonempty `content_version`. Automatic metadata observation and planning
+For an ordinary or expert `Checkpointed` transfer that can discover progress, a `StableWithinBackend`
+identity requires a nonempty `content_version`. In ordinary transfers automatic metadata observation and planning
 run first. Their errors, including a timeout or a missing required mtime, retain their own
 classification. A bound observation contradicting the descriptor's mtime or ctime fails with
 source `Conflict` before a previous prefix can be adopted. Once metadata planning succeeds,

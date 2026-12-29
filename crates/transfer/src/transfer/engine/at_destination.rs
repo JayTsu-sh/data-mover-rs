@@ -58,6 +58,14 @@ pub(super) struct Discovery {
 }
 
 impl Discovery {
+    /// Ordinary and split transports must use the same decision before the lease.
+    pub(super) fn validate_source(self, source: &SourceDescriptor) -> Result<(), TransferFailure> {
+        if self.mode() == ResumeMode::Discover {
+            super::observation::validate_recovery_source(source)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn mode(self) -> ResumeMode {
         if self.resumable || self.checkpoint_hash {
             ResumeMode::Discover

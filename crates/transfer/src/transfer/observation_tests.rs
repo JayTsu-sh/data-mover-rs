@@ -646,3 +646,6 @@ async fn expert_source_compares_modification_times_at_the_coarser_declared_preci
     assert!(ExpertSourceSession::open(request).await.is_err());
     Ok(())
 }
+
+#[cfg(unix)]
+mod expert_recovery;

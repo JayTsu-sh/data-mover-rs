@@ -415,7 +415,7 @@ impl Fixture {
         .await?;
         let destination = ExpertDestinationSession::prepare(ExpertDestinationRequest::new(
             observation,
-            source.offer().maximum_chunk_bytes,
+            source.offer(),
             self.destination.clone(),
             StoragePath::new(PATH)?,
             CancellationToken::new(),

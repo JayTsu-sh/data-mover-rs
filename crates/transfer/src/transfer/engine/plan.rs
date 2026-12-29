@@ -10,8 +10,7 @@ use super::{
 };
 use crate::model::{EntryKind, StoragePath};
 use crate::storage::{
-    NativePair, PreparedStage, ReadSource, ResumeMode, SourceDescriptor, SourceQosBudget,
-    StagedDestination,
+    NativePair, PreparedStage, ReadSource, SourceDescriptor, SourceQosBudget, StagedDestination,
 };
 use crate::transfer::identity::{BindingSource, binding_hash};
 use crate::transfer::{TransferIdentity, TransferPolicy, TransferRequest};
@@ -121,9 +120,7 @@ pub(super) fn plan_request(
             plan.effective_recovery = EffectiveRecovery::UnsupportedByDestination;
         }
     }
-    if plan.discovery.mode() == ResumeMode::Discover {
-        super::observation::validate_recovery_source(descriptor)?;
-    }
+    plan.discovery.validate_source(descriptor)?;
     Ok((plan, native_pair))
 }
 

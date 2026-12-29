@@ -133,7 +133,7 @@ async fn what_a_nas_bucket_cannot_write_is_refused_before_any_request() -> TestR
             None,
             SourceIdentity::new(identity(), IdentityStrength::PathScoped, b"file")?,
         )?;
-        let prepared = ExpertDestinationSession::prepare(ExpertDestinationRequest::new(
+        let prepared = ExpertDestinationSession::prepare(ExpertDestinationRequest::generated(
             observation,
             1024,
             bucket(&protocol)?,
@@ -232,7 +232,7 @@ async fn a_checkpointed_transfer_to_a_nas_bucket_reports_unsupported_by_destinat
         SourceIdentity::new(identity(), IdentityStrength::PathScoped, b"file")?,
     )?;
     let session = ExpertDestinationSession::prepare(
-        ExpertDestinationRequest::new(
+        ExpertDestinationRequest::generated(
             observation,
             1024,
             bucket(&protocol)?,
@@ -384,7 +384,7 @@ async fn an_expert_copy_to_a_nas_bucket_reports_what_it_could_do() -> TestResult
     let session = ExpertDestinationSession::prepare(
         ExpertDestinationRequest::new(
             observation,
-            source.offer().maximum_chunk_bytes,
+            source.offer(),
             storage.clone(),
             StoragePath::new("dst/expert")?,
             CancellationToken::new(),

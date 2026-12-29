@@ -87,7 +87,7 @@ async fn copy(
     .await?;
     let session = ExpertDestinationSession::prepare(ExpertDestinationRequest::new(
         observation,
-        source.offer().maximum_chunk_bytes,
+        source.offer(),
         storage.clone(),
         StoragePath::new(final_key)?,
         CancellationToken::new(),

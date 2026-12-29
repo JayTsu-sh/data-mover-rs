@@ -85,7 +85,7 @@ async fn expert_source_and_destination_share_verified_publication_lifecycle() ->
     let destination = ExpertDestinationSession::prepare(
         ExpertDestinationRequest::new(
             observation,
-            source.offer().maximum_chunk_bytes,
+            source.offer(),
             destination_storage,
             StoragePath::new("published.bin")?,
             CancellationToken::new(),
@@ -134,10 +134,21 @@ async fn expert_destination_checkpoints_only_multi_source_chunk_payloads() -> Te
     let source_storage = local_storage(source_root.path()).await?;
     let destination_storage = local_storage(destination_root.path()).await?;
 
+    let entry = observe(&source_storage, "large.bin").await?;
+    let offer = ExpertSourceSession::open(
+        ExpertSourceRequest::new(
+            source_storage.clone(),
+            entry.clone(),
+            CancellationToken::new(),
+        )
+        .with_maximum_chunk_bytes(NonZeroUsize::new(64 * 1024).ok_or("chunk")?),
+    )
+    .await?
+    .offer();
     let large = ExpertDestinationSession::prepare(
         ExpertDestinationRequest::new(
-            observe(&source_storage, "large.bin").await?,
-            64 * 1024,
+            entry,
+            offer,
             destination_storage.clone(),
             StoragePath::new("large.bin")?,
             CancellationToken::new(),
@@ -149,10 +160,21 @@ async fn expert_destination_checkpoints_only_multi_source_chunk_payloads() -> Te
     assert!(large.recovery_enabled());
     large.discard().await?;
 
+    let entry = observe(&source_storage, "small.bin").await?;
+    let offer = ExpertSourceSession::open(
+        ExpertSourceRequest::new(
+            source_storage.clone(),
+            entry.clone(),
+            CancellationToken::new(),
+        )
+        .with_maximum_chunk_bytes(NonZeroUsize::new(64 * 1024).ok_or("chunk")?),
+    )
+    .await?
+    .offer();
     let small = ExpertDestinationSession::prepare(
         ExpertDestinationRequest::new(
-            observe(&source_storage, "small.bin").await?,
-            64 * 1024,
+            entry,
+            offer,
             destination_storage,
             StoragePath::new("small.bin")?,
             CancellationToken::new(),

@@ -106,7 +106,7 @@ async fn complete_expert_transfer(
     let destination = ExpertDestinationSession::prepare(
         ExpertDestinationRequest::new(
             observation,
-            source.offer().maximum_chunk_bytes,
+            source.offer(),
             destination,
             StoragePath::new(final_path)
                 .unwrap_or_else(|error| panic!("valid test destination: {error}")),
