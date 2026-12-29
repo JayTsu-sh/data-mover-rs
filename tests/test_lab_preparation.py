@@ -11,6 +11,30 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class LabPreparation(unittest.TestCase):
+    def test_hdfs_readiness_survives_only_unrelated_health_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "outputs"
+            for name, body in {
+                "ssh": """if [[ ${!#} == *nfs-status* ]]; then
+                    if [[ $FAIL == nfs ]]; then echo '+3'; else echo '+3 +4.1'; fi
+                fi""",
+                "curl": "if [[ $FAIL == s3 ]]; then echo 503; else echo 200; fi",
+                "getent": "echo '192.0.2.1 wrong-host'",
+            }.items():
+                script = root / name
+                script.write_text("#!/bin/bash\n" + body + "\n")
+                script.chmod(0o700)
+            for failure in ("none", "nfs", "s3", "hdfs"):
+                with self.subTest(failure=failure):
+                    output.write_text("")
+                    env = dict(PATH=directory + os.pathsep + os.defpath, FAIL=failure,
+                               GITHUB_OUTPUT=str(output), LAB_HDFS_BASE_PATH="" if failure == "hdfs" else "/shared")
+                    result = subprocess.run(["tests/lab/health-check.sh"], cwd=ROOT, env=env,
+                                            capture_output=True, text=True, timeout=5)
+                    self.assertEqual(result.returncode == 0, failure == "none", result)
+                    self.assertEqual(output.read_text().strip(), "" if failure == "hdfs" else "hdfs=success")
+
     def test_fixture_failures_are_independent_and_fail_the_matrix(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
@@ -52,6 +76,11 @@ esac
                 path = ROOT / f".github/workflows/{workflow}.yml"
                 steps = yaml.safe_load(path.read_text())["jobs"][job]["steps"]
                 conditions = {s["name"]: s.get("if", "") for s in steps if "name" in s}
+                smoke = next(s["if"] for s in steps if s.get("id") == "hdfs_smoke")
+                self.assertIn("steps.lab_ready.outputs.hdfs == 'success'", smoke)
+                self.assertIn("!cancelled()", smoke)
+                self.assertIn("steps.lab_ready.outcome == 'success'",
+                              conditions["Storage matrix E2E (protocol defaults)"])
                 base = "steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success'"
                 if job == "release":
                     base += " && steps.lab_supported.outcome == 'success'"

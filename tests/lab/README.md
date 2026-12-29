@@ -320,6 +320,9 @@ snapshots or task-level source purge readiness.
 For direct HDFS runs, `health-check.sh` verifies the canonical Kerberos names
 before long-running tests start. On the shared cluster the TerraSync tunnel
 checks NameNode, DataNode and KDC reachability before running the health check.
+Both workflows record HDFS readiness before checking management hosts, NFS and
+RustFS. A later failure still blocks the full matrix and fails the job. HDFS
+smoke and its dependent gates can run with only HDFS ready.
 
 `run-hdfs-smoke.sh <run-id>` exercises the HDFS dependency and backend contract.
 For a Kerberized cluster, `LAB_HDFS_LOCATION` contains the percent-encoded

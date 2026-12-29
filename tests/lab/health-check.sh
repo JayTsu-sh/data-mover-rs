@@ -24,6 +24,11 @@ if [[ -z "${LAB_HDFS_BASE_PATH:-}" ]]; then
   fi
 fi
 
+# A later matrix-only failure must not suppress the HDFS-specific gates.
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  echo 'hdfs=success' >> "$GITHUB_OUTPUT"
+fi
+
 for host in "$LAB_SOURCE_MGMT" "$LAB_DEST_MGMT" "$LAB_WORKER_MGMT"; do
   ssh_lab "$host" "test -w /var/lib/terrasync-ci"
 done

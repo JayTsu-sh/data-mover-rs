@@ -70,7 +70,7 @@ jobs:
         run: python3 tests/run_cargo_test.py storage::backends::s3::client::storagegrid::tests
       - name: Rolling hdfs-native contract and real HDFS lab
         id: hdfs_smoke
-        if: ${{ !cancelled() && steps.lab_ready.outcome == 'success' }}
+        if: ${{ !cancelled() && (steps.lab_ready.outcome == 'success' || steps.lab_ready.outputs.hdfs == 'success') }}
         run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_LAB" python3 tests/hdfs_upstream_contract.py --nightly --run-id "$RUN_ID"
       - name: ArchitectureReady standard S3 contract
         if: ${{ !cancelled() && (steps.lab_prepare.outcome == 'success' || steps.lab_prepare.outputs.s3_source == 'success') }}
