@@ -471,6 +471,67 @@ class MultipartCleanupTests(unittest.TestCase):
                     self.sdk_cleanup("ListObjectVersions", [header + valid], calls)
                 self.assertNotIn("DeleteObject", calls)
 
+    def test_sdk_checks_pagination_before_mutation_and_on_empty_verification(self):
+        end = "<IsTruncated>false</IsTruncated>"
+        more = "<IsTruncated>true</IsTruncated>"
+        for api, tag, identifier, marker in (
+            ("ListObjectsV2", "Contents", "", "NextContinuationToken"),
+            ("ListObjectVersions", "Version", "<VersionId>v</VersionId>", "NextKeyMarker"),
+            ("ListMultipartUploads", "Upload", "<UploadId>u</UploadId>", "NextKeyMarker"),
+        ):
+            item = f"<{tag}><Key>{self.prefix}key</Key>{identifier}</{tag}>"
+            cursor = f"<{marker}>{self.prefix}key</{marker}>"
+            invalid = [end + cursor, more, end + "<NextUploadIdMarker>orphan</NextUploadIdMarker>"]
+            if marker == "NextKeyMarker":
+                invalid.append(more + "<NextKeyMarker>ci/other/key</NextKeyMarker>")
+            for bad in invalid:
+                for previous in ([], [more + cursor + item]):
+                    with self.subTest(api=api, bad=bad, previous=bool(previous)):
+                        calls = []
+                        with self.assertRaisesRegex(SystemExit, "cleanup failed"):
+                            self.sdk_cleanup(api, [*previous, bad + item], calls, single=tag != "Version")
+                        mutations = {"DeleteObject", "DeleteObjects", "AbortMultipartUpload"}
+                        self.assertEqual(sum(op in mutations for op in calls), len(previous))
+                        self.assertEqual(calls.count(api), len(previous) + 2)
+            if tag != "Upload":
+                with self.subTest(verify=api), self.assertRaisesRegex(SystemExit, "verify"):
+                    self.sdk_cleanup(api, [end, end + cursor], [])
+            calls = []
+            self.sdk_cleanup(api, [more + cursor + item, end + f"<{marker}/>"], calls)
+            self.assertEqual(calls.count(api), 3)
+
+    def test_sdk_continuation_echo_must_match_the_requested_page(self):
+        for api, tag, extra, name in (
+            ("ListObjectsV2", "Contents", "", "ContinuationToken"),
+            ("ListObjectVersions", "Version", "<VersionId>v</VersionId>", "KeyMarker"),
+            ("ListMultipartUploads", "Upload", "<UploadId>u</UploadId>", "KeyMarker"),
+        ):
+            key = self.prefix + "first"
+            cursor = "opaque%2Ftoken" if name == "ContinuationToken" else key
+            first = (f"<IsTruncated>true</IsTruncated><Next{name}>{cursor}</Next{name}>"
+                     f"<{tag}><Key>{key}</Key>{extra}</{tag}>")
+            for echo in (cursor, self.prefix + "elsewhere"):
+                with self.subTest(api=api, echo=echo):
+                    second = (f"<IsTruncated>false</IsTruncated><{name}>{echo}</{name}>"
+                              f"<{tag}><Key>{self.prefix}last</Key>{extra}</{tag}>")
+                    calls = []
+                    if echo == cursor:
+                        self.sdk_cleanup(api, [first, second], calls)
+                    else:
+                        with self.assertRaisesRegex(SystemExit, "cleanup failed"):
+                            self.sdk_cleanup(api, [first, second], calls)
+                    self.assertEqual(sum(op in ("DeleteObject", "AbortMultipartUpload") for op in calls),
+                                     2 if echo == cursor else 1)
+
+    def test_final_upload_check_rejects_orphan_cursor_and_keeps_checking_exact_keys(self):
+        for field in ("NextKeyMarker", "NextUploadIdMarker"):
+            with self.subTest(field=field):
+                s3 = self.service()
+                s3.list_multipart_uploads.side_effect = [dict(self.empty, **{field: self.prefix}), self.empty]
+                with self.assertRaisesRegex(SystemExit, "verify uploads"):
+                    self.run_helper("delete-prefix", s3)
+                self.assertEqual(s3.list_multipart_uploads.call_count, 2)
+
     def test_sdk_url_decoding_failure_preserves_previous_page_and_rechecks(self):
         for entry in ("Contents", "Version", "DeleteMarker"):
             versioned = entry != "Contents"

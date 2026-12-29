@@ -1090,11 +1090,15 @@ including empty pages. The helper checks both bucket fields in the original XML
 because the SDK can omit unmodeled fields. It compares the decoded prefix
 with the request. Each entry must have one nonempty text key and, where
 applicable, one text version or upload ID. For URL-encoded listings, the
-helper strictly decodes percent escapes and UTF-8 in keys, prefixes and next
-key markers. The result must match what the SDK will use. A malformed,
-ambiguous or mixed-scope page cannot authorize any deletion or abort. If the SDK fails to decode the next
-page, cleanup still processes the previously confirmed page and runs the
-independent final checks.
+helper strictly decodes percent escapes and UTF-8 in keys, prefixes and key
+markers. The result must match what the SDK will use. Echoed cursors must match
+the request. Only truncated pages may carry a nonempty next cursor. They must
+supply a continuation token for ordinary objects or an in-prefix key marker
+for versions and uploads. Tokens and IDs remain opaque. These checks apply
+to empty verification pages too. A malformed, ambiguous or mixed-scope page
+cannot authorize any deletion or abort. If the next page fails validation,
+cleanup still processes the previously confirmed page and runs the independent
+final checks.
 Cleanup still tries independent upload keys and reports the failed listing.
 Both individual and bulk deletion require a
 final check for objects and unfinished uploads on each endpoint.

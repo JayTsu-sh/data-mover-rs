@@ -54,6 +54,28 @@ def check_key(raw, actual, encoding):
         raise InvalidListing("key decoding mismatch")
 
 
+LISTING_MARKERS = {
+    ("Contents",): ("ContinuationToken",),
+    ("Versions", "DeleteMarkers"): ("KeyMarker", "VersionIdMarker"),
+    ("Uploads",): ("KeyMarker", "UploadIdMarker"),
+}
+CURSOR_FIELDS = {name for names in LISTING_MARKERS.values() for name in names}
+
+
+def check_cursor_xml(root, parsed, encoding):
+    # The SDK omits unmodeled fields. Validate both next and echoed markers
+    # on the wire. Only key markers are URL-encoded, all IDs are opaque.
+    for name in CURSOR_FIELDS:
+        for field in (name, "Next" + name):
+            value = scalar(root, field)
+            if value is None:
+                continue
+            if name == "KeyMarker":
+                check_key(value, parsed.get(field), encoding)
+            elif value != parsed.get(field):
+                raise InvalidListing("invalid pagination marker")
+
+
 def check_listing_xml(root, parsed, bucket):
     # The SDK drops unmodeled fields and can truncate mixed content to the
     # first text node. Validate structure before trusting decoded identifiers.
@@ -69,14 +91,10 @@ def check_listing_xml(root, parsed, bucket):
             raise InvalidListing("response scope mismatch")
         if field == "Prefix":
             check_key(echo, parsed[field], encoding)
-    marker = scalar(root, "NextKeyMarker")
-    if marker is not None:
-        check_key(marker, parsed.get("NextKeyMarker"), encoding)
+    check_cursor_xml(root, parsed, encoding)
     if scalar(root, "IsTruncated", required=True) not in ("true", "false"):
         raise InvalidListing
-    for field in ("KeyCount", "NextContinuationToken",
-                  "NextVersionIdMarker", "NextUploadIdMarker"):
-        scalar(root, field)
+    scalar(root, "KeyCount")
     for tag, field, identifier in (
         ("Contents", "Contents", None), ("Version", "Versions", "VersionId"),
         ("DeleteMarker", "DeleteMarkers", "VersionId"), ("Upload", "Uploads", "UploadId"),
@@ -139,10 +157,12 @@ def read_listing(listing, bucket, prefix, **options):
     if (page.get("Name", bucket) != bucket or page.get("Bucket", bucket) != bucket
             or page.get("Prefix", prefix) != prefix):
         raise InvalidListing("response scope mismatch")
+    if any(name in page and page[name] != options.get(name, "") for name in CURSOR_FIELDS):
+        raise InvalidListing("pagination marker echo mismatch")
     return page
 
 
-def checked_items(page, prefix, fields):
+def checked_page(page, prefix, fields):
     if type(page.get("IsTruncated")) is not bool or page.get("CommonPrefixes"):
         raise InvalidListing
     items = []
@@ -164,20 +184,29 @@ def checked_items(page, prefix, fields):
             items.append(record)
     if page.get("KeyCount", len(items)) != len(items):
         raise InvalidListing
-    return items
+    names = LISTING_MARKERS[fields]
+    markers = {}
+    for name in names:
+        value = page.get("Next" + name, "")
+        if not isinstance(value, str):
+            raise InvalidListing("invalid pagination marker")
+        if value:
+            markers[name] = value
+    if page["IsTruncated"] != bool(markers) or (markers and names[0] not in markers):
+        raise InvalidListing("inconsistent pagination")
+    if "KeyMarker" in markers and not markers["KeyMarker"].startswith(prefix):
+        raise InvalidListing("pagination key outside the requested scope")
+    return items, markers
 
 
-def cleanup_pages(listing, bucket, prefix, fields, marker_names):
+def cleanup_pages(listing, bucket, prefix, fields):
     page = read_listing(listing, bucket, prefix)
     seen = set()
     while True:
-        items = checked_items(page, prefix, fields)
-        if not page["IsTruncated"]:
+        items, markers = checked_page(page, prefix, fields)
+        if not markers:
             yield items
             return
-        markers = {name: page["Next" + name] for name in marker_names if page.get("Next" + name)}
-        if marker_names[0] not in markers or any(not isinstance(v, str) for v in markers.values()):
-            raise InvalidListing
         cursor = tuple(markers.items())
         if cursor in seen:
             raise InvalidListing("listing did not advance")
@@ -193,8 +222,7 @@ def cleanup_pages(listing, bucket, prefix, fields, marker_names):
 
 
 def abort_uploads(s3, bucket, prefix, failures):
-    for uploads in cleanup_pages(s3.list_multipart_uploads, bucket, prefix,
-                                 ("Uploads",), ("KeyMarker", "UploadIdMarker")):
+    for uploads in cleanup_pages(s3.list_multipart_uploads, bucket, prefix, ("Uploads",)):
         for upload in uploads:
             with cleanup_attempt(failures, "abort upload"):
                 s3.abort_multipart_upload(Bucket=bucket, **upload)
@@ -203,11 +231,11 @@ def abort_uploads(s3, bucket, prefix, failures):
 def delete_objects(s3, args, failures, versioned):
     if versioned:
         listing = s3.list_object_versions
-        fields, markers = ("Versions", "DeleteMarkers"), ("KeyMarker", "VersionIdMarker")
+        fields = ("Versions", "DeleteMarkers")
     else:
         listing = s3.list_objects_v2
-        fields, markers = ("Contents",), ("ContinuationToken",)
-    for objects in cleanup_pages(listing, args.bucket, args.prefix, fields, markers):
+        fields = ("Contents",)
+    for objects in cleanup_pages(listing, args.bucket, args.prefix, fields):
         if args.single_delete:
             for item in objects:
                 with cleanup_attempt(failures, "delete object"):
@@ -220,7 +248,8 @@ def delete_objects(s3, args, failures, versioned):
 
 
 def verify_empty(page, prefix, fields, label, failures):
-    if checked_items(page, prefix, fields) or page["IsTruncated"]:
+    items, markers = checked_page(page, prefix, fields)
+    if items or markers:
         failures[f"S3 test prefix still contains {label}"] += 1
 
 
