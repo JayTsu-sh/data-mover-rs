@@ -83,6 +83,9 @@ fn pruning_hints_do_not_change_the_selection_key() {
 #[test]
 fn selection_key_changes_only_for_affected_filter_rules() {
     for (include, exclude, version) in [
+        (Some("dir_date == '0000-01-01'"), None, 9),
+        (None, Some("dir_date != '0000-02-29'"), 9),
+        (Some("dir_date == '0001-01-01'"), None, 8),
         (Some("dir_date <= 20240301 or accessed < 7d"), None, 5),
         (Some("size > 0 and (name == pick or path == k)"), None, 6),
         (Some("path == k or accessed < 7d"), None, 5),

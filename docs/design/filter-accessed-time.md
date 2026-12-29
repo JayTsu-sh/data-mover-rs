@@ -222,7 +222,9 @@ changes are accepted rather than bridged:
   empty. Rust callers constructing timestamp literals must supply `changed`,
   using `None` when unobserved. Never write the observed change time back.
 - The traversal checkpoint format stays unchanged. Its DSL selection key uses
-  `data-mover DSL traversal filter v8` for include dates outside any OR,
+  `data-mover DSL traversal filter v9` for a year-zero `dir_date` literal in either
+  expression. Earlier versions dated January and February directories in that
+  year one day late. Other filters use v8 for include dates outside any OR,
   which now check ancestors even if the parent observation failed.
   Otherwise it uses v7 for excludes containing a negated path
   with a suffix after `**`. Earlier versions could prune eligible descendants.

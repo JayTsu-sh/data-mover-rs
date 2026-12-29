@@ -761,7 +761,14 @@ fn parse_compact_date_to_epoch(s: &str) -> Result<i64> {
 
 /// 将年月日时分秒转换为 Unix epoch seconds（UTC）
 /// 使用简化的日期算法（基于 Civil 日期到 Unix 天数的转换）
-fn date_to_epoch(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> i64 {
+const fn date_to_epoch(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+) -> i64 {
     // 调整月份：将 1-2 月视为前一年的 13-14 月，简化闰年计算
     let (y, m) = if month <= 2 {
         (year - 1, month + 9)
@@ -770,7 +777,10 @@ fn date_to_epoch(year: i64, month: i64, day: i64, hour: i64, minute: i64, second
     };
 
     // 从公元0年到给定日期的天数（Rata Die 算法变体）
-    let days = 365 * y + y / 4 - y / 100 + y / 400 + (m * 306 + 5) / 10 + (day - 1) - 719_468;
+    // January and February of year zero use y = -1. The Gregorian leap-day
+    // count needs floor division to agree with chrono's UTC date literals.
+    let leap_days = y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400);
+    let days = 365 * y + leap_days + (m * 306 + 5) / 10 + (day - 1) - 719_468;
 
     days * 86400 + hour * 3600 + minute * 60 + second
 }
@@ -4924,6 +4934,22 @@ mod tests {
     fn test_extract_date_in_middle() {
         let epoch = extract_date_from_dir_name("project_2024-03-01_final");
         assert_eq!(epoch, Some(date_to_epoch(2024, 3, 1, 0, 0, 0)));
+    }
+
+    #[test]
+    fn directory_dates_agree_with_the_utc_calendar_across_leap_centuries() {
+        for year in [0, 1, 4, 100, 400, 1600, 1900, 1969, 1970, 2000, 2100, 9999] {
+            for month in 1..=12 {
+                for day in 1..=31 {
+                    let Some(date) = NaiveDate::from_ymd_opt(year, month, day) else {
+                        continue;
+                    };
+                    let expected = date.and_time(NaiveTime::MIN).and_utc().timestamp();
+                    let name = format!("backup_{date}_final");
+                    assert_eq!(extract_date_from_dir_name(&name), Some(expected), "{name}");
+                }
+            }
+        }
     }
 
     #[test]

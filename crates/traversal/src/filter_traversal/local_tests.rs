@@ -262,6 +262,34 @@ async fn nested_and_preserves_the_path_constraint_when_an_or_branch_misses() -> 
 }
 
 #[tokio::test]
+async fn year_zero_dates_select_the_same_tree_across_checkpoints() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    for day in ["0000-02-28", "0000-02-29", "0000-03-01"] {
+        let dir = root.path().join(day);
+        std::fs::create_dir(&dir)?;
+        std::fs::write(dir.join("file"), b"test")?;
+    }
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        for include in [
+            "dir_date == '0000-02-29'",
+            "name == pick or dir_date == '0000-02-29T12:00:00'",
+            "dir_date > '0000-02-28' and dir_date < '0000-03-01'",
+        ] {
+            let make = || anchored_filters(order, 0, Some(include), None);
+            let full = scan(root.path(), make()).await?;
+            assert_completed(&full);
+            assert_eq!(full.paths, ["0000-02-29", "0000-02-29/file"], "{include}");
+            assert_ne!(full.saved, [] as [(Vec<String>, Checkpoint); 0]);
+            for (prefix, checkpoint) in full.saved {
+                let resumed = scan(root.path(), make().resume_from(checkpoint)).await?;
+                assert_resumed_paths(order, prefix, resumed, &full.paths);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn date_alternative_compares_ancestors_by_utc_day_before_the_epoch() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     for day in ["19691231", "19700101"] {
@@ -650,6 +678,9 @@ async fn directory_pruning_refuses_checkpoints_with_the_old_selection_key() -> i
     std::fs::create_dir(root.path().join("k"))?;
     let anchor = now_secs();
     for (include, exclude, version) in [
+        (Some("dir_date == '0000-01-01'"), None, 8),
+        (Some("name == pick or dir_date <= '0000-02-29'"), None, 5),
+        (None, Some("dir_date != '0000-03-01'"), 4),
         (Some("dir_date <= 20240301"), None, 4),
         (Some("dir_date <= 20240301 and modified < 7d"), None, 4),
         (Some("accessed < 7d and dir_date <= 20240301"), None, 6),
