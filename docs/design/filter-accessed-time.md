@@ -39,11 +39,24 @@ subexpressions of a round.
 
 For `dir_date` literals, YYMMDD (20YY), YYYYMMDD and dashed calendar dates must represent
 real days. The dashed form still permits unpadded months and days such as `2024-1-1`.
-Directory name extraction is unchanged.
+The existing timestamp form also compares equality and inequality by UTC day.
+For example, `1969-12-31T12:00:00` belongs to December 31. Directory name extraction
+is unchanged.
 
 An include OR can prune a subtree only if **both** branches rule out all descendants.
 With `path == k or accessed < 7d`, an old directory x is skipped but x/recent can still
-match. Two disjoint path predicates can still prune x.
+match. Two disjoint path predicates can still prune x. In
+`path == k or (accessed < 7d and path == j)`, a time mismatch on directory x must
+still allow the path predicate to rule out its descendants. Directory j can contain
+recent matches. Files and excludes retain their existing short-circuit behavior.
+
+Each `dir_date` leaf under an include OR checks the dated components of the parent
+path relative to the traversal root. A sibling can keep a subtree open without
+reactivating a date branch that already rejected an ancestor. For example,
+`dir_date <= 20240301 or accessed < 7d` selects only recent files beneath
+`20240501`, including beneath `20240501/20240101`. A dated file name is never
+treated as a directory. The adapter supplies the same relative path on resume.
+Direct `should_skip` callers that omit the path can only test the current entry.
 
 ## Missing values
 
@@ -161,15 +174,17 @@ changes are accepted rather than bridged:
 
 - Observation snapshot format rises to v12 (`TimestampMetadata.changed` is encoded). Older
   snapshots are refused by the decoder.
-- `filter_traversal` resume fingerprint rises to `data-mover DSL traversal filter v4` for any job
-  with a match or exclude expression. Checkpoints written under the previous evaluation semantics
-  (including v3 decisions that could prune a mixed OR subtree) are refused with `ResumeRefusal::Mismatch` and the
-  caller rescans from the start. Unfiltered traversals (both expressions absent) keep the v2 key so
-  they can still resume across the change.
+- Include expressions containing OR use `data-mover DSL traversal filter v5`.
+  This rejects v4 frontiers with earlier date-branch or nested pruning decisions.
+  A `dir_date` comparison using `==` or `!=` against a pre-epoch time other than
+  midnight also selects v5 in either direction, since v4 could compare the wrong day.
+  Other nonempty filters retain v4. OR in an exclude alone does not force v5. Both versions
+  refuse v3 checkpoints that could have pruned mixed OR subtrees. A mismatch returns
+  `ResumeRefusal::Mismatch` and requires a fresh scan. Unfiltered traversal retains v2.
 - A nonempty field dependency adds a four-byte mask in `TimestampField::ALL` order to the
   traversal checkpoint fingerprint. Older family-only checkpoints for these filters must be
   rescanned. In particular, a partial NFS observation may now change an exclusion decision.
-  Without timestamp dependencies this mask is omitted. A nonempty DSL expression still selects v4, even for a name-only filter.
+  Without timestamp dependencies this mask is omitted. The DSL version rule still applies.
 - `modified` / `accessed` do not advertise `==` / `!=`; a client that built a relative-day equality
   from the field list would have produced a filter that could never match.
 - A reference to `accessed` on a backend without atime is now a hard failure for new jobs and scans
@@ -253,6 +268,10 @@ changes are accepted rather than bridged:
   a checkpoint made under the other anchor. Mixed OR scans cover old directories with recent
   children in both predicate orders. Pure path controls assert the listed and pruned counts,
   including a disjoint fixed prefix before `**` and a suffix that can still match at depth.
+  Nested AND cases check both predicate orders. Date OR cases resume from each saved
+  checkpoint and check the selected files under rejected and nested dated directories.
+  Each session checks its own emitted count and balanced totals, including any replay.
+  Both orders also exercise pre-epoch directory timestamps with `==` and `!=`.
 - The v12 CIFS golden snapshot uses four distinct times to detect field reordering.
 ## Acceptance and resource costs
 
@@ -269,6 +288,9 @@ network calls. Recovery admission checks existing descriptor fields once per tra
 additional source requests or per-entry storage. CIFS keeps one extra `SystemTime` per temporary
 listing record. The read descriptor reuses timestamps from CREATE. Mixed OR can visit more
 directories when a non-path predicate can match a child of a skipped directory.
+Each evaluated include-OR date leaf scans at most the parent path length, with no
+per-directory cache or new checkpoint state. A directory AND inside an include OR
+may evaluate the right conjunct after a left mismatch to determine whether to descend.
 A v12 timestamp record uses one presence byte for `changed`, plus 16 bytes of
 nanoseconds and one precision byte when present. With all other fields unchanged, this adds
 1 or 18 bytes compared with v11. Within v12 the difference is 17 bytes. NFS moves ctime

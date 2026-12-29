@@ -1,4 +1,26 @@
-use super::{CompareOp, FilterASTNode, FilterCondition};
+use super::{CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterMode};
+
+impl FilterExpression {
+    /// v4 could lose a branch's pruning decision inside an include OR. In either
+    /// direction it also truncated pre-epoch date literals toward zero.
+    pub(crate) fn requires_v5(include: Option<&Self>, exclude: Option<&Self>) -> bool {
+        fn visit(node: &FilterASTNode, mode: FilterMode) -> bool {
+            match node {
+                FilterASTNode::Or(..) if mode == FilterMode::Include => true,
+                FilterASTNode::Or(left, right) | FilterASTNode::And(left, right) => {
+                    visit(left, mode) || visit(right, mode)
+                }
+                FilterASTNode::Condition(FilterCondition::DirDate {
+                    operator: CompareOp::Eq | CompareOp::Ne,
+                    epoch,
+                }) => *epoch < 0 && epoch % 86_400 != 0,
+                FilterASTNode::Condition(_) => false,
+            }
+        }
+        include.is_some_and(|expr| visit(&expr.root, FilterMode::Include))
+            || exclude.is_some_and(|expr| visit(&expr.root, FilterMode::Exclude))
+    }
+}
 
 /// Only positive path matches are inherited by every descendant of a matched directory.
 /// A negative path match can become false below it when `**` precedes another component.
@@ -44,6 +66,41 @@ mod tests {
             },
             None,
         )
+    }
+
+    #[test]
+    fn date_alternative_checks_only_dated_directories_in_the_relative_path() {
+        let include = "dir_date <= 20240301 or name == pick";
+        for file in ["20240501", "20240101/misc/20240501", "20240501/misc/pick"] {
+            assert!(!decision(include, None, file, "file", None).0, "{file}");
+        }
+        for file in ["20240501/misc/old", "20240101/20240501/old"] {
+            assert!(decision(include, None, file, "file", None).0, "{file}");
+        }
+        assert_eq!(
+            decision(include, None, "20240501/misc", "dir", None),
+            (true, true, true)
+        );
+        // An exclude still wins over the independent name match.
+        assert!(decision(include, Some("name == pick"), "20240501/pick", "file", None).0);
+    }
+
+    #[test]
+    fn pre_epoch_date_excludes_prune_the_correct_utc_day() {
+        for (op, blocked, allowed) in [
+            ("==", "19691231", "19700101"),
+            ("!=", "19700101", "19691231"),
+        ] {
+            let exclude = format!("dir_date {op} '1969-12-31T12:00:00'");
+            assert_eq!(
+                decision("type == dir", Some(&exclude), blocked, "dir", None),
+                (true, false, false)
+            );
+            assert_eq!(
+                decision("type == dir", Some(&exclude), allowed, "dir", None),
+                (false, true, true)
+            );
+        }
     }
 
     #[test]

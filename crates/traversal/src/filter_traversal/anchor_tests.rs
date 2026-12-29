@@ -52,18 +52,34 @@ fn selection_keys_normalize_spacing_but_preserve_traversal_expression_order() {
 }
 
 #[test]
-fn mixed_or_rejects_the_version_three_selection_key() {
-    let text = "path == k or accessed < 7d";
-    let filter = DslTraversalFilter::parse(Some(text), None).assert_value("filter");
-    let expr = parse_filter_expression(text).assert_value("filter");
-    let mut old = blake3::Hasher::new_derive_key("data-mover DSL traversal filter v3");
-    old.update(format!("{:?}", Some(&expr)).as_bytes());
-    old.update(&[0]);
-    old.update(b"None");
-    assert_ne!(filter.selection_key(), old.finalize().as_bytes());
+fn selection_key_changes_only_for_affected_filter_rules() {
+    for (include, exclude, version) in [
+        (Some("dir_date <= 20240301 or accessed < 7d"), None, 5),
+        (Some("size > 0 and (name == pick or path == k)"), None, 5),
+        (Some("path == k or accessed < 7d"), None, 5),
+        (Some("dir_date == '1969-12-31T12:00:00'"), None, 5),
+        (None, Some("dir_date != '1969-12-31T12:00:00'"), 5),
+        (Some("dir_date == 19691231"), None, 4),
+        (Some("dir_date < '1969-12-31T12:00:00'"), None, 4),
+        (Some("path == k and accessed < 7d"), None, 4),
+        (None, Some("name == pick or path == k"), 4),
+    ] {
+        let filter = DslTraversalFilter::parse(include, exclude).assert_value("filter");
+        let parse = |text| parse_filter_expression(text).assert_value("filter");
+        let mut expected =
+            blake3::Hasher::new_derive_key(&format!("data-mover DSL traversal filter v{version}"));
+        expected.update(format!("{:?}", include.map(parse)).as_bytes());
+        expected.update(&[0]);
+        expected.update(format!("{:?}", exclude.map(parse)).as_bytes());
+        assert_eq!(
+            filter.selection_key(),
+            expected.finalize().as_bytes(),
+            "{include:?} {exclude:?}"
+        );
+    }
 }
 
-/// 无过滤遍历沿用 v2 指纹：v4 只改变带表达式的求值语义，不能让可续传的无过滤任务重扫。
+/// 无过滤遍历沿用 v2 指纹，避免无关任务从头重扫。
 #[test]
 fn an_unfiltered_traversal_keeps_the_version_two_selection_key() {
     let unfiltered = DslTraversalFilter::parse(None, None).assert_value("filter");

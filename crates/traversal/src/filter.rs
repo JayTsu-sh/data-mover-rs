@@ -238,6 +238,8 @@ pub fn get_filter_field_definitions() -> Vec<FilterFieldDef> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FilterMode {
     Include,
+    /// A sibling may keep this subtree open even when this branch rules it out.
+    IncludeOrBranch,
     Exclude,
 }
 
@@ -1055,13 +1057,18 @@ impl FilterExpression {
                 MatchResult::MisMatch(MisMatchAddon::Other)
             }
             FilterASTNode::Condition(condition) => {
-                Self::evaluate_condition(condition, input, now_epoch)
+                Self::evaluate_condition(condition, input, now_epoch, mode)
             }
             FilterASTNode::And(left, right) => {
                 let left_result = Self::evaluate_recursive(left, input, now_epoch, mode);
 
-                // 短路求值：左侧 MisMatch 时直接返回
-                if let MatchResult::MisMatch(_) = &left_result {
+                // In an include OR, the right conjunct may still rule out all descendants
+                // even when the left only rejects the current directory.
+                if let MatchResult::MisMatch(reason) = &left_result
+                    && (mode != FilterMode::IncludeOrBranch
+                        || input.file_type != Some("dir")
+                        || *reason == MisMatchAddon::FullPathNotMatch)
+                {
                     trace!(
                         "\n[FilterExpression::evaluate_recursive] and short-circuit: left={:?} => {:?}",
                         left, left_result
@@ -1083,6 +1090,12 @@ impl FilterExpression {
                 left_result & right_result
             }
             FilterASTNode::Or(left, right) => {
+                let mode = match mode {
+                    FilterMode::Exclude => FilterMode::Exclude,
+                    FilterMode::Include | FilterMode::IncludeOrBranch => {
+                        FilterMode::IncludeOrBranch
+                    }
+                };
                 let left_result = Self::evaluate_recursive(left, input, now_epoch, mode);
 
                 // 短路求值：左侧 Match 时直接返回
@@ -1124,6 +1137,7 @@ impl FilterExpression {
         condition: &FilterCondition,
         input: &FilterInput<'_>,
         now_epoch: i64,
+        mode: FilterMode,
     ) -> MatchResult {
         let FilterInput {
             file_name,
@@ -1220,7 +1234,7 @@ impl FilterExpression {
                 })
             }
             FilterCondition::DirDate { operator, epoch } => {
-                Self::evaluate_dir_date(*operator, *epoch, file_name, file_type)
+                Self::evaluate_dir_date(*operator, *epoch, input, mode)
             }
         }
     }
@@ -1248,41 +1262,50 @@ impl FilterExpression {
                     CompareOp::Eq | CompareOp::Ne => false,
                 })
             }
-            TimeValue::AbsoluteEpoch(timestamp) => MatchResult::from_bool(match operator {
-                CompareOp::Eq => file_epoch.div_euclid(86_400) == timestamp.div_euclid(86_400),
-                CompareOp::Ne => file_epoch.div_euclid(86_400) != timestamp.div_euclid(86_400),
-                CompareOp::Lt => file_epoch < *timestamp,
-                CompareOp::Gt => file_epoch > *timestamp,
-                CompareOp::Le => file_epoch <= *timestamp,
-                CompareOp::Ge => file_epoch >= *timestamp,
-            }),
+            TimeValue::AbsoluteEpoch(timestamp) => MatchResult::from_bool(
+                Self::matches_absolute_time(operator, file_epoch, *timestamp),
+            ),
         })
+    }
+
+    fn matches_absolute_time(operator: CompareOp, actual: i64, target: i64) -> bool {
+        match operator {
+            CompareOp::Eq => actual.div_euclid(86_400) == target.div_euclid(86_400),
+            CompareOp::Ne => actual.div_euclid(86_400) != target.div_euclid(86_400),
+            CompareOp::Lt => actual < target,
+            CompareOp::Gt => actual > target,
+            CompareOp::Le => actual <= target,
+            CompareOp::Ge => actual >= target,
+        }
     }
 
     fn evaluate_dir_date(
         operator: CompareOp,
         epoch: i64,
-        file_name: Option<&str>,
-        file_type: Option<&str>,
+        input: &FilterInput<'_>,
+        mode: FilterMode,
     ) -> MatchResult {
-        if file_type != Some("dir") {
+        let matches = |day| Self::matches_absolute_time(operator, day, epoch);
+        // A sibling can admit a directory that this date predicate would have pruned.
+        // Reconstruct this leaf's decision from the root-relative path, also on resume.
+        if mode == FilterMode::IncludeOrBranch
+            && let Some((parent, _)) = input
+                .file_path
+                .and_then(|p| p.trim_end_matches('/').rsplit_once('/'))
+            && !parent
+                .split('/')
+                .filter_map(extract_date_from_dir_name)
+                .all(matches)
+        {
+            return MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch);
+        }
+        if input.file_type != Some("dir") {
             return MatchResult::Match(MatchAddon::NonPath);
         }
-        let Some(dir_epoch) = file_name.and_then(extract_date_from_dir_name) else {
-            return MatchResult::Match(MatchAddon::NonPath);
-        };
-        let matches = match operator {
-            CompareOp::Eq => dir_epoch / 86_400 == epoch / 86_400,
-            CompareOp::Ne => dir_epoch / 86_400 != epoch / 86_400,
-            CompareOp::Lt => dir_epoch < epoch,
-            CompareOp::Gt => dir_epoch > epoch,
-            CompareOp::Le => dir_epoch <= epoch,
-            CompareOp::Ge => dir_epoch >= epoch,
-        };
-        if matches {
-            MatchResult::Match(MatchAddon::Path)
-        } else {
-            MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch)
+        match input.file_name.and_then(extract_date_from_dir_name) {
+            None => MatchResult::Match(MatchAddon::NonPath),
+            Some(day) if matches(day) => MatchResult::Match(MatchAddon::Path),
+            Some(_) => MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch),
         }
     }
 

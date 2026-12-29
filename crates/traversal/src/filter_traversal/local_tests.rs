@@ -14,7 +14,7 @@ use crate::model::{
 use crate::storage::backends::local::test_traversal_storage;
 use crate::time_util::now_secs;
 use crate::traversal::{
-    Checkpoint, Resumable, ResumeRefusal, StorageTraversalSource, TraversalCandidate,
+    Checkpoint, Resumable, ResumeRefusal, ScanTotals, StorageTraversalSource, TraversalCandidate,
     TraversalDecision, TraversalFilter, TraversalItem, TraversalOrder, TraversalOutcome,
     TraversalRequest, TraversalSource, TraversalTerminalFailure,
 };
@@ -66,12 +66,13 @@ fn request(order: TraversalOrder, include: &str, exclude: Option<&str>) -> Trave
         ))
 }
 
-fn assert_completed(scan: &Scan) {
-    assert!(
-        matches!(scan.outcome, Ok(TraversalOutcome::Completed(_))),
-        "{:?}",
-        scan.outcome
-    );
+fn assert_completed(scan: &Scan) -> ScanTotals {
+    let Ok(TraversalOutcome::Completed(done)) = scan.outcome else {
+        panic!("unexpected outcome: {:?}", scan.outcome);
+    };
+    assert!(done.totals.is_balanced());
+    assert_eq!(done.totals.emitted, scan.paths.len() as u64);
+    done.totals
 }
 
 #[tokio::test]
@@ -152,20 +153,154 @@ async fn path_or_prunes_disjoint_prefixes_but_keeps_possible_globstar_matches() 
             "path == 'j/**' or path == k",
         ] {
             let result = scan(root.path(), request(order, include, None)).await?;
-            let Ok(TraversalOutcome::Completed(done)) = result.outcome else {
-                panic!("unexpected outcome: {:?}", result.outcome);
-            };
+            let totals = assert_completed(&result);
             assert_eq!(result.paths, Vec::<String>::new(), "{order:?}: {include}");
             assert_eq!(
-                (done.totals.listed, done.totals.pruned_dirs),
+                (totals.listed, totals.pruned_dirs),
                 (1, 1),
                 "{order:?}: {include}"
             );
         }
         let include = "path == k or path == '**/recent'";
         let result = scan(root.path(), request(order, include, None)).await?;
-        assert_completed(&result);
+        let totals = assert_completed(&result);
+        assert_eq!((totals.listed, totals.pruned_dirs), (3, 0));
         assert_eq!(result.paths, ["x/y/recent"], "{order:?}: {include}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_and_preserves_the_path_constraint_when_an_or_branch_misses() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    for name in ["j", "k", "x"] {
+        let dir = root.path().join(name);
+        std::fs::create_dir(&dir)?;
+        std::fs::write(dir.join("recent"), b"recent")?;
+    }
+    let now = now_secs();
+    let old = FileTime::from_unix_time(now - 30 * 86_400, 0);
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        for include in [
+            "path == k or (accessed < 7d and path == j)",
+            "path == k or (path == j and accessed < 7d)",
+            "(accessed < 7d and path == j) or path == k",
+            "path == k or (path == '**/recent' and path == j)",
+            "path == k or (path == j and path == '**/recent')",
+        ] {
+            // j must be hidden but scanned. x must be pruned, even with a recent child.
+            for dir in ["j", "x"] {
+                set_file_atime(root.path().join(dir), old)?;
+            }
+            let result = scan(root.path(), anchored_request(order, now, include)).await?;
+            let totals = assert_completed(&result);
+            assert_eq!(
+                result.paths,
+                ["j/recent", "k", "k/recent"],
+                "{order:?}: {include}"
+            );
+            assert_eq!(
+                (totals.listed, totals.pruned_dirs),
+                (5, 1),
+                "{order:?}: {include}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn date_alternative_compares_ancestors_by_utc_day_before_the_epoch() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    for day in ["19691231", "19700101"] {
+        let dir = root.path().join(day);
+        std::fs::create_dir(&dir)?;
+        for name in ["old", "pick"] {
+            std::fs::write(dir.join(name), b"payload")?;
+        }
+    }
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        for (op, expected) in [
+            (
+                "==",
+                ["19691231", "19691231/old", "19691231/pick", "19700101/pick"],
+            ),
+            (
+                "!=",
+                ["19691231/pick", "19700101", "19700101/old", "19700101/pick"],
+            ),
+        ] {
+            let include = format!("dir_date {op} '1969-12-31T12:00:00' or name == pick");
+            let result = scan(root.path(), request(order, &include, None)).await?;
+            assert_completed(&result);
+            assert_eq!(result.paths, expected, "{order:?}: {include}");
+        }
+    }
+    Ok(())
+}
+
+// Reading a directory may refresh its atime. Keep the same tree and clock on every resume.
+fn make_date_tree(root: &Path, now: i64) -> io::Result<impl Fn() -> io::Result<()>> {
+    let rejected = root.join("20240501");
+    let nested = rejected.join("20240101");
+    std::fs::create_dir_all(&nested)?;
+    let old = FileTime::from_unix_time(now - 30 * 86_400, 0);
+    for dir in [&rejected, &nested] {
+        std::fs::write(dir.join("old"), b"old")?;
+        set_file_atime(dir.join("old"), old)?;
+        std::fs::write(dir.join("pick"), b"recent")?;
+    }
+    Ok(move || {
+        set_file_atime(&rejected, old)?;
+        set_file_atime(&nested, old)
+    })
+}
+
+#[tokio::test]
+async fn date_branch_stays_rejected_below_a_skipped_directory_even_on_resume() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let now = now_secs();
+    let reset = make_date_tree(root.path(), now)?;
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        for include in [
+            "dir_date <= 20240301 or accessed < 7d",
+            "accessed < 7d or dir_date <= 20240301",
+            "dir_date <= 20240301 or name == pick",
+            "name == pick or dir_date <= 20240301",
+        ] {
+            let make = || anchored_request(order, now, include);
+            reset()?;
+            let full = scan(root.path(), make()).await?;
+            let totals = assert_completed(&full);
+            assert_eq!(
+                (
+                    totals.listed,
+                    totals.emitted,
+                    totals.filtered,
+                    totals.pruned_dirs
+                ),
+                (6, 2, 4, 0)
+            );
+            assert_eq!(
+                full.paths,
+                ["20240501/20240101/pick", "20240501/pick"],
+                "{order:?}: {include}"
+            );
+            assert!(
+                full.saved
+                    .iter()
+                    .any(|(seen, _)| seen.len() < full.paths.len())
+            );
+            for (mut delivered, checkpoint) in full.saved {
+                reset()?;
+                let resumed = scan(root.path(), make().resume_from(checkpoint)).await?;
+                assert_completed(&resumed);
+                delivered.extend(resumed.paths);
+                delivered.sort();
+                delivered.dedup();
+                assert_eq!(delivered, full.paths, "{order:?}: {include}");
+            }
+        }
     }
     Ok(())
 }
