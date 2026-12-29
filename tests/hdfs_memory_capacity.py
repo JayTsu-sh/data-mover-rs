@@ -6,7 +6,6 @@ import http.client
 import json
 import os
 import re
-import socket
 import ssl
 import subprocess
 import sys
@@ -16,7 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
-from hdfs_lab_config import addresses, client_settings, ha_rpc_endpoints
+from hdfs_lab_config import addresses, client_settings, eager_rpc_resolution, ha_rpc_endpoints, rpc_addresses
 from hdfs_memory_budget import (
     BASELINE_LARGE_BYTES,
     BASELINE_SETTINGS,
@@ -113,15 +112,21 @@ def check_cluster(read, target, settings, *, via_gateway=False):
     if not rpc.hostname or not rpc.port:
         raise ValueError("missing NameNode RPC address or port")
     reported = addresses(rpc.hostname)
+    eager = target.port is None and eager_rpc_resolution(settings, target.hostname)
+    matched = False
     for host, port in configured_rpc_endpoints(target, settings):
-        if port != rpc.port:
+        if not eager and port != rpc.port:
             continue
-        try:
-            if reported & addresses(host):
+        resolved = rpc_addresses(host, eager=eager)
+        if eager:
+            # Native IP-only expansion retains IPv4 addresses only.
+            resolved = {ip for ip in resolved if ":" not in ip}
+        if port == rpc.port and reported & resolved:
+            if not eager:
                 return
-        except socket.gaierror:
-            # A standby's DNS failure cannot rule out a match on another member.
-            continue
+            matched = True
+    if matched:
+        return
     raise ValueError("NameNode capacity endpoint does not match a configured HDFS RPC address")
 
 

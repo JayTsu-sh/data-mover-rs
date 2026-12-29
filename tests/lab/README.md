@@ -386,8 +386,11 @@ core/hdfs settings override YARN and MapReduce defaults per key. IP-only
 resolution remains supported. Fixed-IP VM recovery does not open an HDFS client.
 A name resolving to any other address blocks the run, even when the other member
 is correct. Health checks, storage entry and cleanup each require at least
-one member to pass both RPC and canonical Kerberos name checks. The other
-member may be unresolved. A direct RPC
+one member to pass both RPC and canonical Kerberos name checks. With lazy
+resolution the other RPC host may be unresolved. With IP-only pre-resolution
+(`resolve-needed=true`, `useFQDN=false`), every configured RPC host must
+resolve before the client can try any peer. The HTTPS capacity check applies
+the same requirement even after matching the active node. A direct RPC
 connection requires the first NameNode. Both DataNode names remain mandatory.
 Before a controlled switch the controller requires both NameNodes to pass.
 The controller can still restart and restore the verified VMs by fixed IP if DNS

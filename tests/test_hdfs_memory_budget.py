@@ -190,7 +190,7 @@ class HdfsMemoryBudgetTests(_TraceFixture):
             return {host}
 
         target = urlsplit("hdfs://ci@ha/tmp/run")
-        with tempfile.TemporaryDirectory() as directory, patch("hdfs_memory_capacity.addresses", side_effect=resolve):
+        with tempfile.TemporaryDirectory() as directory, patch("hdfs_lab_config.addresses", side_effect=resolve):
             site = Path(directory, "hdfs-site.xml")
             site.write_text(
                 "<configuration><property><name>dfs.ha.namenodes.ha</name><value>nn1,nn2</value></property>"
@@ -199,6 +199,13 @@ class HdfsMemoryBudgetTests(_TraceFixture):
                 "</configuration>"
             )
             check_cluster(read, target, client_settings(directory))
+            settings = client_settings(directory)
+            settings["dfs.client.failover.resolve-needed.ha"] = "true"
+            settings["dfs.client.failover.resolver.useFQDN.ha"] = "false"
+            for order in ("nn1,nn2", "nn2,nn1"):
+                settings["dfs.ha.namenodes.ha"] = order
+                with self.subTest(order=order), self.assertRaisesRegex(ValueError, "resolve"):
+                    check_cluster(read, target, settings)
             site.write_text(site.read_text().replace("10.131.9.33", "192.0.2.33"))
             with self.assertRaisesRegex(ValueError, "RPC address"):
                 check_cluster(read, target, client_settings(directory))

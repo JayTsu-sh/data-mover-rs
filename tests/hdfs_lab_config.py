@@ -71,10 +71,24 @@ def _native_defaults(directory):
     return settings
 
 
+def eager_rpc_resolution(settings, service):
+    return settings.get(RESOLVE_NEEDED + service, "false").lower() == "true"
+
+
+def rpc_addresses(host, *, eager):
+    try:
+        return addresses(host)
+    except socket.gaierror as error:
+        # hdfs-native resolves every RPC URL before it tries any peer in eager mode.
+        if eager:
+            raise ValueError(f"cannot resolve HA RPC host {host}") from error
+        return set()
+
+
 def ha_rpc_endpoints(settings, service):
     # With both flags enabled hdfs-native replaces each IP with its PTR name.
     # Checking the original address cannot establish where that name connects.
-    if (settings.get(RESOLVE_NEEDED + service, "false").lower() == "true"
+    if (eager_rpc_resolution(settings, service)
             and settings.get(USE_FQDN + service, "true").lower() == "true"):
         raise ValueError(f"cannot verify HA RPC targets with {RESOLVE_NEEDED}{service} and useFQDN enabled")
     # hdfs-native uses each comma-separated ID verbatim in the RPC property key.

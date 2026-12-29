@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
-from hdfs_lab_config import addresses, client_settings, ha_rpc_endpoints
+from hdfs_lab_config import addresses, client_settings, eager_rpc_resolution, ha_rpc_endpoints, rpc_addresses
 
 NODES = (
     ("nn1", "10.131.9.30", "301", "hdfs-namenode"),
@@ -16,7 +16,7 @@ NODES = (
 )
 
 
-def validate_rpc_hosts(endpoints, *, restore_only):
+def validate_rpc_hosts(endpoints, *, restore_only, eager):
     confirmed = set()
     for member, ip, _, name in NODES:
         host, _ = endpoints[member]
@@ -25,10 +25,8 @@ def validate_rpc_hosts(endpoints, *, restore_only):
         if restore_only:
             # Service recovery connects to the pinned VM IPs and never opens a storage client.
             continue
-        try:
-            resolved = {ip} if host == ip else addresses(host)
-        except socket.gaierror:
-            # An unavailable standby must not mask a usable peer.
+        resolved = {ip} if host == ip else rpc_addresses(host, eager=eager)
+        if not resolved and not eager:
             continue
         if resolved != {ip}:
             raise ValueError(f"HA RPC host for {member} must resolve only to {ip}")
@@ -82,7 +80,8 @@ def validate_ha_config(env, location, directory, *, restore_only=False, switchin
     endpoints = ha_rpc_endpoints(props, "hdfs-ha")
     if set(endpoints) != {"nn1", "nn2"}:
         raise ValueError("unexpected dedicated HA node list")
-    members = validate_rpc_hosts(endpoints, restore_only=restore_only)
+    members = validate_rpc_hosts(endpoints, restore_only=restore_only,
+                                 eager=eager_rpc_resolution(props, "hdfs-ha"))
     if not restore_only:
         check_canonical_names(members, switching=switching)
 

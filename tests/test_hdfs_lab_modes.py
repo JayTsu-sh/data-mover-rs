@@ -287,6 +287,32 @@ socket.getaddrinfo = resolve
                 self.launch("tests/lab/cleanup-run.sh", self.run_id, "--hdfs-only", success=valid, **env)
                 self.assertEqual((self.home / "deleted").exists(), valid)
 
+    def test_eager_ip_resolution_requires_all_rpc_hosts_before_storage(self):
+        site = self.home / "hdfs-site.xml"
+        xml = site.read_text()
+        eager = ("<configuration><property><name>dfs.client.failover.resolve-needed.hdfs-ha</name>"
+                 "<value>true</value></property><property>"
+                 "<name>dfs.client.failover.resolver.useFQDN.hdfs-ha</name>"
+                 "<value>false</value></property></configuration>")
+        (self.home / "yarn-site.xml").write_text(eager)
+        env = dict(self.env, LAB_HDFS_LOCATION="hdfs://ci@hdfs-ha/")
+        for ip, short in (("10.131.9.30", "hdfs-namenode"), ("10.131.9.33", "hdfs-namenode2")):
+            site.write_text(xml.replace(ip, short))
+            for command in (["tests/lab/health-check.sh"], ["tests/lab/run-hdfs-smoke.sh", self.run_id],
+                            ["tests/lab/cleanup-run.sh", self.run_id, "--hdfs-only"]):
+                with self.subTest(short=short, command=command):
+                    result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, timeout=5)
+                    self.assertNotEqual(result.returncode, 0, result)
+                    self.assertIn("resolve", result.stderr)
+                    self.assertFalse((self.home / "deleted").exists())
+        # Explicitly disable eager resolution in hdfs-site. A usable peer suffices again.
+        override = ("<property><name>dfs.client.failover.resolve-needed.hdfs-ha</name>"
+                    "<value>false</value></property>")
+        site.write_text(site.read_text().replace("</configuration>", override + "</configuration>"))
+        self.launch("tests/lab/cleanup-run.sh", self.run_id, "--hdfs-only",
+                    LAB_HDFS_LOCATION=env["LAB_HDFS_LOCATION"])
+        self.assertTrue((self.home / "deleted").exists())
+
     def test_reverse_dns_rewrite_blocks_storage_and_switch_but_not_vm_recovery(self):
         prop = ("<property><name>dfs.client.failover.resolve-needed.hdfs-ha</name>"
                 "<value>TrUe</value></property>")
