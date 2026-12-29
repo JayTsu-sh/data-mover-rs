@@ -2,10 +2,12 @@
 import argparse
 import hashlib
 import os
+from collections import Counter
+from contextlib import contextmanager
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 
 def client(endpoint: str):
@@ -20,28 +22,83 @@ def client(endpoint: str):
     )
 
 
-def abort_uploads(s3, bucket, prefix):
-    key_marker = None
-    upload_id_marker = None
+@contextmanager
+def cleanup_attempt(failures, operation):
+    # Keep diagnostics bounded and omit service messages, which may contain credentials.
+    try:
+        yield
+    except (ClientError, BotoCoreError, OSError) as error:
+        failures[f"{operation} ({type(error).__name__})"] += 1
+
+
+def abort_uploads(s3, bucket, prefix, failures):
+    markers = {}
     while True:
-        kwargs = {"Bucket": bucket, "Prefix": prefix}
-        if key_marker:
-            kwargs["KeyMarker"] = key_marker
-        if upload_id_marker:
-            kwargs["UploadIdMarker"] = upload_id_marker
-        page = s3.list_multipart_uploads(**kwargs)
-        for upload in page.get("Uploads", []):
-            if not upload["Key"].startswith(prefix):
-                raise SystemExit("multipart listing returned a key outside the requested scope")
-            s3.abort_multipart_upload(
-                Bucket=bucket,
-                Key=upload["Key"],
-                UploadId=upload["UploadId"],
-            )
+        page = s3.list_multipart_uploads(Bucket=bucket, Prefix=prefix, **markers)
+        uploads = page.get("Uploads", [])
+        if any(not upload["Key"].startswith(prefix) for upload in uploads):
+            raise SystemExit("multipart listing returned a key outside the requested scope")
+        for upload in uploads:
+            with cleanup_attempt(failures, "abort upload"):
+                s3.abort_multipart_upload(Bucket=bucket, Key=upload["Key"], UploadId=upload["UploadId"])
         if not page.get("IsTruncated"):
-            break
-        key_marker = page.get("NextKeyMarker")
-        upload_id_marker = page.get("NextUploadIdMarker")
+            return
+        next_markers = {name: page["Next" + name] for name in ("KeyMarker", "UploadIdMarker")
+                        if page.get("Next" + name)}
+        if not next_markers or next_markers == markers:
+            failures["multipart listing did not advance"] += 1
+            return
+        markers = next_markers
+
+
+def delete_objects(s3, args, failures):
+    token = None
+    while True:
+        kwargs = {"Bucket": args.bucket, "Prefix": args.prefix}
+        if token:
+            kwargs["ContinuationToken"] = token
+        page = s3.list_objects_v2(**kwargs)
+        objects = [{"Key": item["Key"]} for item in page.get("Contents", [])]
+        if any(not item["Key"].startswith(args.prefix) for item in objects):
+            raise SystemExit("object listing returned a key outside the requested scope")
+        if args.single_delete:
+            for item in objects:
+                with cleanup_attempt(failures, "delete object"):
+                    s3.delete_object(Bucket=args.bucket, Key=item["Key"])
+        elif objects:
+            with cleanup_attempt(failures, "bulk delete"):
+                response = s3.delete_objects(Bucket=args.bucket, Delete={"Objects": objects})
+                if response.get("Errors"):
+                    failures["bulk deletion reported object errors"] += len(response["Errors"])
+        if not page.get("IsTruncated"):
+            return
+        if not page.get("NextContinuationToken") or page["NextContinuationToken"] == token:
+            failures["object listing did not advance"] += 1
+            return
+        token = page["NextContinuationToken"]
+
+
+def cleanup_prefix(s3, args):
+    failures = Counter()
+    prefixes = [args.prefix, *(args.prefix + key for key in args.upload_key)]
+    if args.command == "abort-multipart-prefix":
+        for prefix in prefixes:
+            with cleanup_attempt(failures, "list uploads"):
+                abort_uploads(s3, args.bucket, prefix, failures)
+    else:
+        with cleanup_attempt(failures, "list objects"):
+            delete_objects(s3, args, failures)
+        if args.single_delete or args.upload_key:
+            with cleanup_attempt(failures, "verify objects"):
+                if s3.list_objects_v2(Bucket=args.bucket, Prefix=args.prefix, MaxKeys=1).get("Contents"):
+                    failures["S3 test prefix still contains objects"] += 1
+            for prefix in prefixes:
+                with cleanup_attempt(failures, "verify uploads"):
+                    if s3.list_multipart_uploads(Bucket=args.bucket, Prefix=prefix, MaxUploads=1).get("Uploads"):
+                        failures["S3 test prefix still contains multipart uploads"] += 1
+    if failures:
+        details = ", ".join(f"{reason}: {count}" for reason, count in failures.items())
+        raise SystemExit(f"S3 cleanup failed: {details}")
 
 
 parser = argparse.ArgumentParser()
@@ -72,7 +129,6 @@ args = parser.parse_args()
 if args.command in ("delete-prefix", "abort-multipart-prefix"):
     if not args.prefix:
         parser.error("cleanup requires a nonempty prefix")
-    upload_prefixes = [args.prefix, *(args.prefix + key for key in args.upload_key)]
 s3 = client(args.endpoint)
 
 if args.command == "ensure-bucket":
@@ -103,34 +159,5 @@ elif args.command == "metadata":
     if value is None:
         raise SystemExit(1)
     print(value)
-elif args.command == "delete-prefix":
-    token = None
-    while True:
-        kwargs = {"Bucket": args.bucket, "Prefix": args.prefix}
-        if token:
-            kwargs["ContinuationToken"] = token
-        page = s3.list_objects_v2(**kwargs)
-        objects = [{"Key": item["Key"]} for item in page.get("Contents", [])]
-        if any(not item["Key"].startswith(args.prefix) for item in objects):
-            raise SystemExit("object listing returned a key outside the requested scope")
-        if args.single_delete:
-            for item in objects:
-                s3.delete_object(Bucket=args.bucket, Key=item["Key"])
-        elif objects:
-            response = s3.delete_objects(Bucket=args.bucket, Delete={"Objects": objects})
-            if response.get("Errors"):
-                raise SystemExit("bulk deletion reported object errors")
-        if not page.get("IsTruncated"):
-            break
-        token = page["NextContinuationToken"]
-    if args.single_delete or args.upload_key:
-        objects = s3.list_objects_v2(Bucket=args.bucket, Prefix=args.prefix, MaxKeys=1)
-        if objects.get("Contents"):
-            raise SystemExit("S3 test prefix still contains objects")
-        for prefix in upload_prefixes:
-            uploads = s3.list_multipart_uploads(Bucket=args.bucket, Prefix=prefix, MaxUploads=1)
-            if uploads.get("Uploads"):
-                raise SystemExit("S3 test prefix still contains multipart uploads")
 else:
-    for prefix in upload_prefixes:
-        abort_uploads(s3, args.bucket, prefix)
+    cleanup_prefix(s3, args)
