@@ -250,6 +250,10 @@ class ServiceError(Exception):
     pass
 
 
+class ParserError(Exception):
+    pass
+
+
 class MultipartCleanupTests(unittest.TestCase):
     prefix = f"ci/{RUN}/s3-architecture/"
     key = "copy-target/objects/published.bin"
@@ -267,7 +271,7 @@ class MultipartCleanupTests(unittest.TestCase):
     def run_helper(self, command, s3, *, single=True):
         helper = ROOT / "tests/lab/s3_helper.py"
         modules = {"boto3": Mock(), "botocore.config": Mock(), "botocore.exceptions": Mock()}
-        modules["botocore.parsers"] = Mock(ResponseParserError=ValueError)
+        modules["botocore.parsers"] = Mock(ResponseParserError=ParserError)
         modules["boto3"].client.return_value = s3
         modules["botocore.exceptions"].ClientError = ServiceError
         modules["botocore.exceptions"].BotoCoreError = OSError
@@ -299,6 +303,73 @@ class MultipartCleanupTests(unittest.TestCase):
                     self.run_helper("delete-prefix", s3)
                 s3.delete_object.assert_not_called()
                 self.assertEqual(s3.list_multipart_uploads.call_count, 2)
+
+    def test_cleanup_rejects_wrong_scope_on_initial_and_verification_pages(self):
+        for api, bucket_field in (("list_objects_v2", "Name"), ("list_object_versions", "Name"),
+                                  ("list_multipart_uploads", "Bucket")):
+            for mismatch in ({bucket_field: "other"}, {"Prefix": self.prefix + "elsewhere/"},
+                             {"Prefix": [self.prefix, "other/"]}):
+                for verify in (False, True):
+                    with self.subTest(api=api, mismatch=mismatch, verify=verify):
+                        s3 = self.service()
+                        if api == "list_object_versions":
+                            s3.get_bucket_versioning.return_value = {"Status": "Enabled"}
+                        uploads = api == "list_multipart_uploads"
+                        method = getattr(s3, api)
+                        bad = dict(self.empty, **mismatch)
+                        if uploads and verify and isinstance(bad.get("Prefix"), str):
+                            # A broad run-prefix echo does not confirm an exact-key query.
+                            bad["Prefix"] = self.prefix
+                        method.side_effect = [self.empty, bad] if verify else [bad, self.empty]
+                        command = "abort-multipart-prefix" if uploads and not verify else "delete-prefix"
+                        with self.assertRaisesRegex(SystemExit, "cleanup failed"):
+                            self.run_helper(command, s3)
+
+    def test_scope_is_checked_before_mutation_even_when_entry_key_matches(self):
+        s3 = self.service()
+        item = {"Key": self.prefix + self.key}
+        s3.list_objects_v2.side_effect = [
+            dict(self.empty, Name="other", Prefix=self.prefix, Contents=[item]), self.empty,
+        ]
+        with self.assertRaisesRegex(SystemExit, "cleanup failed"):
+            self.run_helper("delete-prefix", s3)
+        s3.delete_object.assert_not_called()
+
+    def test_bulk_cleanup_rechecks_objects_and_uploads_even_without_contract_keys(self):
+        for leftover in ("object", "upload", "none"):
+            with self.subTest(leftover=leftover):
+                s3 = self.service()
+                item = {"Key": self.prefix + "left.bin"}
+                page = dict(self.empty, Name="test", Prefix=self.prefix, Contents=[item])
+                s3.list_objects_v2.side_effect = [page, page if leftover == "object" else self.empty]
+                s3.delete_objects.return_value = {"ResponseMetadata": {"HTTPStatusCode": 200}}
+                if leftover == "upload":
+                    s3.list_multipart_uploads.return_value = dict(self.empty, Uploads=[dict(item, UploadId="late")])
+                if leftover == "none":
+                    self.run_helper("delete-prefix", s3, single=False)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "still contains"):
+                        self.run_helper("delete-prefix", s3, single=False)
+                self.assertEqual(s3.list_objects_v2.call_args.kwargs["MaxKeys"], 1)
+                s3.list_multipart_uploads.assert_called_once_with(Bucket="test", Prefix=self.prefix, MaxUploads=1)
+
+    def test_sdk_parse_errors_keep_confirmed_pages_and_independent_upload_keys(self):
+        confirmed = {"Key": self.prefix + "source", "UploadId": "earlier"}
+        hidden = {"Key": self.prefix + self.key, "UploadId": "hidden"}
+        first = dict(IsTruncated=True, Uploads=[confirmed], NextKeyMarker=confirmed["Key"],
+                     NextUploadIdMarker=confirmed["UploadId"])
+        for error in (ValueError("private timestamp"), ParserError("private XML")):
+            for previous in ([], [first]):
+                with self.subTest(error=type(error), earlier=bool(previous)):
+                    s3 = self.service()
+                    s3.list_multipart_uploads.side_effect = [
+                        *previous, error, dict(self.empty, Bucket="test", Prefix=hidden["Key"], Uploads=[hidden]),
+                    ]
+                    with self.assertRaisesRegex(SystemExit, "cleanup failed") as failure:
+                        self.run_helper("abort-multipart-prefix", s3)
+                    self.assertNotIn("private", str(failure.exception))
+                    self.assertEqual([c.kwargs["UploadId"] for c in s3.abort_multipart_upload.call_args_list],
+                                     ["earlier", "hidden"] if previous else ["hidden"])
 
     def test_unconfirmed_listing_never_proves_cleanup(self):
         for bad in ({}, {"ResponseMetadata": {"HTTPStatusCode": 200}}, {"IsTruncated": "false"},
@@ -348,6 +419,21 @@ class MultipartCleanupTests(unittest.TestCase):
                     else:
                         objects = [obj for c in s3.delete_objects.call_args_list for obj in c.kwargs["Delete"]["Objects"]]
                     self.assertCountEqual(objects, versions + [marker])
+
+    def test_bad_continuation_scope_keeps_the_confirmed_page_and_checks_other_prefixes(self):
+        s3 = self.service()
+        key = self.prefix + self.key
+        first = {"Key": key, "UploadId": "first"}
+        second = dict(first, UploadId="second")
+        s3.list_multipart_uploads.side_effect = [
+            dict(IsTruncated=True, Prefix=self.prefix, Uploads=[first], NextKeyMarker=key),
+            dict(self.empty, Prefix="ci/other/", Uploads=[second]),
+            dict(self.empty, Prefix=key),
+        ]
+        with self.assertRaisesRegex(SystemExit, "scope mismatch"):
+            self.run_helper("abort-multipart-prefix", s3)
+        s3.abort_multipart_upload.assert_called_once_with(Bucket="test", **first)
+        self.assertEqual(s3.list_multipart_uploads.call_args.kwargs["Prefix"], key)
 
     def test_version_delete_failure_and_concurrent_publish_are_reconciled_on_retry(self):
         s3 = self.service()
@@ -461,7 +547,7 @@ class MultipartCleanupTests(unittest.TestCase):
         s3 = self.service()
         s3.list_objects_v2.side_effect = [
             {"Contents": [{"Key": self.prefix + "first"}], "IsTruncated": True, "NextContinuationToken": "next"},
-            dict(self.empty, Contents=[{"Key": self.prefix + "second"}]),
+            dict(self.empty, Contents=[{"Key": self.prefix + "second"}]), self.empty,
         ]
         s3.delete_objects.side_effect = [{"Errors": [{"Code": "AccessDenied"}]}, {}]
         with self.assertRaisesRegex(SystemExit, "bulk deletion reported object errors"):

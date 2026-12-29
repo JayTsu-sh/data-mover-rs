@@ -595,7 +595,10 @@ socket.getaddrinfo = resolve
         fi
         """)
         self.script("python3", """
-        if [[ $1 == */s3_helper.py ]]; then exit 0; fi
+        if [[ $1 == */s3_helper.py ]]; then
+          echo "$2" >> "$HOME/s3-cleanup"
+          exit 0
+        fi
         exec /usr/bin/python3 "$@"
         """)
         env = dict(self.env, LAB_S3_ACCESS_KEY="id", LAB_S3_SECRET_KEY="secret")
@@ -605,12 +608,16 @@ socket.getaddrinfo = resolve
             for host, valid in (("10.131.9.30:9000", True), ("hdfs-ha", True), ("192.0.2.30:9000", False)):
                 with self.subTest(runner=runner, host=host):
                     calls.write_text("")
+                    cleanup = self.home / "s3-cleanup"
+                    cleanup.write_text("")
                     result = subprocess.run(
                         ["tests/lab/" + runner, self.run_id], cwd=ROOT, timeout=5,
                         env=dict(env, LAB_HDFS_LOCATION=f"hdfs://ci@{host}/"), text=True, capture_output=True,
                     )
                     self.assertEqual(result.returncode == 0, valid, result)
                     invoked = calls.read_text().splitlines()
+                    expected = ["abort-multipart-prefix", "delete-prefix"] if valid and "s3" in runner else []
+                    self.assertEqual(cleanup.read_text().splitlines(), expected)
                     self.assertEqual(len(invoked), 2 if valid else 0)
                     if valid:
                         self.assertEqual(invoked[-1], "nightly_lab_cleanup_confined_run_root")

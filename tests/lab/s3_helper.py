@@ -69,6 +69,20 @@ def cleanup_attempt(failures, operation):
         failures[f"{operation} ({type(error).__name__})"] += 1
 
 
+def read_listing(listing, bucket, prefix, **options):
+    try:
+        page = listing(Bucket=bucket, Prefix=prefix, **options)
+    except (ValueError, OverflowError) as error:
+        # Botocore can fail on numbers and timestamps before its after-call hook.
+        raise InvalidListing("invalid response field") from error
+    # Some compatible endpoints omit echoes (notably Prefix for empty MPU
+    # listings). Any echoes supplied must match this request, even on empty pages.
+    if (page.get("Name", bucket) != bucket or page.get("Bucket", bucket) != bucket
+            or page.get("Prefix", prefix) != prefix):
+        raise InvalidListing("response scope mismatch")
+    return page
+
+
 def checked_items(page, prefix, fields):
     if type(page.get("IsTruncated")) is not bool or page.get("CommonPrefixes"):
         raise InvalidListing
@@ -95,7 +109,7 @@ def checked_items(page, prefix, fields):
 
 
 def cleanup_pages(listing, bucket, prefix, fields, marker_names):
-    page = listing(Bucket=bucket, Prefix=prefix)
+    page = read_listing(listing, bucket, prefix)
     seen = set()
     while True:
         items = checked_items(page, prefix, fields)
@@ -112,7 +126,7 @@ def cleanup_pages(listing, bucket, prefix, fields, marker_names):
         # A version or upload marker may stop resolving once it is deleted.
         # Fetch one page ahead, keeping the confirmed page on partial failure.
         try:
-            page = listing(Bucket=bucket, Prefix=prefix, **markers)
+            page = read_listing(listing, bucket, prefix, **markers)
         except SERVICE_ERRORS + (InvalidListing,):
             yield items
             raise
@@ -169,16 +183,15 @@ def cleanup_prefix(s3, args):
             delete_objects(s3, args, failures, versioned)
         if versioned:
             with cleanup_attempt(failures, "verify versions"):
-                page = s3.list_object_versions(Bucket=args.bucket, Prefix=args.prefix, MaxKeys=1)
+                page = read_listing(s3.list_object_versions, args.bucket, args.prefix, MaxKeys=1)
                 verify_empty(page, args.prefix, ("Versions", "DeleteMarkers"), "versions or markers", failures)
-        if args.single_delete or args.upload_key:
-            with cleanup_attempt(failures, "verify objects"):
-                page = s3.list_objects_v2(Bucket=args.bucket, Prefix=args.prefix, MaxKeys=1)
-                verify_empty(page, args.prefix, ("Contents",), "objects", failures)
-            for prefix in prefixes:
-                with cleanup_attempt(failures, "verify uploads"):
-                    page = s3.list_multipart_uploads(Bucket=args.bucket, Prefix=prefix, MaxUploads=1)
-                    verify_empty(page, prefix, ("Uploads",), "multipart uploads", failures)
+        with cleanup_attempt(failures, "verify objects"):
+            page = read_listing(s3.list_objects_v2, args.bucket, args.prefix, MaxKeys=1)
+            verify_empty(page, args.prefix, ("Contents",), "objects", failures)
+        for prefix in prefixes:
+            with cleanup_attempt(failures, "verify uploads"):
+                page = read_listing(s3.list_multipart_uploads, args.bucket, prefix, MaxUploads=1)
+                verify_empty(page, prefix, ("Uploads",), "multipart uploads", failures)
     if failures:
         details = ", ".join(f"{reason}: {count}" for reason, count in failures.items())
         raise SystemExit(f"S3 cleanup failed: {details}")

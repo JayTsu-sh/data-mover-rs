@@ -1056,9 +1056,12 @@ it also needs permission to list and delete specific versions. It deletes versio
 (including the null version) and delete markers by ID, then checks the history again.
 The helper reads the next page before deleting a pagination marker. Unknown bucket
 status, malformed listings and truncated final checks fail cleanup.
-Both scripts delete objects individually and recheck objects and uploads before passing.
-In addition to listing
-the run prefix, they query the exact keys of the publish, restart, native copy and applicable
+Any bucket or prefix echoed by the service must match the request on every page,
+including empty pages. A failed listing leaves cleanup failed while independent
+upload keys are still attempted. Both individual and bulk deletion require a
+final check for objects and unfinished uploads on each endpoint.
+In addition to listing the run prefix, both contract scripts query the exact
+keys of the publish, restart, native copy and applicable
 DXN rename operations for servers that only list multipart uploads by full key.
 If the standard S3 contract is interrupted before its exit trap runs, the workflow
 finalizer also aborts and rechecks those three exact upload keys on the source
