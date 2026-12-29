@@ -2,12 +2,14 @@
 import argparse
 import hashlib
 import os
+import xml.etree.ElementTree as ET
 from collections import Counter
 from contextlib import contextmanager
 
 import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
+from botocore.parsers import ResponseParserError
 
 
 def client(endpoint: str):
@@ -22,63 +24,135 @@ def client(endpoint: str):
     )
 
 
+class InvalidListing(Exception):
+    pass
+
+
+SERVICE_ERRORS = (ClientError, BotoCoreError, OSError, ET.ParseError, ResponseParserError)
+
+
+def check_cleanup_response(model, http_response, **kwargs):
+    # Botocore can return only ResponseMetadata for a 200 HTML/empty body,
+    # and decodes unexpected boolean text as False. An absent versioning
+    # Status is meaningful only inside a real VersioningConfiguration.
+    root_name = {
+        "GetBucketVersioning": "VersioningConfiguration",
+        "ListMultipartUploads": "ListMultipartUploadsResult",
+        "ListObjectsV2": "ListBucketResult",
+        "ListObjectVersions": "ListVersionsResult",
+    }.get(model.name)
+    if not root_name or http_response.status_code >= 300:
+        return
+    if http_response.status_code != 200:
+        raise InvalidListing
+    root = ET.fromstring(http_response.content)
+    if root.tag.split("}")[-1] != root_name:
+        raise InvalidListing
+    if model.name == "GetBucketVersioning":
+        statuses = root.findall("{*}Status")
+        if len(statuses) > 1 or any(s.text not in ("Enabled", "Suspended") for s in statuses):
+            raise InvalidListing
+    else:
+        flags = root.findall("{*}IsTruncated")
+        if len(flags) != 1 or flags[0].text not in ("true", "false"):
+            raise InvalidListing
+
+
 @contextmanager
 def cleanup_attempt(failures, operation):
     # Keep diagnostics bounded and omit service messages, which may contain credentials.
     try:
         yield
-    except (ClientError, BotoCoreError, OSError) as error:
+    except InvalidListing as error:
+        failures[f"{operation} {str(error) or 'invalid response'}"] += 1
+    except SERVICE_ERRORS as error:
         failures[f"{operation} ({type(error).__name__})"] += 1
 
 
-def abort_uploads(s3, bucket, prefix, failures):
-    markers = {}
+def checked_items(page, prefix, fields):
+    if type(page.get("IsTruncated")) is not bool or page.get("CommonPrefixes"):
+        raise InvalidListing
+    items = []
+    for field in fields:
+        entries = page.get(field, [])
+        if not isinstance(entries, list):
+            raise InvalidListing
+        for item in entries:
+            if not isinstance(item, dict) or not isinstance(item.get("Key"), str):
+                raise InvalidListing
+            if not item["Key"].startswith(prefix):
+                raise SystemExit("S3 listing returned a key outside the requested scope")
+            record = {"Key": item["Key"]}
+            if field != "Contents":
+                identifier = "UploadId" if field == "Uploads" else "VersionId"
+                if not isinstance(item.get(identifier), str) or not item[identifier]:
+                    raise InvalidListing
+                record[identifier] = item[identifier]
+            items.append(record)
+    if page.get("KeyCount", len(items)) != len(items):
+        raise InvalidListing
+    return items
+
+
+def cleanup_pages(listing, bucket, prefix, fields, marker_names):
+    page = listing(Bucket=bucket, Prefix=prefix)
+    seen = set()
     while True:
-        page = s3.list_multipart_uploads(Bucket=bucket, Prefix=prefix, **markers)
-        uploads = page.get("Uploads", [])
-        if any(not upload["Key"].startswith(prefix) for upload in uploads):
-            raise SystemExit("multipart listing returned a key outside the requested scope")
+        items = checked_items(page, prefix, fields)
+        if not page["IsTruncated"]:
+            yield items
+            return
+        markers = {name: page["Next" + name] for name in marker_names if page.get("Next" + name)}
+        if marker_names[0] not in markers or any(not isinstance(v, str) for v in markers.values()):
+            raise InvalidListing
+        cursor = tuple(markers.items())
+        if cursor in seen:
+            raise InvalidListing("listing did not advance")
+        seen.add(cursor)
+        # A version or upload marker may stop resolving once it is deleted.
+        # Fetch one page ahead, keeping the confirmed page on partial failure.
+        try:
+            page = listing(Bucket=bucket, Prefix=prefix, **markers)
+        except SERVICE_ERRORS + (InvalidListing,):
+            yield items
+            raise
+        yield items
+
+
+def abort_uploads(s3, bucket, prefix, failures):
+    for uploads in cleanup_pages(s3.list_multipart_uploads, bucket, prefix,
+                                 ("Uploads",), ("KeyMarker", "UploadIdMarker")):
         for upload in uploads:
             with cleanup_attempt(failures, "abort upload"):
-                s3.abort_multipart_upload(Bucket=bucket, Key=upload["Key"], UploadId=upload["UploadId"])
-        if not page.get("IsTruncated"):
-            return
-        next_markers = {name: page["Next" + name] for name in ("KeyMarker", "UploadIdMarker")
-                        if page.get("Next" + name)}
-        if not next_markers or next_markers == markers:
-            failures["multipart listing did not advance"] += 1
-            return
-        markers = next_markers
+                s3.abort_multipart_upload(Bucket=bucket, **upload)
 
 
-def delete_objects(s3, args, failures):
-    token = None
-    while True:
-        kwargs = {"Bucket": args.bucket, "Prefix": args.prefix}
-        if token:
-            kwargs["ContinuationToken"] = token
-        page = s3.list_objects_v2(**kwargs)
-        objects = [{"Key": item["Key"]} for item in page.get("Contents", [])]
-        if any(not item["Key"].startswith(args.prefix) for item in objects):
-            raise SystemExit("object listing returned a key outside the requested scope")
+def delete_objects(s3, args, failures, versioned):
+    if versioned:
+        listing = s3.list_object_versions
+        fields, markers = ("Versions", "DeleteMarkers"), ("KeyMarker", "VersionIdMarker")
+    else:
+        listing = s3.list_objects_v2
+        fields, markers = ("Contents",), ("ContinuationToken",)
+    for objects in cleanup_pages(listing, args.bucket, args.prefix, fields, markers):
         if args.single_delete:
             for item in objects:
                 with cleanup_attempt(failures, "delete object"):
-                    s3.delete_object(Bucket=args.bucket, Key=item["Key"])
+                    s3.delete_object(Bucket=args.bucket, **item)
         elif objects:
             with cleanup_attempt(failures, "bulk delete"):
                 response = s3.delete_objects(Bucket=args.bucket, Delete={"Objects": objects})
                 if response.get("Errors"):
                     failures["bulk deletion reported object errors"] += len(response["Errors"])
-        if not page.get("IsTruncated"):
-            return
-        if not page.get("NextContinuationToken") or page["NextContinuationToken"] == token:
-            failures["object listing did not advance"] += 1
-            return
-        token = page["NextContinuationToken"]
+
+
+def verify_empty(page, prefix, fields, label, failures):
+    if checked_items(page, prefix, fields) or page["IsTruncated"]:
+        failures[f"S3 test prefix still contains {label}"] += 1
 
 
 def cleanup_prefix(s3, args):
+    s3.meta.events.register("after-call.s3", check_cleanup_response)
     failures = Counter()
     prefixes = [args.prefix, *(args.prefix + key for key in args.upload_key)]
     if args.command == "abort-multipart-prefix":
@@ -86,16 +160,25 @@ def cleanup_prefix(s3, args):
             with cleanup_attempt(failures, "list uploads"):
                 abort_uploads(s3, args.bucket, prefix, failures)
     else:
+        versioned = False
         with cleanup_attempt(failures, "list objects"):
-            delete_objects(s3, args, failures)
+            status = s3.get_bucket_versioning(Bucket=args.bucket).get("Status")
+            if status not in (None, "Enabled", "Suspended"):
+                raise InvalidListing
+            versioned = status is not None
+            delete_objects(s3, args, failures, versioned)
+        if versioned:
+            with cleanup_attempt(failures, "verify versions"):
+                page = s3.list_object_versions(Bucket=args.bucket, Prefix=args.prefix, MaxKeys=1)
+                verify_empty(page, args.prefix, ("Versions", "DeleteMarkers"), "versions or markers", failures)
         if args.single_delete or args.upload_key:
             with cleanup_attempt(failures, "verify objects"):
-                if s3.list_objects_v2(Bucket=args.bucket, Prefix=args.prefix, MaxKeys=1).get("Contents"):
-                    failures["S3 test prefix still contains objects"] += 1
+                page = s3.list_objects_v2(Bucket=args.bucket, Prefix=args.prefix, MaxKeys=1)
+                verify_empty(page, args.prefix, ("Contents",), "objects", failures)
             for prefix in prefixes:
                 with cleanup_attempt(failures, "verify uploads"):
-                    if s3.list_multipart_uploads(Bucket=args.bucket, Prefix=prefix, MaxUploads=1).get("Uploads"):
-                        failures["S3 test prefix still contains multipart uploads"] += 1
+                    page = s3.list_multipart_uploads(Bucket=args.bucket, Prefix=prefix, MaxUploads=1)
+                    verify_empty(page, prefix, ("Uploads",), "multipart uploads", failures)
     if failures:
         details = ", ".join(f"{reason}: {count}" for reason, count in failures.items())
         raise SystemExit(f"S3 cleanup failed: {details}")

@@ -173,18 +173,23 @@ if sys.argv[1] == 'delete-prefix':
         (lab / "botocore/exceptions.py").write_text(
             "class ClientError(Exception): pass\nclass BotoCoreError(Exception): pass"
         )
+        (lab / "botocore/parsers.py").write_text("class ResponseParserError(Exception): pass")
         (lab / "boto3.py").write_text("""
 import os
 from pathlib import Path
+from unittest.mock import Mock
 class client:
+    meta = Mock()
+    def get_bucket_versioning(self, **kwargs):
+        return {}
     def __init__(self, service, **kwargs):
         self.source = kwargs['endpoint_url'] in ('http://source:9000', 'http://dxn:8184')
     def list_objects_v2(self, **kwargs):
-        return {}
+        return {'IsTruncated': False}
     def list_multipart_uploads(self, Prefix, **kwargs):
         if self.source and Path(Prefix).is_file():
-            return {'Uploads': [{'Key': Prefix, 'UploadId': 'unfinished'}]}
-        return {}
+            return {'IsTruncated': False, 'Uploads': [{'Key': Prefix, 'UploadId': 'unfinished'}]}
+        return {'IsTruncated': False}
     def abort_multipart_upload(self, Key, **kwargs):
         if not os.getenv('KEEP_UPLOAD'):
             Path(Key).unlink()
@@ -249,9 +254,20 @@ class MultipartCleanupTests(unittest.TestCase):
     prefix = f"ci/{RUN}/s3-architecture/"
     key = "copy-target/objects/published.bin"
 
+    empty = {"IsTruncated": False}
+
+    def service(self):
+        s3 = Mock()
+        s3.get_bucket_versioning.return_value = {}
+        s3.list_objects_v2.return_value = self.empty
+        s3.delete_objects.return_value = {}
+        s3.list_multipart_uploads.return_value = self.empty
+        return s3
+
     def run_helper(self, command, s3, *, single=True):
         helper = ROOT / "tests/lab/s3_helper.py"
         modules = {"boto3": Mock(), "botocore.config": Mock(), "botocore.exceptions": Mock()}
+        modules["botocore.parsers"] = Mock(ResponseParserError=ValueError)
         modules["boto3"].client.return_value = s3
         modules["botocore.exceptions"].ClientError = ServiceError
         modules["botocore.exceptions"].BotoCoreError = OSError
@@ -264,15 +280,132 @@ class MultipartCleanupTests(unittest.TestCase):
         ):
             runpy.run_path(str(helper), run_name="__main__")
 
+    def test_versioning_response_must_confirm_bucket_mode_before_mutation(self):
+        for body in (b"", b"<html/>", b"<VersioningConfiguration><Status>other</Status></VersioningConfiguration>"):
+            with self.subTest(body=body):
+                s3 = self.service()
+                s3.list_objects_v2.return_value = dict(self.empty, Contents=[{"Key": self.prefix + self.key}])
+
+                def versioning(**kwargs):
+                    event, validate = s3.meta.events.register.call_args.args
+                    self.assertEqual(event, "after-call.s3")
+                    model = Mock()
+                    model.name = "GetBucketVersioning"
+                    validate(model, Mock(status_code=200, content=body))
+                    return {}
+
+                s3.get_bucket_versioning.side_effect = versioning
+                with self.assertRaisesRegex(SystemExit, "list objects"):
+                    self.run_helper("delete-prefix", s3)
+                s3.delete_object.assert_not_called()
+                self.assertEqual(s3.list_multipart_uploads.call_count, 2)
+
+    def test_unconfirmed_listing_never_proves_cleanup(self):
+        for bad in ({}, {"ResponseMetadata": {"HTTPStatusCode": 200}}, {"IsTruncated": "false"},
+                    {"IsTruncated": True}, {"IsTruncated": False, "KeyCount": 1}):
+            for stage in ("list", "verify", "upload"):
+                with self.subTest(bad=bad, stage=stage):
+                    s3 = self.service()
+                    s3.list_objects_v2.side_effect = [bad if stage == "list" else self.empty,
+                                                      bad if stage == "verify" else self.empty]
+                    s3.list_multipart_uploads.side_effect = [bad if stage == "upload" else self.empty,
+                                                            self.empty]
+                    with self.assertRaisesRegex(SystemExit, "cleanup failed"):
+                        self.run_helper("delete-prefix", s3)
+                    self.assertEqual(s3.list_multipart_uploads.call_count, 2)
+
+    def test_invalid_upload_page_does_not_block_hidden_key(self):
+        for invalid in ({}, {"IsTruncated": False, "Uploads": [{}]}):
+            s3 = self.service()
+            hidden = {"Key": self.prefix + self.key, "UploadId": "hidden"}
+            s3.list_multipart_uploads.side_effect = [invalid, dict(self.empty, Uploads=[hidden])]
+            with self.assertRaisesRegex(SystemExit, "cleanup failed"):
+                self.run_helper("abort-multipart-prefix", s3)
+            s3.abort_multipart_upload.assert_called_once_with(Bucket="test", **hidden)
+
+    def test_versions_and_markers_are_deleted_by_id_and_rechecked(self):
+        key = self.prefix + "objects/published.bin.rename limit destination %?# 中文.bin"
+        versions = [{"Key": key, "VersionId": value} for value in ("v2", "null")]
+        marker = {"Key": key, "VersionId": "removed"}
+        for status in ("Enabled", "Suspended"):
+            for single in (True, False):
+                with self.subTest(status=status, single=single):
+                    s3 = self.service()
+                    s3.get_bucket_versioning.return_value = {"Status": status}
+                    s3.list_object_versions.side_effect = [
+                        dict(IsTruncated=True, Versions=versions[:1], NextKeyMarker=key,
+                             NextVersionIdMarker="v2"),
+                        dict(self.empty, Versions=versions[1:], DeleteMarkers=[marker]),
+                        dict(self.empty, DeleteMarkers=[marker]), self.empty, self.empty,
+                    ]
+                    with self.assertRaisesRegex(SystemExit, "still contains"):
+                        self.run_helper("delete-prefix", s3, single=single)
+                    self.assertEqual(s3.list_object_versions.call_args_list[1].kwargs["VersionIdMarker"], "v2")
+                    self.run_helper("delete-prefix", s3, single=single)
+                    if single:
+                        objects = [dict(Key=c.kwargs["Key"], VersionId=c.kwargs["VersionId"])
+                                   for c in s3.delete_object.call_args_list]
+                    else:
+                        objects = [obj for c in s3.delete_objects.call_args_list for obj in c.kwargs["Delete"]["Objects"]]
+                    self.assertCountEqual(objects, versions + [marker])
+
+    def test_version_delete_failure_and_concurrent_publish_are_reconciled_on_retry(self):
+        s3 = self.service()
+        s3.get_bucket_versioning.return_value = {"Status": "Enabled"}
+        key = self.prefix + self.key
+        old, current, new = ({"Key": key, "VersionId": v} for v in ("old", "current", "new"))
+        s3.list_object_versions.side_effect = [
+            dict(self.empty, Versions=[current, old]),
+            dict(self.empty, Versions=[new]),
+            dict(self.empty, Versions=[new, current]),
+            self.empty,
+        ]
+        s3.delete_object.side_effect = [ServiceError("denied"), {}, {}, {}]
+        with self.assertRaisesRegex(SystemExit, "delete object.*still contains"):
+            self.run_helper("delete-prefix", s3)
+        self.run_helper("delete-prefix", s3)
+        self.assertEqual([c.kwargs["VersionId"] for c in s3.delete_object.call_args_list],
+                         ["current", "old", "new", "current"])
+
+    def test_page_cursor_is_consumed_before_deleting_its_version(self):
+        s3 = self.service()
+        s3.get_bucket_versioning.return_value = {"Status": "Enabled"}
+        key = self.prefix + self.key
+        first = {"Key": key, "VersionId": "v2"}
+        second = {"Key": key, "VersionId": "v1"}
+
+        def versions(**kwargs):
+            if "MaxKeys" in kwargs:
+                return self.empty
+            if "KeyMarker" in kwargs:
+                self.assertFalse(s3.delete_object.called)
+                return dict(self.empty, Versions=[second])
+            return dict(IsTruncated=True, Versions=[first], NextKeyMarker=key, NextVersionIdMarker="v2")
+
+        s3.list_object_versions.side_effect = versions
+        self.run_helper("delete-prefix", s3)
+        self.assertEqual([c.kwargs["VersionId"] for c in s3.delete_object.call_args_list], ["v2", "v1"])
+
+    def test_version_scope_and_identity_are_checked_before_deleting_a_page(self):
+        for item in ({"Key": self.prefix + "x"}, {"Key": "unrelated", "VersionId": "id"}):
+            s3 = self.service()
+            s3.get_bucket_versioning.return_value = {"Status": "Suspended"}
+            s3.list_object_versions.side_effect = [
+                dict(self.empty, Versions=[{"Key": self.prefix + self.key, "VersionId": "ok"}],
+                     DeleteMarkers=[item]), self.empty,
+            ]
+            with self.assertRaises(SystemExit):
+                self.run_helper("delete-prefix", s3)
+            s3.delete_object.assert_not_called()
+
     def test_exact_key_finds_hidden_upload_and_reports_failed_cleanup(self):
-        s3 = Mock()
+        s3 = self.service()
         upload = {"Key": self.prefix + self.key, "UploadId": "unfinished"}
         s3.list_multipart_uploads.side_effect = lambda **args: (
-            {"Uploads": [upload]} if args["Prefix"] == upload["Key"] else {}
+            dict(self.empty, Uploads=[upload]) if args["Prefix"] == upload["Key"] else self.empty
         )
         self.run_helper("abort-multipart-prefix", s3)
         s3.abort_multipart_upload.assert_called_once_with(Bucket="test", **upload)
-        s3.list_objects_v2.return_value = {}
         with self.assertRaisesRegex(SystemExit, "still contains multipart uploads"):
             self.run_helper("delete-prefix", s3)
 
@@ -282,12 +415,12 @@ class MultipartCleanupTests(unittest.TestCase):
         hidden = {"Key": self.prefix + self.key, "UploadId": "hidden"}
         for failure in ("abort", "list", "both"):
             with self.subTest(failure=failure):
-                s3 = Mock()
+                s3 = self.service()
                 s3.list_multipart_uploads.side_effect = [
                     {"Uploads": [bad, good], "IsTruncated": True,
                      "NextKeyMarker": good["Key"], "NextUploadIdMarker": "good"},
-                    TimeoutError() if failure != "abort" else {"Uploads": [dict(good, UploadId="next")]},
-                    {"Uploads": [hidden]},
+                    TimeoutError() if failure != "abort" else dict(self.empty, Uploads=[dict(good, UploadId="next")]),
+                    dict(self.empty, Uploads=[hidden]),
                 ]
                 s3.abort_multipart_upload.side_effect = [
                     ServiceError("denied") if failure != "list" else {}, {}, {}, {},
@@ -302,11 +435,11 @@ class MultipartCleanupTests(unittest.TestCase):
                 self.assertEqual(ids, ["bad", "good"] + (["next"] if failure == "abort" else []) + ["hidden"])
 
     def test_single_delete_failure_still_deletes_siblings_and_rechecks_uploads(self):
-        s3 = Mock()
+        s3 = self.service()
         objects = [{"Key": self.prefix + key} for key in ("bad", "good")]
-        s3.list_objects_v2.side_effect = [{"Contents": objects}, {"Contents": objects[:1]}]
+        s3.list_objects_v2.side_effect = [dict(self.empty, Contents=objects), dict(self.empty, Contents=objects[:1])]
         s3.delete_object.side_effect = [ServiceError("denied"), {}]
-        s3.list_multipart_uploads.side_effect = [TimeoutError(), {}]
+        s3.list_multipart_uploads.side_effect = [TimeoutError(), self.empty]
         with self.assertRaisesRegex(SystemExit, "failed"):
             self.run_helper("delete-prefix", s3)
         self.assertEqual([call.kwargs["Key"] for call in s3.delete_object.call_args_list],
@@ -315,19 +448,20 @@ class MultipartCleanupTests(unittest.TestCase):
                          [self.prefix, self.prefix + self.key])
 
     def test_stuck_pagination_fails_without_blocking_the_next_prefix(self):
-        s3 = Mock()
+        s3 = self.service()
         stuck = {"IsTruncated": True, "NextKeyMarker": self.prefix + "same"}
+        other = dict(stuck, NextKeyMarker=self.prefix + "another")
         hidden = {"Key": self.prefix + self.key, "UploadId": "hidden"}
-        s3.list_multipart_uploads.side_effect = [stuck, stuck, {"Uploads": [hidden]}]
+        s3.list_multipart_uploads.side_effect = [stuck, other, stuck, dict(self.empty, Uploads=[hidden])]
         with self.assertRaisesRegex(SystemExit, "did not advance"):
             self.run_helper("abort-multipart-prefix", s3)
         s3.abort_multipart_upload.assert_called_once_with(Bucket="test", **hidden)
 
     def test_bulk_errors_do_not_hide_later_pages_or_allow_false_success(self):
-        s3 = Mock()
+        s3 = self.service()
         s3.list_objects_v2.side_effect = [
             {"Contents": [{"Key": self.prefix + "first"}], "IsTruncated": True, "NextContinuationToken": "next"},
-            {"Contents": [{"Key": self.prefix + "second"}]},
+            dict(self.empty, Contents=[{"Key": self.prefix + "second"}]),
         ]
         s3.delete_objects.side_effect = [{"Errors": [{"Code": "AccessDenied"}]}, {}]
         with self.assertRaisesRegex(SystemExit, "bulk deletion reported object errors"):
@@ -337,21 +471,20 @@ class MultipartCleanupTests(unittest.TestCase):
     def test_mixed_page_is_rejected_before_any_object_deletion(self):
         for single in (True, False):
             with self.subTest(single=single):
-                s3 = Mock()
+                s3 = self.service()
                 s3.list_objects_v2.side_effect = [
-                    {"Contents": [{"Key": self.prefix + self.key}, {"Key": f"ci/{RUN}-other/keep"}]},
-                    {},
+                    {"IsTruncated": False, "Contents": [{"Key": self.prefix + self.key}, {"Key": f"ci/{RUN}-other/keep"}]},
+                    self.empty,
                 ]
-                s3.list_multipart_uploads.return_value = {}
                 with self.assertRaisesRegex(SystemExit, "outside the requested scope"):
                     self.run_helper("delete-prefix", s3, single=single)
                 s3.delete_object.assert_not_called()
                 s3.delete_objects.assert_not_called()
 
     def test_unrelated_upload_is_never_aborted(self):
-        s3 = Mock()
+        s3 = self.service()
         s3.list_multipart_uploads.return_value = {
-            "Uploads": [{"Key": self.prefix + "owned", "UploadId": "owned"},
+            "IsTruncated": False, "Uploads": [{"Key": self.prefix + "owned", "UploadId": "owned"},
                         {"Key": f"ci/{RUN}-other/keep", "UploadId": "other"}]
         }
         with self.assertRaisesRegex(SystemExit, "outside the requested scope"):

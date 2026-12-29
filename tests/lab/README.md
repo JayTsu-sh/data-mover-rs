@@ -1048,7 +1048,13 @@ and must never be committed, printed, or written to artifacts.
 Both S3 contract scripts put the run prefix in the storage URL. The source key
 `objects/published.bin` and the native destination `copy-target/objects/published.bin`
 therefore share the same cleanup scope. Cleanup attempts both multipart abort and object
-deletion. Both scripts delete objects individually and recheck objects and uploads before passing. In addition to listing
+deletion. Cleanup requires `GetBucketVersioning`. For enabled or suspended buckets,
+it also needs permission to list and delete specific versions. It deletes versions
+(including the null version) and delete markers by ID, then checks the history again.
+The helper reads the next page before deleting a pagination marker. Unknown bucket
+status, malformed listings and truncated final checks fail cleanup.
+Both scripts delete objects individually and recheck objects and uploads before passing.
+In addition to listing
 the run prefix, they query the exact keys of the publish, restart, native copy and applicable
 DXN rename operations for servers that only list multipart uploads by full key.
 If the standard S3 contract is interrupted before its exit trap runs, the workflow
