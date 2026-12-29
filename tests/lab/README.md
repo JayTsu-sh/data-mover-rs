@@ -378,8 +378,9 @@ Repeated IDs and conflicting definitions of the same lab setting within one file
 stop the run before any fixture or service changes.
 The runner checks each RPC short name or FQDN against the corresponding VM address.
 A name resolving to any other address blocks the run, even when the other member
-is correct. For ordinary HA access, one unresolved member is tolerated if
-the same peer passes both RPC and canonical Kerberos name checks. A direct RPC
+is correct. Health checks, storage entry and cleanup each require at least
+one member to pass both RPC and canonical Kerberos name checks. The other
+member may be unresolved. A direct RPC
 connection requires the first NameNode. Both DataNode names remain mandatory.
 Before a controlled switch the controller requires both NameNodes to pass.
 The controller can still restart and restore the verified VMs by fixed IP if DNS
@@ -867,8 +868,10 @@ run supplies its own steady-state reference.
 Before writing fixtures, the gate checks active NameNode metrics and uses the
 client's `dfs.replication` for new files. Explicit settings from `core-site.xml`
 and then `hdfs-site.xml` override the native loader's defaults from `yarn-site.xml`
-and then `mapred-site.xml`. If none sets the value, the gate uses the NameNode
-default. On `hdfscluster` both the effective replica count and
+and then `mapred-site.xml`. For these two fallback files the native loader
+reads only the first text child of each name and value. A leading XML comment
+can therefore prevent an override. If none sets the value, the gate uses the
+NameNode default. On `hdfscluster` both the effective replica count and
 the server default must be three. The budget includes all retained HDFS source
 and destination copies and keeps an 8 GiB margin per replica. The 24 GiB gate
 at replication three requires about 221.25 GiB of raw space and about 73.75 GiB

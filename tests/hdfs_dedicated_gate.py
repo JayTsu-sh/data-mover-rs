@@ -66,7 +66,7 @@ def dedicated_location(env):
     return location
 
 
-def validate_ha_config(env, location, directory, *, restore_only=False):
+def validate_ha_config(env, location, directory, *, restore_only=False, switching=False):
     directory = Path(directory)
     if not directory.is_absolute() or not all(
         (directory / name).is_file() for name in ("core-site.xml", "hdfs-site.xml")
@@ -82,17 +82,18 @@ def validate_ha_config(env, location, directory, *, restore_only=False):
     endpoints = ha_rpc_endpoints(props, "hdfs-ha")
     if set(endpoints) != {"nn1", "nn2"}:
         raise ValueError("unexpected dedicated HA node list")
-    return validate_rpc_hosts(endpoints, restore_only=restore_only)
+    members = validate_rpc_hosts(endpoints, restore_only=restore_only)
+    if not restore_only:
+        check_canonical_names(members, switching=switching)
 
 
-def validate_storage(env, *, health=False):
+def validate_storage(env):
     location = dedicated_location(env)
-    members = {"nn1"}  # A direct RPC connection cannot fail over to nn2.
     if location.hostname == "hdfs-ha":
         directory = env.get("LAB_HDFS_HA_CONFIG_DIR") or env["LAB_HDFS_CONFIG_DIR"]
-        members = validate_ha_config(env, location, directory)
-    if health:
-        check_canonical_names(members)
+        validate_ha_config(env, location, directory)
+    else:
+        check_canonical_names({"nn1"})  # Direct RPC cannot fail over to nn2.
 
 
 def validate(env, run, *, restore_only=False, switching=False):
@@ -114,9 +115,8 @@ def validate(env, run, *, restore_only=False, switching=False):
         if tuple(env[prefix + k] for k in ("ID", "HOST", "VMID", "NAME", "SERVICE")) != (
                 *node, "hadoop-namenode.service"):
             raise ValueError(f"unexpected dedicated NameNode {number}")
-    members = validate_ha_config(env, location, env["LAB_HDFS_HA_CONFIG_DIR"], restore_only=restore_only)
-    if switching:
-        check_canonical_names(members, switching=True)
+    validate_ha_config(env, location, env["LAB_HDFS_HA_CONFIG_DIR"],
+                       restore_only=restore_only, switching=switching)
 
 
 def main():
@@ -127,7 +127,7 @@ def main():
         modes.add_argument("--" + option, action="store_true")
     args = parser.parse_args()
     if args.health:
-        validate_storage(os.environ, health=True)
+        validate_storage(os.environ)
         return
     run = args.run or ""
     if not re.fullmatch(r"(nightly|release)-[A-Za-z0-9._-]{1,80}", run) or ".." in run:

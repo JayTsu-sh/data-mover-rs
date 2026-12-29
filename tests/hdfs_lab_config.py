@@ -40,7 +40,12 @@ def client_settings(directory):
             path = Path(directory) / filename
             if not path.exists():
                 continue
-            root = ElementTree.parse(path).getroot()
+            # hadoop-native uses roxmltree's first text child. Preserve the
+            # boundaries that ElementTree would otherwise merge across.
+            parser = ElementTree.XMLParser(target=ElementTree.TreeBuilder(
+                insert_comments=True, insert_pis=True,
+            ))
+            root = ElementTree.parse(path, parser=parser).getroot()
             if root.tag.split("}")[-1] != "configuration":
                 continue
             for prop in root.findall("{*}property"):

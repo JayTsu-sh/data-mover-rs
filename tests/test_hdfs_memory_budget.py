@@ -297,6 +297,20 @@ else:
             mapred = Path(directory, "mapred-site.xml")
             yarn.write_text(replication_xml(3, "dfs.replication"))
             self.assertEqual(read_capacity(read, target)[0], 3)
+            # hadoop-native reads the first text child. Comments and processing
+            # instructions delimit text, including in the property name.
+            for name, value, expected in (
+                ("dfs.replication", "<!-- local -->1", 3),
+                ("dfs.replication", "<?source local?>1", 3),
+                ("dfs.replication", "2<!-- split -->1", 2),
+                ("dfs.replication", "<![CDATA[2]]>", 2),
+                ("dfs.<!-- split -->replication", "1", 3),
+                ("dfs.replication", "", 3),
+            ):
+                with self.subTest(name=name, value=value):
+                    mapred.write_text(replication_xml(value, name))
+                    with self.assertRaisesRegex(ValueError, f"need {expected} live replicas"):
+                        require_capacity(24, *read_capacity(read, target))
             mapred.write_text(replication_xml(2, "dfs.replication"))
             with self.assertRaisesRegex(ValueError, "need 2 live replicas"):
                 require_capacity(24, *read_capacity(read, target))
@@ -328,6 +342,12 @@ else:
             return f"<configuration><property><name>{name}</name><value>{value}</value></property></configuration>"
 
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, LAB_HDFS_CONFIG_DIR=directory):
+            for site, value in (("yarn", "1"), ("mapred", "<!-- ignored -->3")):
+                Path(directory, site + "-site.xml").write_text(
+                    f"<configuration><property><name>dfs.replication</name><value>{value}</value></property></configuration>"
+                )
+            with self.assertRaisesRegex(ValueError, "requires three replicas"):
+                read_capacity(read, urlsplit("hdfs://ci@hdfscluster/tmp/run"), via_gateway=True)
             Path(directory, "hdfs-site.xml").write_text(
                 "<configuration><property><name>dfs.replication</name><value>2</value></property></configuration>"
             )

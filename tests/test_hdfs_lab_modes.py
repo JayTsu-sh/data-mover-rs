@@ -210,6 +210,29 @@ socket.getaddrinfo = resolve
         self.launch("tests/lab/health-check.sh", LAB_HDFS_LOCATION="hdfs://ci@hdfs-ha/",
                     NN2="", success=False)
 
+    def test_storage_and_health_require_the_same_usable_ha_member(self):
+        site = self.home / "hdfs-site.xml"
+        original = site.read_text()
+        env = dict(self.env, LAB_HDFS_LOCATION="hdfs://ci@hdfs-ha/")
+        for ip, short, missing in (("10.131.9.30", "hdfs-namenode", "NN2"),
+                                   ("10.131.9.33", "hdfs-namenode2", "NN1")):
+            # Only the other member has a usable RPC address. Its canonical
+            # name must work too, including on a fresh cleanup invocation.
+            site.write_text(original.replace(ip, short))
+            for command in (["python3", "tests/hdfs_dedicated_gate.py", "--health"],
+                            ["tests/lab/run-hdfs-smoke.sh", self.run_id],
+                            ["tests/lab/cleanup-run.sh", self.run_id, "--hdfs-only"]):
+                with self.subTest(short=short, command=command):
+                    (self.home / "deleted").unlink(missing_ok=True)
+                    result = subprocess.run(command, cwd=ROOT, env=dict(env, **{missing: ""}),
+                                            text=True, capture_output=True, timeout=6)
+                    self.assertNotEqual(result.returncode, 0, result)
+                    self.assertIn("insufficient verified NameNodes", result.stderr)
+                    self.assertFalse((self.home / "deleted").exists())
+            self.launch("tests/lab/cleanup-run.sh", self.run_id, "--hdfs-only",
+                        LAB_HDFS_LOCATION=env["LAB_HDFS_LOCATION"])
+            self.assertTrue((self.home / "deleted").exists())
+
     def test_dedicated_gate_checks_each_rpc_alias_before_cleanup(self):
         # Override the resolver in the Python preflight without consulting lab DNS.
         (self.home / "sitecustomize.py").write_text("""
@@ -234,7 +257,8 @@ socket.getaddrinfo = resolve
         ):
             with self.subTest(first=first, second=second):
                 (self.home / "deleted").unlink(missing_ok=True)
-                env.update({"hdfs-namenode": first, "hdfs-namenode2.hdfs.local": second})
+                env.update({"hdfs-namenode": first, "hdfs-namenode.hdfs.local": "10.131.9.30",
+                            "hdfs-namenode2.hdfs.local": second})
                 self.launch("tests/lab/cleanup-run.sh", self.run_id, "--hdfs-only", success=valid, **env)
                 self.assertEqual((self.home / "deleted").exists(), valid)
 
