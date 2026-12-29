@@ -5,6 +5,7 @@ import argparse
 import http.client
 import json
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -97,14 +98,13 @@ def addresses(host):
     return {record[4][0] for record in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)}
 
 
-def configured_rpc_endpoints(target):
+def configured_rpc_endpoints(target, settings):
     if target.port is not None:
         return [(target.hostname, target.port)]
-    settings = client_settings(os.environ["LAB_HDFS_CONFIG_DIR"])
     return ha_rpc_endpoints(settings, target.hostname).values()
 
 
-def check_cluster(read, target, *, via_gateway=False):
+def check_cluster(read, target, settings, *, via_gateway=False):
     if target.port is None:
         nameservices = {name.strip() for name in conf(read, "dfs.nameservices").split(",")}
         if target.hostname not in nameservices:
@@ -116,7 +116,7 @@ def check_cluster(read, target, *, via_gateway=False):
     if not rpc.hostname or not rpc.port:
         raise ValueError("missing NameNode RPC address or port")
     reported = addresses(rpc.hostname)
-    for host, port in configured_rpc_endpoints(target):
+    for host, port in configured_rpc_endpoints(target, settings):
         if port != rpc.port:
             continue
         try:
@@ -128,14 +128,31 @@ def check_cluster(read, target, *, via_gateway=False):
     raise ValueError("NameNode capacity endpoint does not match a configured HDFS RPC address")
 
 
+def effective_replication(read, settings, shared):
+    # WriteOptions::default uses the client's dfs.replication when configured.
+    configured = settings.get("dfs.replication")
+    if configured is None or shared:
+        server_default = conf(read, "dfs.replication").strip()
+        if shared and int(server_default) != 3:
+            raise ValueError("hdfscluster memory acceptance requires three replicas")
+        if configured is None:
+            configured = server_default
+    if not re.fullmatch(r"\+?[0-9]+", configured) or not 1 <= int(configured) < 2**32:
+        raise ValueError("invalid HDFS replication factor")
+    replication = int(configured)
+    if shared and replication != 3:
+        raise ValueError("hdfscluster memory acceptance requires three replicas")
+    return replication
+
+
 def read_capacity(read, target, *, via_gateway=False):
     summary = jmx(read, "FSNamesystem")
     if summary["tag.HAState"] != "active":
         raise ValueError("NameNode capacity endpoint is not active")
-    check_cluster(read, target, via_gateway=via_gateway)
-    replication = int(conf(read, "dfs.replication"))
-    if target.hostname == "hdfscluster" and target.port is None and replication != 3:
-        raise ValueError("hdfscluster memory acceptance requires three replicas")
+    directory = os.environ.get("LAB_HDFS_CONFIG_DIR")
+    settings = client_settings(directory) if directory else {}
+    check_cluster(read, target, settings, via_gateway=via_gateway)
+    replication = effective_replication(read, settings, target.hostname == "hdfscluster" and target.port is None)
     nodes = json.loads(jmx(read, "NameNodeInfo")["LiveNodes"])
     node_remaining = {
         node["xferaddr"]: int(node["remaining"])

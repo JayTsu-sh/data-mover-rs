@@ -94,11 +94,11 @@ class HdfsMemoryBudgetTests(_TraceFixture):
                 self.assertEqual(result.stdout, "")
 
     def test_https_capacity_requires_a_configured_rpc_host_and_port(self):
-        from unittest.mock import patch
         from urllib.parse import urlsplit
+        from hdfs_lab_config import client_settings
         from hdfs_memory_capacity import check_cluster
 
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, LAB_HDFS_CONFIG_DIR=directory):
+        with tempfile.TemporaryDirectory() as directory:
             Path(directory, "hdfs-site.xml").write_text(
                 "<configuration><property><name>dfs.ha.namenodes.hdfs-ha</name><value>nn1,nn2</value></property>"
                 "<property><name>dfs.namenode.rpc-address.hdfs-ha.nn1</name><value>10.131.9.30:9000</value></property>"
@@ -115,14 +115,14 @@ class HdfsMemoryBudgetTests(_TraceFixture):
                 return '{"beans":[{"HostAndPort":"' + rpc + '"}]}'
 
             for rpc in ("10.131.9.30:9000", "10.131.9.33:8020"):
-                check_cluster(read, target)
+                check_cluster(read, target, client_settings(directory))
             for rpc in ("192.0.2.30:9000", "10.131.9.33:9000"):
                 with self.subTest(rpc=rpc), self.assertRaisesRegex(ValueError, "RPC address"):
-                    check_cluster(read, target)
+                    check_cluster(read, target, client_settings(directory))
                 with self.assertRaisesRegex(ValueError, "RPC address"):
-                    check_cluster(read, direct)
+                    check_cluster(read, direct, {})
             rpc = "10.131.9.30:9000"
-            check_cluster(read, direct)
+            check_cluster(read, direct, {})
 
             site = Path(directory, "hdfs-site.xml")
             valid = site.read_text()
@@ -134,12 +134,13 @@ class HdfsMemoryBudgetTests(_TraceFixture):
             ):
                 with self.subTest(config=invalid), self.assertRaises(ValueError):
                     site.write_text(invalid)
-                    check_cluster(read, target)
+                    check_cluster(read, target, client_settings(directory))
 
     def test_https_capacity_skips_only_unresolvable_rpc_candidates(self):
         import socket
         from unittest.mock import patch
         from urllib.parse import urlsplit
+        from hdfs_lab_config import client_settings
         from hdfs_memory_capacity import check_cluster
 
         def read(path):
@@ -154,8 +155,7 @@ class HdfsMemoryBudgetTests(_TraceFixture):
             return {host}
 
         target = urlsplit("hdfs://ci@ha/tmp/run")
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, LAB_HDFS_CONFIG_DIR=directory), \
-                patch("hdfs_memory_capacity.addresses", side_effect=resolve):
+        with tempfile.TemporaryDirectory() as directory, patch("hdfs_memory_capacity.addresses", side_effect=resolve):
             site = Path(directory, "hdfs-site.xml")
             site.write_text(
                 "<configuration><property><name>dfs.ha.namenodes.ha</name><value>nn1,nn2</value></property>"
@@ -163,10 +163,10 @@ class HdfsMemoryBudgetTests(_TraceFixture):
                 "<property><name>dfs.namenode.rpc-address.ha.nn2</name><value>10.131.9.33:9000</value></property>"
                 "</configuration>"
             )
-            check_cluster(read, target)
+            check_cluster(read, target, client_settings(directory))
             site.write_text(site.read_text().replace("10.131.9.33", "192.0.2.33"))
             with self.assertRaisesRegex(ValueError, "RPC address"):
-                check_cluster(read, target)
+                check_cluster(read, target, client_settings(directory))
 
     def test_capacity_query_uses_backup_gateway_and_active_namenode(self) -> None:
         script = Path(__file__).with_name("hdfs_memory_capacity.py")
@@ -203,7 +203,8 @@ else:
             result = subprocess.run(
                 [sys.executable, str(script), "--ssh-dir", str(root), "--scale-gib", "24",
                  "--hdfs-root", "hdfs://tester@hdfscluster/tmp/test/hdfs"],
-                env={**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"]},
+                env={**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"],
+                     "LAB_HDFS_CONFIG_DIR": directory},
                 text=True, capture_output=True, timeout=5, check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -263,6 +264,62 @@ else:
                                     capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 47, result.stderr)
             self.assertEqual((root / "calls").read_text().splitlines()[5:], ["--ssh-dir", directory])
+
+    def test_capacity_uses_client_replication_before_server_default(self):
+        import json
+        from unittest.mock import patch
+        from urllib.parse import urlsplit
+        from hdfs_memory_capacity import read_capacity, require_capacity
+
+        gib = 1024**3
+        target = urlsplit("hdfs://ci@10.131.9.30:9000/tmp/run")
+
+        def replication_xml(value):
+            return ("<configuration><property><name> dfs.replication </name>"
+                    f"<value>{value}</value></property></configuration>")
+
+        def read(path):
+            if path == "/conf?name=dfs.replication":
+                return "<configuration><property><name>dfs.replication</name><value>1</value></property></configuration>"
+            nodes = {host: dict(xferaddr=host, remaining=remaining * gib, adminState="In Service", volfails=0)
+                     for host, remaining in (("dn1", 80), ("dn2", 20))}
+            return json.dumps({"beans": [{
+                "FSNamesystem": {"tag.HAState": "active", "CapacityRemaining": 100 * gib},
+                "NameNodeStatus": {"HostAndPort": "10.131.9.30:9000"},
+                "NameNodeInfo": {"LiveNodes": json.dumps(nodes)},
+            }[path.split("=")[-1]]]})
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, LAB_HDFS_CONFIG_DIR=directory):
+            self.assertEqual(read_capacity(read, target)[0], 1)
+            Path(directory, "core-site.xml").write_text(replication_xml(2))
+            with self.assertRaisesRegex(ValueError, "need 2 live replicas"):
+                require_capacity(24, *read_capacity(read, target))
+            site = Path(directory, "hdfs-site.xml")
+            site.write_text(replication_xml(1))
+            self.assertEqual(read_capacity(read, target)[0], 1)
+            for invalid in ("", "0", "-1", "1_0", "two"):
+                with self.subTest(replication=invalid), self.assertRaises(ValueError):
+                    site.write_text(replication_xml(invalid))
+                    read_capacity(read, target)
+
+    def test_shared_gate_rejects_a_lower_client_replication(self):
+        from unittest.mock import patch
+        from urllib.parse import urlsplit
+        from hdfs_memory_capacity import read_capacity
+
+        def read(path):
+            if path.endswith("name=FSNamesystem"):
+                return '{"beans":[{"tag.HAState":"active"}]}'
+            name = path.split("=")[-1]
+            value = {"dfs.replication": "3", "dfs.nameservices": "hdfscluster"}[name]
+            return f"<configuration><property><name>{name}</name><value>{value}</value></property></configuration>"
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, LAB_HDFS_CONFIG_DIR=directory):
+            Path(directory, "hdfs-site.xml").write_text(
+                "<configuration><property><name>dfs.replication</name><value>2</value></property></configuration>"
+            )
+            with self.assertRaisesRegex(ValueError, "requires three replicas"):
+                read_capacity(read, urlsplit("hdfs://ci@hdfscluster/tmp/run"), via_gateway=True)
 
     def test_capacity_check_counts_both_copies_and_the_replica_budget(self) -> None:
         from hdfs_memory_capacity import require_capacity
