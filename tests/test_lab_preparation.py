@@ -42,7 +42,15 @@ class LabPreparation(unittest.TestCase):
             ssh = home / "ssh"
             ssh.write_text('''#!/bin/bash
 case "${!#}" in
-  *rustfs*) [[ "$FAIL" != credentials ]] || exit 1; printf 'test-id\\ntest-secret\\n' ;;
+  *rustfs*)
+    [[ "$FAIL" != credentials ]] || exit 1
+    if [[ "$*" == *'@source '* ]]; then
+      [[ "$FAIL" != source_ssh ]] || exit 1
+    else
+      [[ "$FAIL" != dest_ssh ]] || exit 1
+      if [[ "$FAIL" == mismatch ]]; then printf 'other-id\\nother-secret\\n'; exit 0; fi
+    fi
+    printf 'test-id\\ntest-secret\\n' ;;
   */srv/nfs/v3/*) [[ "$FAIL" != nfs3 ]] ;;
   */srv/nfs/v4/*) [[ "$FAIL" != nfs41 ]] ;;
   */var/lib/terrasync-ci/*) [[ "$FAIL" != management ]] ;;
@@ -56,18 +64,20 @@ esac
             for script in (ssh, python):
                 script.chmod(0o700)
             keys = ("nfs3", "nfs41", "s3_source", "s3_destination")
-            for failure in ("none", "management", "credentials", *keys):
+            for failure in ("none", "management", "credentials", "source_ssh", "dest_ssh", "mismatch", *keys):
                 with self.subTest(failure=failure):
                     output.write_text("")
                     result = subprocess.run(
                         ["tests/lab/prepare-run.sh", "nightly-123-1"], cwd=ROOT, timeout=5,
                         env=dict(HOME=directory, PATH=directory + os.pathsep + os.defpath,
+                                 LAB_SOURCE_MGMT="source", LAB_DEST_MGMT="dest",
                                  LAB_SOURCE_DATA="s3_source", LAB_DEST_DATA="s3_destination",
                                  GITHUB_OUTPUT=str(output), FAIL=failure), capture_output=True, text=True,
                     )
                     self.assertEqual(result.returncode, int(failure != "none"), result)
-                    expected = {key: "failure" if key == failure else "success" for key in keys
-                                if failure != "credentials" or not key.startswith("s3_")}
+                    failed = {"credentials": keys[2:], "source_ssh": ("s3_source",),
+                              "dest_ssh": ("s3_destination",)}.get(failure, (failure,))
+                    expected = {key: "failure" if key in failed else "success" for key in keys}
                     self.assertEqual(dict(line.split("=") for line in output.read_text().splitlines()), expected)
 
     def test_standalone_contracts_consume_only_their_own_preparation(self):

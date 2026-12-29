@@ -26,45 +26,51 @@ LAB_HDFS_DATANODE2_HOST="${LAB_HDFS_DATANODE2_HOST:-10.131.9.32}"
 LAB_HDFS_DATANODE1_DATA="${LAB_HDFS_DATANODE1_DATA:-10.10.1.31}"
 LAB_HDFS_DATANODE2_DATA="${LAB_HDFS_DATANODE2_DATA:-10.10.1.32}"
 
-load_s3_credentials_from_rustfs() {
+read_s3_credentials() {
+  local host="$1" raw
+  local -n pair="$2"
   if [[ -n "${LAB_S3_ACCESS_KEY:-}" || -n "${LAB_S3_SECRET_KEY:-}" ]]; then
-    return
+    pair=("${LAB_S3_ACCESS_KEY:-}" "${LAB_S3_SECRET_KEY:-}")
+  else
+    raw="$(ssh_lab_root "$host" \
+      ". /etc/default/rustfs && printf '%s\\n%s\\n' \"\$RUSTFS_ACCESS_KEY\" \"\$RUSTFS_SECRET_KEY\"")" || return 2
+    mapfile -t pair <<<"$raw"
   fi
-
-  local -a source_credentials destination_credentials
-  mapfile -t source_credentials < <(
-    ssh_lab_root "$LAB_SOURCE_MGMT" \
-      ". /etc/default/rustfs; printf '%s\\n%s\\n' \"\$RUSTFS_ACCESS_KEY\" \"\$RUSTFS_SECRET_KEY\""
-  )
-  mapfile -t destination_credentials < <(
-    ssh_lab_root "$LAB_DEST_MGMT" \
-      ". /etc/default/rustfs; printf '%s\\n%s\\n' \"\$RUSTFS_ACCESS_KEY\" \"\$RUSTFS_SECRET_KEY\""
-  )
-  [[ "${#source_credentials[@]}" == 2 && "${#destination_credentials[@]}" == 2 ]] || {
-    echo "failed to load complete RustFS credentials" >&2
-    return 2
-  }
-  [[ "${source_credentials[0]}" == "${destination_credentials[0]}" &&
-    "${source_credentials[1]}" == "${destination_credentials[1]}" ]] || {
-    echo "source and destination RustFS credentials differ" >&2
-    return 2
-  }
-  export LAB_S3_ACCESS_KEY="${source_credentials[0]}"
-  export LAB_S3_SECRET_KEY="${source_credentials[1]}"
-}
-
-require_s3_credentials() {
-  load_s3_credentials_from_rustfs || return 2
-  if [[ -z "${LAB_S3_ACCESS_KEY:-}" || -z "${LAB_S3_SECRET_KEY:-}" ]]; then
+  if [[ "${#pair[@]}" != 2 || -z "${pair[0]}" || -z "${pair[1]}" ]]; then
     echo "Both LAB_S3_ACCESS_KEY and LAB_S3_SECRET_KEY are required" >&2
     return 2
   fi
+}
+
+s3_credentials_match() {
+  local -n source_pair="$1" destination_pair="$2"
+  [[ "${source_pair[0]}" == "${destination_pair[0]}" &&
+     "${source_pair[1]}" == "${destination_pair[1]}" ]] || {
+    echo "source and destination RustFS credentials differ" >&2
+    return 2
+  }
+}
+
+export_s3_credentials() {
+  local -n pair="$1"
+  export LAB_S3_ACCESS_KEY="${pair[0]}" LAB_S3_SECRET_KEY="${pair[1]}"
 
   # S3 lab traffic uses private data-plane addresses and must not traverse the
   # runner's optional outbound HTTP proxy.
   local lab_no_proxy="$LAB_SOURCE_DATA,$LAB_DEST_DATA,$LAB_WORKER_DATA"
   export no_proxy="${no_proxy:+$no_proxy,}$lab_no_proxy"
   export NO_PROXY="${NO_PROXY:+$NO_PROXY,}$lab_no_proxy"
+}
+
+# Single-endpoint callers pass their management host. Matrix callers need a shared pair.
+require_s3_credentials() {
+  local -a credentials other
+  read_s3_credentials "${1:-$LAB_SOURCE_MGMT}" credentials || return 2
+  if (( $# == 0 )); then
+    read_s3_credentials "$LAB_DEST_MGMT" other || return 2
+    s3_credentials_match credentials other || return 2
+  fi
+  export_s3_credentials credentials
 }
 
 # Callers supply a validated run prefix. Attempt both operations even after a partial failure.

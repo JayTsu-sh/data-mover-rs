@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
-require_s3_credentials
+require_s3_credentials "$LAB_SOURCE_MGMT"
 run_id="${1:?run id required (nightly-* or release-*)}"
 validate_run_id "$run_id"
 prefix="ci/$run_id/s3-architecture"

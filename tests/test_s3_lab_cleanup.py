@@ -26,13 +26,17 @@ class CleanupTests(unittest.TestCase):
         script = (ROOT / "tests/lab/cleanup-run.sh").read_text()
         (lab / "cleanup-run.sh").write_text(script.replace("/tmp/data-mover-lab/", "$HOME/runs/"))
         self.env = dict(PATH=str(self.home) + os.pathsep + os.defpath, HOME=str(self.home),
+                        LAB_SOURCE_MGMT="source-mgmt", LAB_DEST_MGMT="dest-mgmt",
                         LAB_SOURCE_DATA="source", LAB_DEST_DATA="dest")
         self.env["GIT_DIR"] = subprocess.check_output(
             ["git", "rev-parse", "--absolute-git-dir"], cwd=ROOT, text=True
         ).strip()
         (self.home / "ssh").write_text("""#!/bin/bash
 case "${!#}" in
-    *rustfs*) [[ -z ${NO_CREDS:-} ]] || exit 1; printf 'test-id\\ntest-secret\\n' ;;
+    *rustfs*)
+        [[ -z ${NO_CREDS:-} ]] || exit 1
+        [[ "$*" != *"@${FAIL_MGMT:-none}-mgmt "* ]] || exit 1
+        printf 'test-id\\ntest-secret\\n' ;;
     *'/srv/nfs/'*) echo cleaned >> nfs ;;
 esac
 """)
@@ -117,6 +121,27 @@ if sys.argv[1] == 'delete-prefix':
                     f"{host} {operation} ci/{RUN}/" for host in ("source", "dest")
                     for operation in ("abort-multipart-prefix", "delete-prefix")
                 ])
+
+    def test_contract_only_needs_source_credentials(self):
+        result = self.run_lab("run-s3-architecture-contract.sh", FAIL_MGMT="dest")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_one_unreachable_management_host_does_not_block_other_cleanup(self):
+        for failed, reachable in (("source", "dest"), ("dest", "source")):
+            with self.subTest(failed=failed):
+                calls = self.home / "calls"
+                calls.write_text("")
+                result = self.run_lab("cleanup-run.sh", "--non-hdfs", FAIL_MGMT=failed)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls.read_text().splitlines(), [
+                    f"{reachable} {op} ci/{RUN}/" for op in ("abort-multipart-prefix", "delete-prefix")
+                ])
+
+    def test_explicit_credentials_do_not_require_management_access(self):
+        result = self.run_lab("cleanup-run.sh", "--non-hdfs", NO_CREDS="1",
+                              LAB_S3_ACCESS_KEY="test-id", LAB_S3_SECRET_KEY="test-secret")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len((self.home / "calls").read_text().splitlines()), 4)
 
     def test_missing_credentials_fail_without_blocking_nfs_cleanup(self):
         for overrides in ({"NO_CREDS": "1"}, {"LAB_S3_ACCESS_KEY": "partial"}):

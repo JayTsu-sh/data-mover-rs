@@ -43,13 +43,12 @@ for host in "$LAB_SOURCE_MGMT" "$LAB_DEST_MGMT" "$LAB_WORKER_MGMT"; do
 done
 
 # This step runs in a fresh process, so credentials discovered by prepare-run are gone.
-if require_s3_credentials; then
-  for endpoint in "$LAB_SOURCE_DATA" "$LAB_DEST_DATA"; do
-    cleanup_s3_prefix "$endpoint" "$LAB_S3_BUCKET" "ci/$run_id" || cleanup_status=1
-  done
-else
-  cleanup_status=1
-fi
+cleanup_s3_endpoint() (
+  require_s3_credentials "$1" || return 1
+  cleanup_s3_prefix "$2" "$LAB_S3_BUCKET" "ci/$run_id"
+)
+cleanup_s3_endpoint "$LAB_SOURCE_MGMT" "$LAB_SOURCE_DATA" || cleanup_status=1
+cleanup_s3_endpoint "$LAB_DEST_MGMT" "$LAB_DEST_DATA" || cleanup_status=1
 
 # A pending reconciliation owns the run directory: removing it would destroy the
 # receipt the operator still needs.

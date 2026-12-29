@@ -998,11 +998,12 @@ contract tests until a real SMB service is added.
 
 The self-hosted runner may provide `LAB_S3_ACCESS_KEY` and
 `LAB_S3_SECRET_KEY`. When both are absent, the lab reads the active values from
-`/etc/default/rustfs` over the existing root SSH channel, verifies that source
-and destination use the same credentials, and exports them only to the current
-test process. The non-HDFS cleanup step loads them again in its own process. Incomplete
-or missing credentials fail cleanup while the independent NFS cleanup still runs. Credentials must not be
-committed, printed, or written to artifacts.
+`/etc/default/rustfs` over the existing root SSH channel. Bucket preparation
+and cleanup load each endpoint's credentials independently. The standard S3
+contract needs only the source host. The full matrix requires matching credentials
+on both hosts. Missing credentials fail the affected operation while cleanup
+continues on the other endpoint and NFS. Credentials stay in the test process
+and must never be committed, printed, or written to artifacts.
 
 Both S3 contract scripts put the run prefix in the storage URL. The source key
 `objects/published.bin` and the native destination `copy-target/objects/published.bin`
