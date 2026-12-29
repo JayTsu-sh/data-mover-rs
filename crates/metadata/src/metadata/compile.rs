@@ -28,23 +28,30 @@ pub fn compile_copied_metadata_plan(
     entry_kind: EntryKind,
 ) -> Result<MetadataPlan, MetadataPlanError> {
     let policy = request.policies.get(MetadataFamily::Timestamps);
-    if matches!(
-        policy,
-        MetadataPolicy::RequireExact | MetadataPolicy::AllowKnownLoss
-    ) && let TimestampTargetCapability::Supported(target) = request.target.timestamps
+    if policy != MetadataPolicy::Omit
+        && let TimestampTargetCapability::Supported(target) = request.target.timestamps
         && target.modified
         && let Some(times) = request.observations.timestamps().value()
         && times.modified.is_none()
-        && *times != NO_TIMES
     {
-        return Err(MetadataPlanError::new(
-            MetadataFamily::Timestamps,
-            policy,
-            RefusalCause::SourceObservationFailed {
-                class: FailureClass::Protocol,
-                transience: Transience::Permanent,
-            },
-        ));
+        // A usable atime/ctime can coexist with the failure to obtain mtime.
+        // Preserve its cause just as for a failed family without a partial value.
+        let failure = request
+            .observations
+            .failures()
+            .find(|failure| failure.family == MetadataFamily::Timestamps)
+            .map(|failure| (failure.class, failure.transience))
+            .or_else(|| {
+                (policy != MetadataPolicy::BestEffort && *times != NO_TIMES)
+                    .then_some((FailureClass::Protocol, Transience::Permanent))
+            });
+        if let Some((class, transience)) = failure {
+            return Err(MetadataPlanError::new(
+                MetadataFamily::Timestamps,
+                policy,
+                RefusalCause::SourceObservationFailed { class, transience },
+            ));
+        }
     }
     let mut plan = compile_copied_observations(
         request,

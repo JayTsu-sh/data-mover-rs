@@ -444,3 +444,39 @@ fn dropping_the_only_observed_time_never_queues_an_empty_write() {
         )]
     );
 }
+
+#[test]
+fn copy_preserves_the_cause_of_failed_missing_mtime() {
+    let stamp = StorageTimestamp::new(1_000_000_000, TimePrecision::Nanoseconds).unwrap();
+    for (accessed, changed) in [(None, None), (Some(stamp), None), (None, Some(stamp))] {
+        let mut facts = MetadataObservations::default();
+        facts.set_timestamps(MetadataObservation::Failed {
+            class: FailureClass::PermissionDenied,
+            transience: Transience::Permanent,
+        });
+        if accessed.is_some() || changed.is_some() {
+            facts.retain_failure(MetadataFamily::Timestamps);
+            facts.set_timestamps(value(TimestampMetadata {
+                accessed,
+                changed,
+                modified: None,
+                created: None,
+            }));
+        }
+        for policy in [
+            MetadataPolicy::RequireExact,
+            MetadataPolicy::AllowKnownLoss,
+            MetadataPolicy::BestEffort,
+        ] {
+            let result = compile_copy_times(&facts, mtime_target(), policy);
+            assert_eq!(
+                result.unwrap_err().cause(),
+                RefusalCause::SourceObservationFailed {
+                    class: FailureClass::PermissionDenied,
+                    transience: Transience::Permanent
+                }
+            );
+        }
+        assert!(compile_copy_times(&facts, mtime_target(), MetadataPolicy::Omit).is_ok());
+    }
+}
