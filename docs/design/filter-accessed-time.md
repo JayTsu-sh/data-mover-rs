@@ -61,6 +61,12 @@ An exclude OR must retain a subtree exclusion from either side. In
 A missing mtime leaves them eligible for individual checks. Both results hold
 in either operand order. Files keep their short-circuit behavior.
 
+A negated path can change below a directory. With the exclude
+`accessed < 7d or path != 'k/**/keep'`, a recently accessed `k/a` stays hidden
+while an old `k/a/keep` remains eligible and an old `k/a/drop` is excluded.
+A suffix mismatch after `**` gives only a partial directory match in an exclude.
+A disjoint fixed prefix or an independent subtree exclusion can still prune.
+
 Each `dir_date` leaf under an include OR checks the dated components of the parent
 path relative to the traversal root. A sibling can keep a subtree open without
 reactivating a date branch that already rejected an ancestor. For example,
@@ -188,7 +194,9 @@ changes are accepted rather than bridged:
   empty. Rust callers constructing timestamp literals must supply `changed`,
   using `None` when unobserved. Never write the observed change time back.
 - The traversal checkpoint format stays unchanged. Its DSL selection key uses
-  `data-mover DSL traversal filter v6` when a previous short circuit could skip a
+  `data-mover DSL traversal filter v7` for excludes containing a negated path
+  with a suffix after `**`. Earlier versions could prune eligible descendants.
+  Otherwise it uses v6 when a previous short circuit could skip a
   `path` or `dir_date` predicate. This covers the right subtree of an include AND
   outside any OR, the right subtree of an exclude OR and the entire include when
   an exclude is present. The test is structural and independent of the data.
@@ -294,7 +302,9 @@ See the [transfer recovery requirements](../architecture/storage-transfer-archit
   including a disjoint fixed prefix before `**` and a suffix that can still match at depth.
   Nested AND and exclude OR cases check both predicate orders and pruning counts.
   Date cases resume from each saved checkpoint and check the selected files under
-  rejected and nested dated directories. Both orders reject affected v4 and v5
+  rejected and nested dated directories. Negated paths with a globstar suffix
+  cover both OR orders, nested AND and resume. Only Unordered permits replay of
+  entries across a checkpoint. Both orders reject affected v4, v5 and v6
   selection keys even with the same expressions, dependencies and clock anchor.
   Each session checks its own emitted count and balanced totals, including any replay.
   Both orders also exercise pre-epoch directory timestamps with `==` and `!=`.

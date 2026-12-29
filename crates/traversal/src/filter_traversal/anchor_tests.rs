@@ -90,6 +90,12 @@ fn selection_key_changes_only_for_affected_filter_rules() {
             6,
         ),
         (None, Some("name == pick or accessed < 7d"), 4),
+        (None, Some("accessed < 7d or path != 'k/**/keep'"), 7),
+        (None, Some("path != 'k/**/keep' or accessed < 7d"), 7),
+        (None, Some("path != '**/keep'"), 7),
+        (Some("path != 'k/**/keep'"), None, 4),
+        (None, Some("path != 'k/**'"), 4),
+        (None, Some("path != 'k/keep'"), 4),
         (Some("path == k or (accessed < 7d and path == j)"), None, 5),
     ] {
         let filter = DslTraversalFilter::parse(include, exclude).assert_value("filter");

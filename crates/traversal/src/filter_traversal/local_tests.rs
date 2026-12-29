@@ -156,6 +156,42 @@ async fn negative_path_rechecks_the_wildcard_suffix_in_both_orders() -> io::Resu
 }
 
 #[tokio::test]
+async fn negative_path_excludes_recheck_globstar_descendants_on_resume() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("k/a");
+    std::fs::create_dir_all(&dir)?;
+    let now = now_secs();
+    let old = FileTime::from_unix_time(now - 60 * 86_400, 0);
+    for name in ["keep", "drop"] {
+        let file = dir.join(name);
+        std::fs::write(&file, b"old")?;
+        set_file_atime(&file, old)?;
+    }
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        for exclude in [
+            "accessed < 7d or path != 'k/**/keep'",
+            "path != 'k/**/keep' or accessed < 7d",
+            "type == dir or path != 'k/**/keep'",
+            "type == dir or (path == k and path != 'k/**/keep')",
+            "(path != 'k/**/keep' and path == k) or type == dir",
+            "type == dir or path == 'k/a/drop'",
+        ] {
+            let make = || anchored_filters(order, now, None, Some(exclude));
+            let full = scan(root.path(), make()).await?;
+            let totals = assert_completed(&full);
+            assert_eq!(full.paths, ["k/a/keep"], "{order:?}: {exclude}");
+            assert_eq!((totals.listed, totals.pruned_dirs), (4, 0));
+            assert!(full.saved.iter().any(|(seen, _)| seen.is_empty()));
+            for (delivered, checkpoint) in full.saved {
+                let resumed = scan(root.path(), make().resume_from(checkpoint)).await?;
+                assert_resumed_paths(order, delivered, resumed, &full.paths);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn path_or_prunes_disjoint_prefixes_but_keeps_possible_globstar_matches() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     std::fs::create_dir_all(root.path().join("x/y"))?;
@@ -614,6 +650,8 @@ async fn directory_pruning_refuses_checkpoints_with_the_old_selection_key() -> i
     std::fs::create_dir(root.path().join("k"))?;
     let anchor = now_secs();
     for (include, exclude, version) in [
+        (None, Some("accessed < 7d or path != 'k/**/keep'"), 6),
+        (None, Some("path != 'k/**/keep' or type == dir"), 4),
         (
             Some("(path == k or accessed < 7d) and dir_date <= 20240301"),
             None,

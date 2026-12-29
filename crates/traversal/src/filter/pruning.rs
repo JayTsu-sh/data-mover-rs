@@ -1,5 +1,16 @@
 use super::{CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterMode};
 
+impl FilterCondition {
+    // A suffix after ** can still match below a directory whose name misses it.
+    pub(super) fn is_negated_globstar_with_suffix(&self) -> bool {
+        matches!(self, Self::Path {
+            operator: CompareOp::Ne,
+            pattern_after_wildcard,
+            ..
+        } if !pattern_after_wildcard.is_empty())
+    }
+}
+
 impl FilterExpression {
     /// Select the newest rule that can affect this pair of ordered expressions.
     /// Before v6, an entry-only decision could skip a path or date subtree constraint.
@@ -19,6 +30,12 @@ impl FilterExpression {
                     let branch = FilterMode::IncludeOrBranch;
                     5.max(visit(left, branch, could_skip))
                         .max(visit(right, branch, could_skip))
+                }
+                FilterASTNode::Condition(condition)
+                    if mode == FilterMode::Exclude
+                        && condition.is_negated_globstar_with_suffix() =>
+                {
+                    7
                 }
                 FilterASTNode::Condition(
                     FilterCondition::Path { .. } | FilterCondition::DirDate { .. },
@@ -189,6 +206,22 @@ mod tests {
                 decision(include, exclude, "k/a/blocked", "file", None).0,
                 "{include}"
             );
+        }
+    }
+
+    #[test]
+    fn negated_globstar_excludes_prune_only_proven_subtrees() {
+        let exclude = "path != 'k/**/keep'";
+        let check = |path, text| decision("type == dir", Some(text), path, "dir", None);
+        assert_eq!(check("k/a", exclude), (true, true, true));
+        assert_eq!(check("k/a/keep", exclude), (false, true, true));
+        assert_eq!(check("unrelated", exclude), (true, false, false));
+        // An independent positive path exclusion still prunes the subtree.
+        for text in [
+            "path != 'k/**/keep' or path == k",
+            "path == k or path != 'k/**/keep'",
+        ] {
+            assert_eq!(check("k/a", text), (true, false, false));
         }
     }
 

@@ -1194,6 +1194,14 @@ impl FilterExpression {
                         MatchResult::Match(_) | MatchResult::PartialMatch => {
                             MatchResult::MisMatch(MisMatchAddon::Other)
                         }
+                        // A ** suffix can match a descendant. Hide the directory but
+                        // keep filtering below it, including inside an exclusion AND.
+                        MatchResult::MisMatch(MisMatchAddon::Other)
+                            if mode == FilterMode::Exclude
+                                && condition.is_negated_globstar_with_suffix() =>
+                        {
+                            MatchResult::PartialMatch
+                        }
                         MatchResult::MisMatch(_) => MatchResult::Match(MatchAddon::Path),
                         MatchResult::LazyMatch => MatchResult::LazyMatch,
                     },
