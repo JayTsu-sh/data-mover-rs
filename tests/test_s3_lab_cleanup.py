@@ -386,6 +386,52 @@ class MultipartCleanupTests(unittest.TestCase):
                         self.assertFalse({"DeleteObject", "DeleteObjects", "AbortMultipartUpload"} & set(calls))
                         self.assertEqual(calls.count(api), 2)
 
+    def test_sdk_requires_lossless_key_decoding_for_the_entire_page(self):
+        header = "<EncodingType>url</EncodingType><IsTruncated>false</IsTruncated>"
+        for api, tag, identifier in (
+            ("ListObjectsV2", "Contents", ""),
+            ("ListObjectVersions", "Version", "<VersionId>null</VersionId>"),
+            ("ListObjectVersions", "DeleteMarker", "<VersionId>v</VersionId>"),
+            ("ListMultipartUploads", "Upload", "<UploadId>id</UploadId>"),
+        ):
+            def entry(key):
+                return f"<{tag}><Key>{self.prefix}{key}</Key>{identifier}</{tag}>"
+
+            for key in ("x%FF", "%c0%af", "%", "%0", "%GG"):
+                with self.subTest(tag=tag, key=key):
+                    calls = []
+                    page = header + entry("ok") + entry(key)
+                    with self.assertRaisesRegex(SystemExit, "cleanup failed"):
+                        self.sdk_cleanup(api, [page], calls, single=tag != "DeleteMarker")
+                    self.assertFalse({"DeleteObject", "DeleteObjects", "AbortMultipartUpload"} & set(calls))
+                    self.assertEqual(calls.count(api), 2)
+            # The SDK does not URL-decode MPU listings. Never abort a literal
+            # percent-encoded key when the page advertises another identity.
+            if tag == "Upload":
+                with self.assertRaisesRegex(SystemExit, "cleanup failed"):
+                    self.sdk_cleanup(api, [header + entry("x%20y")], [])
+            else:
+                # Botocore interprets a raw plus as a space.
+                with self.assertRaisesRegex(SystemExit, "cleanup failed"):
+                    self.sdk_cleanup(api, [header + entry("a+b")], [])
+                calls = []
+                self.sdk_cleanup(api, [header + entry("x%EF%BF%BD") + entry("%25FF%2B%20")], calls)
+                self.assertEqual(calls.count("DeleteObject"), 2)
+            calls = []
+            self.sdk_cleanup(api, ["<IsTruncated>false</IsTruncated>" + entry("x%FF")], calls)
+            self.assertIn("AbortMultipartUpload" if tag == "Upload" else "DeleteObject", calls)
+
+    def test_sdk_rejects_ambiguous_encoding_and_lossy_cursor_before_deletion(self):
+        valid = f"<Version><Key>{self.prefix}a</Key><VersionId>v</VersionId></Version>"
+        for header in ("<EncodingType>other</EncodingType><IsTruncated>false</IsTruncated>",
+                       "<EncodingType>url</EncodingType><IsTruncated>true</IsTruncated>"
+                       "<NextKeyMarker>x%ff</NextKeyMarker>"):
+            with self.subTest(header=header):
+                calls = []
+                with self.assertRaisesRegex(SystemExit, "cleanup failed"):
+                    self.sdk_cleanup("ListObjectVersions", [header + valid], calls)
+                self.assertNotIn("DeleteObject", calls)
+
     def test_sdk_url_decoding_failure_preserves_previous_page_and_rechecks(self):
         for entry in ("Contents", "Version", "DeleteMarker"):
             versioned = entry != "Contents"

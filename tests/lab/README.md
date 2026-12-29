@@ -1075,8 +1075,10 @@ Any bucket or prefix echoed by the service must match the request on every page,
 including empty pages. The helper checks both bucket fields in the original XML
 because the SDK can omit unmodeled fields. It compares the decoded prefix
 with the request. Each entry must have one nonempty text key and, where
-applicable, one text version or upload ID. A malformed or mixed-scope page
-cannot authorize any deletion or abort. If the SDK fails to decode the next
+applicable, one text version or upload ID. For URL-encoded listings, the
+helper strictly decodes percent escapes and UTF-8 in keys, prefixes and next
+key markers. The result must match what the SDK will use. A malformed,
+ambiguous or mixed-scope page cannot authorize any deletion or abort. If the SDK fails to decode the next
 page, cleanup still processes the previously confirmed page and runs the
 independent final checks.
 Cleanup still tries independent upload keys and reports the failed listing.

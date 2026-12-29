@@ -2,10 +2,12 @@
 import argparse
 import hashlib
 import os
+import re
 import xml.etree.ElementTree as ET
 from collections import Counter
 from contextlib import contextmanager
 from functools import partial
+from urllib.parse import unquote
 
 import boto3
 from botocore.config import Config
@@ -41,9 +43,23 @@ def scalar(parent, name, *, required=False, reason="invalid response field"):
     return fields[0].text or ""
 
 
+def check_key(raw, actual, encoding):
+    # Botocore may replace malformed UTF-8 with U+FFFD or leave an encoded
+    # field untouched. Only authorize the exact identity from the wire.
+    if encoding == "url":
+        if re.search(r"%(?![0-9A-Fa-f]{2})", raw):
+            raise InvalidListing("invalid key escape")
+        raw = unquote(raw, errors="strict")
+    if raw != actual:
+        raise InvalidListing("key decoding mismatch")
+
+
 def check_listing_xml(root, parsed, bucket):
     # The SDK drops unmodeled fields and can truncate mixed content to the
     # first text node. Validate structure before trusting decoded identifiers.
+    encoding = scalar(root, "EncodingType")
+    if encoding not in (None, "url"):
+        raise InvalidListing("invalid encoding")
     for field in ("Bucket", "Name", "Prefix"):
         echo = scalar(root, field, reason="response scope mismatch")
         if echo is None:
@@ -51,9 +67,14 @@ def check_listing_xml(root, parsed, bucket):
         # read_listing compares the SDK-decoded prefix, which may be URL-encoded.
         if (field == "Prefix" and field not in parsed) or (field != "Prefix" and echo != bucket):
             raise InvalidListing("response scope mismatch")
+        if field == "Prefix":
+            check_key(echo, parsed[field], encoding)
+    marker = scalar(root, "NextKeyMarker")
+    if marker is not None:
+        check_key(marker, parsed.get("NextKeyMarker"), encoding)
     if scalar(root, "IsTruncated", required=True) not in ("true", "false"):
         raise InvalidListing
-    for field in ("EncodingType", "KeyCount", "NextContinuationToken", "NextKeyMarker",
+    for field in ("KeyCount", "NextContinuationToken",
                   "NextVersionIdMarker", "NextUploadIdMarker"):
         scalar(root, field)
     for tag, field, identifier in (
@@ -63,10 +84,12 @@ def check_listing_xml(root, parsed, bucket):
         entries = root.findall("{*}" + tag)
         if len(entries) != len(parsed.get(field, [])):
             raise InvalidListing
-        for entry in entries:
-            scalar(entry, "Key", required=True)
-            if identifier:
-                scalar(entry, identifier, required=True)
+        for entry, item in zip(entries, parsed.get(field, [])):
+            if not isinstance(item, dict):
+                raise InvalidListing
+            check_key(scalar(entry, "Key", required=True), item.get("Key"), encoding)
+            if identifier and scalar(entry, identifier, required=True) != item.get(identifier):
+                raise InvalidListing("identifier mismatch")
 
 
 def check_cleanup_response(model, http_response, *, bucket, **kwargs):
