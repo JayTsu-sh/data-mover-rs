@@ -363,7 +363,7 @@ pub(super) fn observe_listed(
             }
             Listed::Observed(assemble(descriptor, metadata, None).map(Box::new))
         }
-        Some(Err(failure)) => Listed::Observed(Err(failure.into())),
+        Some(Err(failure)) => Listed::Observed(Err(failure)),
         None => Listed::Unobserved(Box::new(descriptor)),
     }
 }
@@ -709,16 +709,6 @@ async fn observe_metadata(
     } else {
         let inline = metadata::inline(metadata_role, descriptor, plan)?;
         let requested = metadata::io_plan(plan, &inline, metadata_role.observation_capabilities());
-        // A second lookup can fail outright or leave a required family
-        // unsatisfied. Keep earlier optional failures even if no entry follows.
-        // Required failures are reported through the child failure itself.
-        let mut observations =
-            super::output::metadata_failures(&descriptor.path, descriptor.version(), &inline);
-        observations.retain(|f| plan.mode(f.family) != ObservationMode::Required);
-        let with_inline = |failure| ObservationError {
-            failure,
-            observations,
-        };
         let observed = match metadata_role
             .observe(&descriptor.path, requested)
             .await
@@ -748,15 +738,13 @@ async fn observe_metadata(
             }
             result => result,
         };
-        observed
-            .and_then(|observed| {
-                metadata::validate(
-                    descriptor,
-                    plan,
-                    metadata::merge(inline, observed, requested),
-                )
-            })
-            .map_err(with_inline)?
+        let observed =
+            observed.map_err(|failure| metadata::rejection(descriptor, plan, &inline, failure))?;
+        metadata::validate(
+            descriptor,
+            plan,
+            metadata::merge(inline, observed, requested),
+        )?
     };
     Ok(metadata)
 }

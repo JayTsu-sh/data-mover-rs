@@ -129,8 +129,12 @@ pub(in crate::traversal::storage) async fn dependencies(
         &facts.consumer.stopped,
         |error| error,
         |source| async move {
-            let data =
-                dependency_without_io(source.metadata.as_ref(), plan, descriptor).transpose()?;
+            let data = dependency_without_io(source.metadata.as_ref(), plan, descriptor)
+                .transpose()
+                .map_err(|error| {
+                    facts.record(error.observations);
+                    error.failure
+                })?;
             if let Some(values) = &data {
                 facts.record(metadata_failures(
                     &descriptor.path,

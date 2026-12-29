@@ -3,7 +3,10 @@
 use super::*;
 use crate::model::{MetadataObservationFailure, MetadataObservationParts};
 
+#[derive(Default)]
 struct InlineFailure {
+    unmapped: bool,
+    lookup_failure: bool,
     timestamps: Option<TimestampMetadata>,
 }
 
@@ -17,9 +20,15 @@ impl Metadata for InlineFailure {
 
     fn observe_listed(
         &self,
-        _descriptor: &SourceDescriptor,
+        descriptor: &SourceDescriptor,
         plan: ObservationPlan,
     ) -> Option<Result<MetadataObservations, StorageRoleFailure>> {
+        if self.unmapped && plan.ownership_mode() == M::Required {
+            return Some(Err(StorageRoleFailure::Entry(entry_failure(
+                &descriptor.path,
+                FailureClass::Unsupported,
+            ))));
+        }
         if plan.ownership_mode().permits_io() {
             return None;
         }
@@ -64,8 +73,9 @@ impl Metadata for InlineFailure {
         assert_eq!(plan, ObservationPlan::default().with_ownership_mode(owner));
         let mut observed = MetadataObservations::default();
         observed.set_ownership_mode(fetched_owner(match owner {
-            M::BestEffort => Reply::Value,
-            M::Required => Reply::Failed,
+            M::BestEffort if !self.lookup_failure => Reply::Value,
+            M::BestEffort | M::Required => Reply::Failed,
+
             _ => unreachable!("inline metadata must not trigger I/O"),
         }));
         Ok(observed)
@@ -125,7 +135,7 @@ fn assert_observation_case(
 async fn observation_case(order: TraversalOrder, inline: bool, emit: bool) {
     let mut fixture = fixture(false, S::Supported, Reply::Failed, None);
     if inline {
-        fixture.source.metadata = Arc::new(InlineFailure { timestamps: None });
+        fixture.source.metadata = Arc::new(InlineFailure::default());
     }
     let filter = Arc::new(depends(F::Tags, emit));
     let (items, outcome) = run(
@@ -278,6 +288,8 @@ async fn a_timestamp_only_fallback_reports_failure_while_the_filter_receives_its
         for emit in [false, true] {
             let mut fixture = fixture(false, S::Supported, Reply::Failed, None);
             fixture.source.metadata = Arc::new(InlineFailure {
+                unmapped: false,
+                lookup_failure: false,
                 timestamps: Some(times()),
             });
             let filter = Arc::new(depends(F::Timestamps, emit));
@@ -812,6 +824,8 @@ async fn fetching_owner_does_not_relax_required_timestamps() {
 fn missing_mtime() -> Fixture {
     let mut fixture = fixture(false, S::Supported, Reply::Value, None);
     fixture.source.metadata = Arc::new(InlineFailure {
+        unmapped: false,
+        lookup_failure: false,
         timestamps: Some(TimestampMetadata {
             accessed: times().modified,
             modified: None,
@@ -857,5 +871,65 @@ async fn failed_owner_lookup_keeps_the_earlier_optional_timestamp_failure() {
                 (None, FailureClass::PermissionDenied)
             ]
         );
+    }
+}
+
+#[tokio::test]
+async fn sibling_failures_survive_required_rejection() {
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        for (unmapped, time, owner, filter) in [
+            (false, M::Required, M::BestEffort, None),
+            (false, M::BestEffort, M::BestEffort, None),
+            (true, M::InlineOnly, M::Required, Some("accessed > 7d")),
+            (true, M::InlineOnly, M::Required, Some("accessed < 7d")),
+        ] {
+            let mut fixture = fixture(false, S::Supported, Reply::Value, None);
+            fixture.source.metadata = Arc::new(InlineFailure {
+                lookup_failure: true,
+                unmapped,
+                timestamps: Some(TimestampMetadata {
+                    accessed: times().modified,
+                    modified: None,
+                    changed: None,
+                    created: None,
+                }),
+            });
+            let mut req = TraversalRequest::new(StoragePath::root())
+                .order(order)
+                .observation_plan(
+                    ObservationPlan::default()
+                        .with_timestamps(time)
+                        .with_ownership_mode(owner),
+                );
+            if filter.is_some() {
+                req = req.filter(Arc::new(
+                    crate::DslTraversalFilter::parse(filter, None)
+                        .unwrap_or_else(|e| panic!("{e}"))
+                        .with_time_anchor(30 * 86400),
+                ));
+            }
+            let (items, outcome) = run(&fixture.source, req).await;
+            let Ok(TraversalOutcome::Completed(done)) = outcome else {
+                panic!("{outcome:?}")
+            };
+            let errors: Vec<_> = items
+                .iter()
+                .filter_map(|item| match item {
+                    TraversalItem::ObservationFailure(f) => Some((Some(f.family), f.class)),
+                    TraversalItem::Failure(f) => Some((None, f.failure.class())),
+                    _ => None,
+                })
+                .collect();
+            let owner_error = (Some(F::OwnershipMode), FailureClass::PermissionDenied);
+            let time_error = (Some(F::Timestamps), FailureClass::Protocol);
+            let expected = match (time, filter) {
+                (M::Required, _) => vec![owner_error, (None, FailureClass::Protocol)],
+                (M::BestEffort, _) => vec![owner_error, time_error],
+                (_, Some("accessed > 7d")) => vec![time_error, (None, FailureClass::Unsupported)],
+                _ => vec![time_error],
+            };
+            assert_eq!(errors, expected, "{order:?} {time:?} {filter:?}");
+            assert_eq!(done.totals.emitted, u64::from(time == M::BestEffort));
+        }
     }
 }

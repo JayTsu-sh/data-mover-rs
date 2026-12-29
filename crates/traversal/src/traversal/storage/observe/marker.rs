@@ -37,7 +37,7 @@ pub(super) fn listed(
                 .and_then(|marker| attach(metadata, directory, marker, plan))
                 .map(Box::new),
         ),
-        Some(Err(failure)) => Listed::Observed(Err(failure.into())),
+        Some(Err(failure)) => Listed::Observed(Err(failure)),
         None => {
             directory.listing.directory_marker = Some(Box::new(marker));
             Listed::Unobserved(Box::new(directory))

@@ -621,3 +621,56 @@ async fn failed_parent_observation_does_not_bypass_include_dates() {
         }
     }
 }
+
+#[tokio::test]
+async fn dated_exclusion_survives_failed_parent_observation() {
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        for failure_path in ["none", "20240501"] {
+            let source = StorageTraversalSource::with_roles(
+                Arc::new(DatedTree),
+                Arc::new(FailingAt {
+                    path: failure_path,
+                    inner: CountingMetadata::new(),
+                }),
+            );
+            for exclude in [
+                "dir_date == 20240501",
+                "path == 20240501",
+                "dir_date == 20240501 and type == dir",
+                "dir_date == 20240501 or name == other",
+            ] {
+                let filter = DslTraversalFilter::parse(Some("accessed < 7d"), Some(exclude))
+                    .assert_value("filter")
+                    .with_time_anchor(10);
+                let req = TraversalRequest::new(StoragePath::root())
+                    .order(order)
+                    .observation_plan(
+                        ObservationPlan::default().with_timestamps(ObservationMode::Required),
+                    )
+                    .filter(Arc::new(filter));
+                let (items, outcome) = super::events::drain(source.traverse(req)).await;
+                let TraversalOutcome::Completed(done) = outcome else {
+                    panic!("{outcome:?}")
+                };
+                let emitted: Vec<_> = items
+                    .iter()
+                    .filter_map(|item| {
+                        if let TraversalItem::Entry(e) = item {
+                            Some(e.path().as_str())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                assert_eq!(
+                    done.totals.failed_children,
+                    u64::from(failure_path != "none")
+                );
+                assert!(
+                    emitted.is_empty(),
+                    "{order:?} {failure_path} {exclude} {emitted:?}"
+                );
+            }
+        }
+    }
+}

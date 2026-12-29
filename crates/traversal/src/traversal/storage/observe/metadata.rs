@@ -1,6 +1,6 @@
 //! Reuse listed observations, authorize additional calls, and validate required results.
 
-use super::entry_failure;
+use super::{ObservationError, entry_failure};
 
 use crate::model::{
     EntryOperationFailure, FailureClass, MetadataCapabilities, MetadataFamily as F,
@@ -222,14 +222,57 @@ pub(super) fn validate_history(
             plan
         }
     });
-    validate(descriptor, relaxed, metadata)
+    validate(descriptor, relaxed, metadata).map_err(|error| error.failure)
+}
+
+/// The required failure belongs to the child. Report independent optional
+/// failures from the latest available snapshot exactly once before that child.
+pub(super) fn rejection(
+    descriptor: &SourceDescriptor,
+    plan: ObservationPlan,
+    metadata: &MetadataObservations,
+    failure: StorageRoleFailure,
+) -> ObservationError {
+    let mut observations =
+        super::super::output::metadata_failures(&descriptor.path, descriptor.version(), metadata);
+    observations.retain(|f| matches!(plan.mode(f.family), M::InlineOnly | M::BestEffort));
+    ObservationError {
+        failure,
+        observations,
+    }
+}
+
+// A role may reject a required family before returning any facts (e.g.
+// unmapped NFS ownership). Recover only independent, listed evidence. Never
+// request a lookup or downgrade the rejection into an optional failure.
+fn listed_rejection(
+    role: &dyn Metadata,
+    descriptor: &SourceDescriptor,
+    plan: ObservationPlan,
+    failure: StorageRoleFailure,
+) -> ObservationError {
+    let optional = F::ALL
+        .into_iter()
+        .fold(ObservationPlan::default(), |p, family| {
+            match plan.mode(family) {
+                M::InlineOnly | M::BestEffort => p.with(family, plan.mode(family)),
+                _ => p,
+            }
+        });
+    if optional != plan
+        && optional != ObservationPlan::default()
+        && let Ok(metadata) = inline(role, descriptor, optional)
+    {
+        return rejection(descriptor, optional, &metadata, failure);
+    }
+    failure.into()
 }
 
 pub(super) fn validate(
     descriptor: &SourceDescriptor,
     plan: ObservationPlan,
     metadata: impl Into<MetadataObservationParts>,
-) -> Result<MetadataObservations, StorageRoleFailure> {
+) -> Result<MetadataObservations, ObservationError> {
     let metadata = metadata
         .into()
         .build()
@@ -247,15 +290,20 @@ pub(super) fn validate(
             F::Timestamps => missing(metadata.timestamps()),
         };
         if let Some((class, transience)) = failure {
-            return Err(StorageRoleFailure::Entry(
-                EntryOperationFailure::new(
-                    descriptor.path.clone(),
-                    Operation::Observe,
-                    class,
-                    transience,
-                    format!("required metadata was not obtained: {family:?}"),
-                )
-                .unwrap_or_else(|_| unreachable!("static metadata diagnostic")),
+            return Err(rejection(
+                descriptor,
+                plan,
+                &metadata,
+                StorageRoleFailure::Entry(
+                    EntryOperationFailure::new(
+                        descriptor.path.clone(),
+                        Operation::Observe,
+                        class,
+                        transience,
+                        format!("required metadata was not obtained: {family:?}"),
+                    )
+                    .unwrap_or_else(|_| unreachable!("static metadata diagnostic")),
+                ),
             ));
         }
     }
@@ -266,7 +314,7 @@ pub(crate) fn without_io(
     role: &dyn Metadata,
     plan: ObservationPlan,
     descriptor: &SourceDescriptor,
-) -> Option<Result<MetadataObservations, StorageRoleFailure>> {
+) -> Option<Result<MetadataObservations, ObservationError>> {
     if plan == ObservationPlan::default() {
         return Some(Ok(MetadataObservations::default()));
     }
@@ -292,24 +340,28 @@ pub(crate) fn dependency_without_io(
     role: &dyn Metadata,
     plan: ObservationPlan,
     descriptor: &SourceDescriptor,
-) -> Option<Result<MetadataObservations, StorageRoleFailure>> {
+) -> Option<Result<MetadataObservations, ObservationError>> {
     if plan == ObservationPlan::default() {
         return Some(Ok(MetadataObservations::default()));
     }
     if !descriptor.listing.listing_only
         && let Some(answer) = role.observe_listed(descriptor, plan)
     {
-        return Some(answer.and_then(|metadata| {
-            validate(
-                descriptor,
-                plan,
-                apply_support(metadata, plan, role.observation_capabilities()),
-            )
-        }));
+        return Some(
+            answer
+                .map_err(|failure| listed_rejection(role, descriptor, plan, failure))
+                .and_then(|metadata| {
+                    validate(
+                        descriptor,
+                        plan,
+                        apply_support(metadata, plan, role.observation_capabilities()),
+                    )
+                }),
+        );
     }
     let metadata = match inline(role, descriptor, plan) {
         Ok(metadata) => metadata,
-        Err(error) => return Some(Err(error)),
+        Err(error) => return Some(Err(listed_rejection(role, descriptor, plan, error))),
     };
     if !descriptor.listing.listing_only
         && io_plan(plan, &metadata, role.observation_capabilities()).permits_io()
