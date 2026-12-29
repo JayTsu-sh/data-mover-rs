@@ -46,6 +46,23 @@ fn test_parse_accessed_absolute_and_relative() {
 }
 
 #[test]
+fn accessed_equality_uses_utc_days_across_the_unix_epoch() {
+    for (epoch, day) in [(-1, "19691231"), (0, "19700101")] {
+        for date in ["19691231", "19700101"] {
+            for (op, expected) in [("==", day == date), ("!=", day != date)] {
+                let text = format!("accessed {op} {date}");
+                let expr = FilterExpression::parse(&text).assert_value("absolute date");
+                assert_eq!(
+                    evaluate_filter(&expr, &accessed_input(Some(epoch)), 0, FilterMode::Include),
+                    MatchResult::from_bool(expected),
+                    "{text} at {epoch}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn test_accessed_absolute_evaluation() {
     let expr = FilterExpression::parse("accessed >= \"2025-01-15\"")
         .assert_value("Failed to parse expression");
@@ -75,7 +92,7 @@ fn test_accessed_absolute_evaluation() {
         evaluate_filter(&expr, &accessed_input(None), now_epoch, FilterMode::Include),
         MatchResult::LazyMatch
     );
-    // 绝对日期等值按 UTC 日比较（含纪元前时间使用向下取整）
+    // 绝对日期等值按 UTC 日比较
     let eq = FilterExpression::parse("accessed == 20250115").assert_value("parse");
     assert_eq!(
         evaluate_filter(

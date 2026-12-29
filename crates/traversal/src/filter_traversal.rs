@@ -53,14 +53,9 @@ pub struct DslTraversalFilter {
 /// 此指纹不包含时钟；固定时钟模式的 checkpoint 在此基础上另绑定本轮时间。
 /// 实时模式继续在每次决策时读取时钟。
 ///
-/// Version 3 covers the time-value semantics (`accessed`, relative-day/date parsing) and the
-/// subtree admission gate from version 2. Old checkpoints may contain unsafe
-/// `filter_children = false` frontiers or decisions produced by the previous evaluation
-/// semantics and must be refused even when their expressions are identical.
-///
-/// A traversal without either expression decides the same under both versions, so it keeps
-/// the version 2 key: an unfiltered copy that could resume before still resumes instead of
-/// rescanning everything.
+/// Version 4 also refuses v3 frontiers that could have pruned a directory when only
+/// one branch of an OR ruled out its descendants. Earlier versions used different
+/// subtree admission and time comparison rules. Unfiltered traversals keep the v2 key.
 fn selection_key(
     match_expressions: Option<&FilterExpression>,
     exclude_expressions: Option<&FilterExpression>,
@@ -68,7 +63,7 @@ fn selection_key(
     let version = if match_expressions.is_none() && exclude_expressions.is_none() {
         "data-mover DSL traversal filter v2"
     } else {
-        "data-mover DSL traversal filter v3"
+        "data-mover DSL traversal filter v4"
     };
     let mut hasher = blake3::Hasher::new_derive_key(version);
     hasher.update(format!("{match_expressions:?}").as_bytes());

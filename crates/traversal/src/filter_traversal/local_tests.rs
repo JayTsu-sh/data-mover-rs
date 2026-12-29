@@ -139,6 +139,78 @@ async fn negative_path_rechecks_the_wildcard_suffix_in_both_orders() -> io::Resu
 }
 
 #[tokio::test]
+async fn path_or_prunes_disjoint_prefixes_but_keeps_possible_globstar_matches() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::create_dir_all(root.path().join("x/y"))?;
+    std::fs::write(root.path().join("x/y/recent"), b"recent")?;
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        for include in [
+            "path == k or path == j",
+            "path == k or path == j/p",
+            "path == j/p or path == k",
+            "path == k or path == 'j/**'",
+            "path == 'j/**' or path == k",
+        ] {
+            let result = scan(root.path(), request(order, include, None)).await?;
+            let Ok(TraversalOutcome::Completed(done)) = result.outcome else {
+                panic!("unexpected outcome: {:?}", result.outcome);
+            };
+            assert_eq!(result.paths, Vec::<String>::new(), "{order:?}: {include}");
+            assert_eq!(
+                (done.totals.listed, done.totals.pruned_dirs),
+                (1, 1),
+                "{order:?}: {include}"
+            );
+        }
+        let include = "path == k or path == '**/recent'";
+        let result = scan(root.path(), request(order, include, None)).await?;
+        assert_completed(&result);
+        assert_eq!(result.paths, ["x/y/recent"], "{order:?}: {include}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_path_or_time_descends_into_old_directories_in_both_orders() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    for dir in ["x", "k"] {
+        let path = root.path().join(dir);
+        std::fs::create_dir(&path)?;
+        std::fs::write(path.join("recent"), b"recent")?;
+    }
+    let old = FileTime::from_unix_time(now_secs() - 30 * 86_400, 0);
+    let stale = root.path().join("x/old");
+    std::fs::write(&stale, b"old")?;
+    set_file_atime(&stale, old)?;
+    set_file_mtime(&stale, old)?;
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        for include in [
+            "path == k or accessed < 7d",
+            "accessed < 7d or path == k",
+            "path == k or modified < 7d",
+            "modified < 7d or path == k",
+        ] {
+            // Listing a directory can update its atime. Restore the fixture for each scan.
+            for dir in ["x", "k"] {
+                set_file_atime(root.path().join(dir), old)?;
+                set_file_mtime(root.path().join(dir), old)?;
+            }
+            let request = request(order, include, None).observation_plan(
+                ObservationPlan::default().with_timestamps(ObservationMode::InlineOnly),
+            );
+            let result = scan(root.path(), request).await?;
+            assert_completed(&result);
+            assert_eq!(
+                result.paths,
+                ["k", "k/recent", "x/recent"],
+                "{order:?}: {include}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn mixed_or_preserves_path_inheritance_and_the_other_branch() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     std::fs::create_dir(root.path().join("k"))?;

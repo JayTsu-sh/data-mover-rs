@@ -37,6 +37,14 @@ Relative conditions keep the same clock discipline as before: `should_skip` read
 call, and `DslTraversalFilter::with_time_anchor` fixes one basis for include, exclude and all
 subexpressions of a round.
 
+For `dir_date` literals, YYMMDD (20YY), YYYYMMDD and dashed calendar dates must represent
+real days. The dashed form still permits unpadded months and days such as `2024-1-1`.
+Directory name extraction is unchanged.
+
+An include OR can prune a subtree only if **both** branches rule out all descendants.
+With `path == k or accessed < 7d`, an old directory x is skipped but x/recent can still
+match. Two disjoint path predicates can still prune x.
+
 ## Missing values
 
 An observation may end without an `accessed` value even on a backend that has atime: the plan may be
@@ -81,6 +89,10 @@ with a permanent protocol error. This preserves the object-store case where all 
 absent. The general planner reports dropped fields without queuing an empty timestamp mutation.
 An empty or change-only observation has no writable times to lose. For a timestamp target
 marked `NotApplicable`, all three copy policies report `NotApplicable` with no loss or skip.
+
+CIFS descriptors expose LastWriteTime and ChangeTime from the CREATE that supplied the file ID.
+During automatic transfer a mismatch on either timestamp in the subsequent bound observation
+causes a source conflict before prefix reuse, even if the file ID is stable.
 
 An mtime-only NFS observation permits copying that timestamp. Checkpoint discovery also
 requires a nonempty content version for a stable file handle. A fresh bound stat that disagrees
@@ -147,15 +159,15 @@ changes are accepted rather than bridged:
 
 - Observation snapshot format rises to v12 (`TimestampMetadata.changed` is encoded). Older
   snapshots are refused by the decoder.
-- `filter_traversal` resume fingerprint rises to `data-mover DSL traversal filter v3` for any job
+- `filter_traversal` resume fingerprint rises to `data-mover DSL traversal filter v4` for any job
   with a match or exclude expression. Checkpoints written under the previous evaluation semantics
-  (including the v2 subtree-admission gate) are refused with `ResumeRefusal::Mismatch` and the
+  (including v3 decisions that could prune a mixed OR subtree) are refused with `ResumeRefusal::Mismatch` and the
   caller rescans from the start. Unfiltered traversals (both expressions absent) keep the v2 key so
   they can still resume across the change.
 - A nonempty field dependency adds a four-byte mask in `TimestampField::ALL` order to the
   traversal checkpoint fingerprint. Older family-only checkpoints for these filters must be
   rescanned. In particular, a partial NFS observation may now change an exclusion decision.
-  Without timestamp dependencies this mask is omitted. A nonempty DSL expression still selects v3, even for a name-only filter.
+  Without timestamp dependencies this mask is omitted. A nonempty DSL expression still selects v4, even for a name-only filter.
 - `modified` / `accessed` do not advertise `==` / `!=`; a client that built a relative-day equality
   from the field list would have produced a filter that could never match.
 - A reference to `accessed` on a backend without atime is now a hard failure for new jobs and scans
@@ -194,7 +206,9 @@ changes are accepted rather than bridged:
 - `crates/backend-hdfs/src/backend/contract_tests.rs` pins the same for HDFS `Changed` / `Created`.
 - `crates/backend-cifs/src/backend/metadata.rs` pins `ChangeTime` → `changed` independent of
   `CreationTime` → `created` (both the `observe_inline` path and the `inline_timestamps`
-  conversion).
+  conversion). The stable file ID fixture verifies that a descriptor and its bound observation
+  expose different change times when only ChangeTime advances. The transfer test below verifies
+  refusal before adopting the saved prefix.
 - `crates/backend-cifs/src/backend/directory.rs` pins the `QUERY_DIRECTORY` listing path with
   `changed != created`, plus the `(modified, changed)` identity payload;
   `crates/backend-cifs/src/backend/source_tests.rs` pins that `namespace::describe_listed`
@@ -234,7 +248,9 @@ changes are accepted rather than bridged:
   the real Local backend and both traversal orders, so the listing's inline `accessed` reaches the
   adapter and selects exactly the file whose atime was pushed back. Both timestamp fields
   are tested with opposite file times across two fixed anchors. Both traversal orders reject
-  a checkpoint made under the other anchor.
+  a checkpoint made under the other anchor. Mixed OR scans cover old directories with recent
+  children in both predicate orders. Pure path controls assert the listed and pruned counts,
+  including a disjoint fixed prefix before `**` and a suffix that can still match at depth.
 - The v12 CIFS golden snapshot uses four distinct times to detect field reordering.
 ## Acceptance and resource costs
 
@@ -249,8 +265,9 @@ The DSL collects dependencies once per expression tree at construction. Startup 
 four fields. A bound write preflight scans at most the batch length, without adding locks or
 network calls. Recovery admission checks existing descriptor fields once per transfer, without
 additional source requests or per-entry storage. CIFS keeps one extra `SystemTime` per temporary
-listing record and converts the
-existing response. A v12 timestamp record uses one presence byte for `changed`, plus 16 bytes of
+listing record. The read descriptor reuses timestamps from CREATE. Mixed OR can visit more
+directories when a non-path predicate can match a child of a skipped directory.
+A v12 timestamp record uses one presence byte for `changed`, plus 16 bytes of
 nanoseconds and one precision byte when present. With all other fields unchanged, this adds
 1 or 18 bytes compared with v11. Within v12 the difference is 17 bytes. NFS moves ctime
 from `created` to `changed`, so do not count the same value twice. On Linux x86_64 the

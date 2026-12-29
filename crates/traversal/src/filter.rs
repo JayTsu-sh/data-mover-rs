@@ -70,7 +70,8 @@ fn included_entry_decision(result: &MatchResult, is_dir: bool) -> Option<(bool, 
     match result {
         MatchResult::Match(MatchAddon::Path) => Some((false, is_dir, false)),
         MatchResult::Match(_) => Some((false, is_dir, true)),
-        MatchResult::PartialMatch | MatchResult::MisMatch(MisMatchAddon::Other) => {
+        MatchResult::PartialMatch
+        | MatchResult::MisMatch(MisMatchAddon::Other | MisMatchAddon::DisjointPrefix) => {
             Some((true, is_dir, true))
         }
         MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch) => Some((true, false, false)),
@@ -845,49 +846,26 @@ fn extract_date_from_dir_name(name: &str) -> Option<i64> {
 /// - 20240301（8 位 YYYYMMDD）
 /// - 240301（6 位 YYMMDD，year = 2000+YY）
 fn parse_dir_date_value(value: &str) -> Result<i64> {
-    let trimmed = value.trim();
-
-    // 去引号
-    let unquoted = unquote(trimmed);
-
-    // 含 '-' → YYYY-MM-DD
-    if unquoted.contains('-') {
-        return parse_date_to_epoch(unquoted);
+    let raw = unquote(value.trim());
+    if raw.contains('T') {
+        return parse_date_to_epoch(raw);
     }
-
-    // 纯数字
-    let digit_len = unquoted.len();
-    if digit_len >= 8 {
-        return parse_compact_date_to_epoch(unquoted);
-    }
-
-    if digit_len == 6 {
-        let yy: i64 = unquoted[..2].parse().map_err(|_| {
-            StorageError::InvalidFilterExpression(format!(
-                "Invalid dir_date value '{unquoted}': bad year"
-            ))
-        })?;
-        let mm: i64 = unquoted[2..4].parse().map_err(|_| {
-            StorageError::InvalidFilterExpression(format!(
-                "Invalid dir_date value '{unquoted}': bad month"
-            ))
-        })?;
-        let dd: i64 = unquoted[4..6].parse().map_err(|_| {
-            StorageError::InvalidFilterExpression(format!(
-                "Invalid dir_date value '{unquoted}': bad day"
-            ))
-        })?;
-        if !is_valid_date(mm, dd) {
-            return Err(StorageError::InvalidFilterExpression(format!(
-                "Invalid dir_date value '{unquoted}': month or day out of range",
-            )));
+    if raw.contains('-') {
+        // dir_date 历史上允许月、日不补零，时间字段仍要求严格的 ISO 宽度。
+        let shapes: [&[u8]; 4] = [b"dddd-dd-dd", b"dddd-d-dd", b"dddd-dd-d", b"dddd-d-d"];
+        if shapes.iter().any(|shape| matches_date_shape(raw, shape))
+            && let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        {
+            return Ok(date.and_time(NaiveTime::MIN).and_utc().timestamp());
         }
-        return Ok(date_to_epoch(2000 + yy, mm, dd, 0, 0, 0));
+        return Err(StorageError::InvalidFilterExpression(format!(
+            "Invalid dir_date value '{raw}', expected YYYY-MM-DD"
+        )));
     }
-
-    Err(StorageError::InvalidFilterExpression(format!(
-        "Invalid dir_date value '{value}', expected YYMMDD, YYYYMMDD, or YYYY-MM-DD",
-    )))
+    if raw.len() == 6 {
+        return parse_compact_date_to_epoch(&format!("20{raw}"));
+    }
+    parse_compact_date_to_epoch(raw)
 }
 
 // 表达式节点
@@ -1368,6 +1346,8 @@ enum MatchAddon {
 enum MisMatchAddon {
     /// 文件路径深度超过条件中指定的深度
     FullPathNotMatch,
+    /// 固定前缀不符。单独使用时保留原有下钻行为，OR 中不会抵消另一分支的剪枝。
+    DisjointPrefix,
     /// 其他导致不匹配的原因
     Other,
 }
@@ -1413,6 +1393,9 @@ impl BitAnd for MatchResult {
                 let result_addon = match (addon1, addon2) {
                     (MisMatchAddon::FullPathNotMatch, _) | (_, MisMatchAddon::FullPathNotMatch) => {
                         MisMatchAddon::FullPathNotMatch
+                    }
+                    (MisMatchAddon::DisjointPrefix, _) | (_, MisMatchAddon::DisjointPrefix) => {
+                        MisMatchAddon::DisjointPrefix
                     }
                     _ => MisMatchAddon::Other,
                 };
@@ -1474,20 +1457,20 @@ impl BitOr for MatchResult {
             (MatchResult::PartialMatch, _) | (_, MatchResult::PartialMatch) => {
                 MatchResult::PartialMatch
             }
-            // 两个操作数均为 MisMatch 的情况
-            (MatchResult::MisMatch(addon1), MatchResult::MisMatch(addon2)) => {
-                // 优先保留 FullPathNotMatch 标记
-                let result_addon = match (addon1, addon2) {
-                    (MisMatchAddon::FullPathNotMatch, _) | (_, MisMatchAddon::FullPathNotMatch) => {
-                        MisMatchAddon::FullPathNotMatch
+            // OR 只有在两边都排除了整棵子树时才能剪枝。目录自身不满足时间条件
+            // 或缺少该字段，都不能排除其后代。
+            (MatchResult::MisMatch(left), MatchResult::MisMatch(right)) => {
+                let result = match (left, right) {
+                    (MisMatchAddon::Other, _) | (_, MisMatchAddon::Other) => MisMatchAddon::Other,
+                    (MisMatchAddon::DisjointPrefix, MisMatchAddon::DisjointPrefix) => {
+                        MisMatchAddon::DisjointPrefix
                     }
-                    _ => MisMatchAddon::Other,
+                    _ => MisMatchAddon::FullPathNotMatch,
                 };
-                MatchResult::MisMatch(result_addon)
+                MatchResult::MisMatch(result)
             }
-            // 任一操作数为 MisMatch 的情况
-            (MatchResult::MisMatch(addon), _) | (_, MatchResult::MisMatch(addon)) => {
-                MatchResult::MisMatch(addon)
+            (MatchResult::MisMatch(_), _) | (_, MatchResult::MisMatch(_)) => {
+                MatchResult::MisMatch(MisMatchAddon::Other)
             }
             // 两个操作数为 LazyMatch 的情况
             (MatchResult::LazyMatch, MatchResult::LazyMatch) => MatchResult::LazyMatch,
@@ -1567,10 +1550,13 @@ fn match_directory_prefix(
             depth += 1;
         }
     }
-    let matches_prefix = Pattern::new(&new_parts.join("/"))
-        .is_ok_and(|pattern| pattern.matches_with(file_path, GLOB_MATCH_OPTIONS));
-    if !matches_prefix {
+    let Ok(prefix) = Pattern::new(&new_parts.join("/")) else {
         return MatchResult::MisMatch(MisMatchAddon::Other);
+    };
+    if !prefix.matches_with(file_path, GLOB_MATCH_OPTIONS) {
+        // The prefix stops at the first **. A mismatch here cannot be repaired by
+        // appending components, unlike a nonmatching suffix after ** below.
+        return MatchResult::MisMatch(MisMatchAddon::DisjointPrefix);
     }
     if hit_double_wildcard && !path_pattern.pattern_after_wildcard.is_empty() {
         let suffix_matches = path_pattern
@@ -3624,12 +3610,13 @@ mod tests {
             MatchResult::PartialMatch
         );
 
-        // MisMatch | MisMatch
-        assert_eq!(
-            MatchResult::MisMatch(MisMatchAddon::Other)
-                | MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch),
-            MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch)
-        );
+        let full = MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch);
+        let other = MatchResult::MisMatch(MisMatchAddon::Other);
+        assert_eq!(full.clone() | full.clone(), full);
+        for result in [other.clone(), MatchResult::LazyMatch] {
+            assert_eq!(full.clone() | result.clone(), other);
+            assert_eq!(result | full.clone(), other);
+        }
 
         // LazyMatch | LazyMatch
         assert_eq!(
@@ -4910,9 +4897,30 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_dir_date_invalid() {
-        let expr = FilterExpression::parse("dir_date < abc");
-        assert!(expr.is_err(), "Should fail for invalid dir_date value");
+    fn dir_date_accepts_legacy_widths_and_requires_real_calendar_dates() {
+        for raw in ["240229", "20240229", "'2024-02-29'", "'2024-2-29'"] {
+            assert_eq!(
+                parse_dir_date_value(raw).assert_value("valid leap day"),
+                date_to_epoch(2024, 2, 29, 0, 0, 0)
+            );
+        }
+        assert!(FilterExpression::parse("dir_date == '2024-1-1'").is_ok());
+        for raw in [
+            "abc",
+            "240230",
+            "20240230",
+            "'2024-2-30'",
+            "230229",
+            "'24-1-1'",
+            "'-123-1-1'",
+            "'中文'",
+        ] {
+            let expr = format!("dir_date == {raw}");
+            assert!(FilterExpression::parse(&expr).is_err(), "{expr}");
+        }
+        for field in ["accessed", "modified"] {
+            assert!(FilterExpression::parse(&format!("{field} == '2024-1-1'")).is_err());
+        }
     }
 
     /// 单个引号不是一对：解析必须报错而不是对 `[1..len-1]` 取到倒置区间。
