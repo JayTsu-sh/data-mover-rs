@@ -136,6 +136,38 @@ class HdfsMemoryBudgetTests(_TraceFixture):
                     site.write_text(invalid)
                     check_cluster(read, target)
 
+    def test_https_capacity_skips_only_unresolvable_rpc_candidates(self):
+        import socket
+        from unittest.mock import patch
+        from urllib.parse import urlsplit
+        from hdfs_memory_capacity import check_cluster
+
+        def read(path):
+            if path == "/conf?name=dfs.nameservices":
+                return "<configuration><property><name>dfs.nameservices</name><value>ha</value></property></configuration>"
+            self.assertTrue(path.endswith("name=NameNodeStatus"))
+            return '{"beans":[{"HostAndPort":"10.131.9.33:9000"}]}'
+
+        def resolve(host):
+            if host == "standby":
+                raise socket.gaierror("unavailable")
+            return {host}
+
+        target = urlsplit("hdfs://ci@ha/tmp/run")
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, LAB_HDFS_CONFIG_DIR=directory), \
+                patch("hdfs_memory_capacity.addresses", side_effect=resolve):
+            site = Path(directory, "hdfs-site.xml")
+            site.write_text(
+                "<configuration><property><name>dfs.ha.namenodes.ha</name><value>nn1,nn2</value></property>"
+                "<property><name>dfs.namenode.rpc-address.ha.nn1</name><value>standby:9000</value></property>"
+                "<property><name>dfs.namenode.rpc-address.ha.nn2</name><value>10.131.9.33:9000</value></property>"
+                "</configuration>"
+            )
+            check_cluster(read, target)
+            site.write_text(site.read_text().replace("10.131.9.33", "192.0.2.33"))
+            with self.assertRaisesRegex(ValueError, "RPC address"):
+                check_cluster(read, target)
+
     def test_capacity_query_uses_backup_gateway_and_active_namenode(self) -> None:
         script = Path(__file__).with_name("hdfs_memory_capacity.py")
         with tempfile.TemporaryDirectory() as directory:

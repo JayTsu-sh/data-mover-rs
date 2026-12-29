@@ -116,9 +116,16 @@ def check_cluster(read, target, *, via_gateway=False):
     if not rpc.hostname or not rpc.port:
         raise ValueError("missing NameNode RPC address or port")
     reported = addresses(rpc.hostname)
-    if not any(port == rpc.port and reported & addresses(host)
-               for host, port in configured_rpc_endpoints(target)):
-        raise ValueError("NameNode capacity endpoint does not match a configured HDFS RPC address")
+    for host, port in configured_rpc_endpoints(target):
+        if port != rpc.port:
+            continue
+        try:
+            if reported & addresses(host):
+                return
+        except socket.gaierror:
+            # A standby's DNS failure cannot rule out a match on another member.
+            continue
+    raise ValueError("NameNode capacity endpoint does not match a configured HDFS RPC address")
 
 
 def read_capacity(read, target, *, via_gateway=False):
