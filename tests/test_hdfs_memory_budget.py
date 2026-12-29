@@ -144,27 +144,36 @@ else:
             keytab.touch()
             python = root / "python3"
             python.write_text(
-                '#!/bin/sh\nprintf "%s\\n" "$@" > "$CALLS"\nexit 47\n'
+                '#!/bin/sh\nif [ "$1" = - ]; then exec /usr/bin/python3 "$@"; fi\n'
+                'printf "%s\\n" "$@" > "$CALLS"\nexit 47\n'
             )
             python.chmod(0o755)
             cargo = root / "cargo"
             cargo.write_text('#!/bin/sh\necho called > "$CARGO_CALLS"\nexit 99\n')
             cargo.chmod(0o755)
-            result = subprocess.run(
-                ["bash", str(runner), "nightly-test", str(root / "hdfs-memory.csv")],
-                cwd=Path(__file__).resolve().parents[1],
-                env={**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"],
-                     "CALLS": str(root / "calls"), "CARGO_CALLS": str(root / "cargo-calls"),
-                     "LAB_HDFS_CONFIG_DIR": directory, "LAB_HDFS_KEYTAB": str(keytab),
-                     "LAB_HDFS_MEMORY_LOCATION": "hdfs://test@hdfscluster/tmp/test",
-                     "LAB_HDFS_MEMORY_JMX_URLS": "https://nn1:9871,https://nn2:9871",
-                     "HDFS_MEMORY_SCALE_GIB": "24"},
-                capture_output=True, text=True, timeout=5, check=False,
-            )
-            self.assertEqual(result.returncode, 47, result.stderr)
-            self.assertTrue((root / "calls").read_text().startswith("tests/hdfs_memory_capacity.py\n"))
-            self.assertFalse((root / "cargo-calls").exists())
-            self.assertFalse((root / "hdfs-memory.csv").exists())
+            env = {
+                "PATH": directory + os.pathsep + os.defpath,
+                "CALLS": str(root / "calls"), "CARGO_CALLS": str(root / "cargo-calls"),
+                "LAB_HDFS_CONFIG_DIR": directory, "LAB_HDFS_KEYTAB": str(keytab),
+                "LAB_HDFS_LOCATION": "hdfs://test@127.0.0.1:9000/", "LAB_HDFS_ADMIN_USER": "test",
+                "LAB_HDFS_MEMORY_LOCATION": "hdfs://test@127.0.0.1:9000/tmp/data-mover-nightly/nightly-test/hdfs",
+                "LAB_HDFS_MEMORY_JMX_URLS": "https://nn1:9871,https://nn2:9871",
+            }
+            for run, status in (("nightly-new", 2), ("nightly-test", 47)):
+                with self.subTest(run=run):
+                    result = subprocess.run(
+                        ["bash", str(runner), run, str(root / "hdfs-memory.csv")],
+                        cwd=Path(__file__).resolve().parents[1], env=env,
+                        capture_output=True, text=True, timeout=5, check=False,
+                    )
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    if status == 47:
+                        self.assertEqual((root / "calls").read_text().splitlines()[0],
+                                         "tests/hdfs_memory_capacity.py")
+                    else:
+                        self.assertFalse((root / "calls").exists())
+                    self.assertFalse((root / "cargo-calls").exists())
+                    self.assertFalse((root / "hdfs-memory.csv").exists())
 
     def test_capacity_check_counts_both_copies_and_the_replica_budget(self) -> None:
         from hdfs_memory_capacity import require_capacity

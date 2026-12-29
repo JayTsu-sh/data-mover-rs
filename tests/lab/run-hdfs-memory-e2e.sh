@@ -12,16 +12,19 @@ case "$scale_gib" in
 esac
 scale_label="scale-${scale_gib}g"
 validate_run_id "$run_id"
-if [[ -n "${LAB_HDFS_MEMORY_CONFIG_DIR:-}" ]]; then
-  [[ -d "$LAB_HDFS_MEMORY_CONFIG_DIR" ]] || {
-    echo 'LAB_HDFS_MEMORY_CONFIG_DIR is not a readable directory' >&2
-    exit 2
-  }
-  export LAB_HDFS_CONFIG_DIR="$LAB_HDFS_MEMORY_CONFIG_DIR"
+if [[ "${LAB_HDFS_MODE:-shared}" == dedicated ]]; then
+  python3 tests/hdfs_dedicated_gate.py "$run_id"
+  export LAB_HDFS_LOCATION=hdfs://hdfs-ha/ LAB_HDFS_CONFIG_DIR="$LAB_HDFS_HA_CONFIG_DIR"
 fi
 prepare_hdfs_kerberos "$run_id"
 export LAB_HDFS_RUN_ROOT
-LAB_HDFS_RUN_ROOT="${LAB_HDFS_MEMORY_LOCATION:-$(hdfs_run_root "$run_id")}"
+LAB_HDFS_RUN_ROOT="$(hdfs_run_root "$run_id")"
+# The launcher derives its expected root from RUN_ID. Never use it as a substitute
+# for the root derived from this invocation's positional run ID.
+[[ "${LAB_HDFS_MEMORY_LOCATION:-$LAB_HDFS_RUN_ROOT}" == "$LAB_HDFS_RUN_ROOT" ]] || {
+  echo 'HDFS memory target does not match this run' >&2
+  exit 2
+}
 
 if [[ -n "${LAB_HDFS_MEMORY_JMX_URLS:-}" ]]; then
   IFS=, read -r -a capacity_args <<< "$LAB_HDFS_MEMORY_JMX_URLS"

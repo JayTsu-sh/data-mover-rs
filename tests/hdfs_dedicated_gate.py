@@ -39,6 +39,10 @@ def validate(env, run):
     directory = Path(env["LAB_HDFS_HA_CONFIG_DIR"])
     if not directory.is_absolute() or not (directory / "core-site.xml").is_file():
         raise ValueError("invalid HA config directory")
+    # Ordinary smoke, matrix and final cleanup resolve LAB_HDFS_LOCATION using
+    # LAB_HDFS_CONFIG_DIR. Only direct RPC URLs can safely use a separate directory.
+    if location.hostname == "hdfs-ha" and not directory.samefile(env["LAB_HDFS_CONFIG_DIR"]):
+        raise ValueError("logical HDFS endpoint requires the validated HA config directory")
     props = {p.findtext("name"): (p.findtext("value") or "").strip()
              for p in ElementTree.parse(directory / "hdfs-site.xml").findall("property")}
     if props.get("dfs.nameservices") != "hdfs-ha":

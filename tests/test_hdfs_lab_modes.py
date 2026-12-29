@@ -132,6 +132,39 @@ class LabModes(unittest.TestCase):
         self.launch(HA, self.run_id, success=False)
         self.assertFalse((self.home / "stopped").exists())
 
+    def test_logical_cleanup_cannot_use_a_second_cluster(self):
+        ordinary = self.home / "ordinary"
+        ordinary.mkdir()
+        (ordinary / "core-site.xml").touch()
+        site = (self.home / "hdfs-site.xml").read_text()
+        (ordinary / "hdfs-site.xml").write_text(site.replace("10.131.9.", "192.0.2."))
+        self.script("cargo", 'echo "$LAB_HDFS_CONFIG_DIR" > "$HOME/cleanup"')
+        options = dict(LAB_HDFS_LOCATION="hdfs://ci@hdfs-ha/",
+                       LAB_HDFS_HA_CONFIG_DIR=str(self.home))
+        self.launch("tests/lab/cleanup-run.sh", self.run_id, "--hdfs-only", **options,
+                    LAB_HDFS_CONFIG_DIR=str(ordinary), success=False)
+        self.assertFalse((self.home / "cleanup").exists())
+        self.launch("tests/lab/cleanup-run.sh", self.run_id, "--hdfs-only", **options)
+        self.assertEqual((self.home / "cleanup").read_text().strip(), str(self.home))
+
+    def test_memory_root_must_match_the_actual_run_before_capacity_or_cleanup(self):
+        self.script("python3", """
+        if [[ $1 == tests/hdfs_memory_capacity.py ]]; then
+            echo "$LAB_HDFS_RUN_ROOT $LAB_HDFS_CONFIG_DIR" > "$HOME/capacity"
+            exit 47
+        fi
+        exec /usr/bin/python3 "$@"
+        """)
+        self.script("cargo", 'touch "$HOME/cleanup"; exit 99')
+        runner = "tests/lab/run-hdfs-memory-e2e.sh"
+        self.launch(runner, "nightly-new", success=False)
+        self.assertFalse((self.home / "capacity").exists())
+        self.assertFalse((self.home / "cleanup").exists())
+        self.launch(runner, self.run_id, success=False, LAB_HDFS_MEMORY_CONFIG_DIR="/other")
+        root = f"hdfs://hdfs%2Fterrasync-runner%40HDFS.LOCAL@hdfs-ha/tmp/data-mover-nightly/{self.run_id}/hdfs"
+        self.assertEqual((self.home / "capacity").read_text().strip(), f"{root} {self.home}")
+        self.assertFalse((self.home / "cleanup").exists())
+
     def test_both_initial_roles(self):
         for original in ("nn1", "nn2"):
             self.active.write_text(original)
