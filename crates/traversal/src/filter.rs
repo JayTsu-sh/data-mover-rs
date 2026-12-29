@@ -1334,9 +1334,9 @@ impl FilterExpression {
         mode: FilterMode,
     ) -> MatchResult {
         let matches = |day| Self::matches_absolute_time(operator, day, epoch);
-        // A sibling can admit a directory that this date predicate would have pruned.
-        // Reconstruct this leaf's decision from the root-relative path, also on resume.
-        if mode == FilterMode::IncludeOrBranch
+        // A sibling can admit the parent, or a failed observation can leave it
+        // undecided. In both cases the include must still enforce ancestor dates.
+        if mode != FilterMode::Exclude
             && let Some((parent, _)) = input
                 .file_path
                 .and_then(|p| p.trim_end_matches('/').rsplit_once('/'))

@@ -650,6 +650,10 @@ async fn directory_pruning_refuses_checkpoints_with_the_old_selection_key() -> i
     std::fs::create_dir(root.path().join("k"))?;
     let anchor = now_secs();
     for (include, exclude, version) in [
+        (Some("dir_date <= 20240301"), None, 4),
+        (Some("dir_date <= 20240301 and modified < 7d"), None, 4),
+        (Some("accessed < 7d and dir_date <= 20240301"), None, 6),
+        (Some("dir_date <= 20240301"), Some("path != 'k/**/keep'"), 7),
         (None, Some("accessed < 7d or path != 'k/**/keep'"), 6),
         (None, Some("path != 'k/**/keep' or type == dir"), 4),
         (

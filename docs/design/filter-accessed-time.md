@@ -67,8 +67,10 @@ while an old `k/a/keep` remains eligible and an old `k/a/drop` is excluded.
 A suffix mismatch after `**` gives only a partial directory match in an exclude.
 A disjoint fixed prefix or an independent subtree exclusion can still prune.
 
-Each `dir_date` leaf under an include OR checks the dated components of the parent
-path relative to the traversal root. A sibling can keep a subtree open without
+Every include `dir_date` checks dated parent components relative to the traversal
+root. If a required observation fails, traversal reports the child failure and
+still lists that directory. Its descendants must enforce the date even when the
+parent was never evaluated. A sibling can also keep a subtree open without
 reactivating a date branch that already rejected an ancestor. For example,
 `dir_date <= 20240301 or accessed < 7d` selects only recent files beneath
 `20240501`, including beneath `20240501/20240101`. A dated file name is never
@@ -197,7 +199,9 @@ changes are accepted rather than bridged:
   empty. Rust callers constructing timestamp literals must supply `changed`,
   using `None` when unobserved. Never write the observed change time back.
 - The traversal checkpoint format stays unchanged. Its DSL selection key uses
-  `data-mover DSL traversal filter v7` for excludes containing a negated path
+  `data-mover DSL traversal filter v8` for include dates outside any OR,
+  which now check ancestors even if the parent observation failed.
+  Otherwise it uses v7 for excludes containing a negated path
   with a suffix after `**`. Earlier versions could prune eligible descendants.
   Otherwise it uses v6 when a previous short circuit could skip a
   `path` or `dir_date` predicate. This covers the right subtree of an include AND
@@ -307,7 +311,7 @@ See the [transfer recovery requirements](../architecture/storage-transfer-archit
   Date cases resume from each saved checkpoint and check the selected files under
   rejected and nested dated directories. Negated paths with a globstar suffix
   cover both OR orders, nested AND and resume. Only Unordered permits replay of
-  entries across a checkpoint. Both orders reject affected v4, v5 and v6
+  entries across a checkpoint. Both orders reject affected v4, v5, v6 and v7
   selection keys even with the same expressions, dependencies and clock anchor.
   Each session checks its own emitted count and balanced totals, including any replay.
   Both orders also exercise pre-epoch directory timestamps with `==` and `!=`.
@@ -327,7 +331,7 @@ network calls. Recovery admission checks existing descriptor fields once per tra
 additional source requests or per-entry storage. CIFS keeps one extra `SystemTime` per temporary
 listing record. The read descriptor reuses timestamps from CREATE. Mixed OR can visit more
 directories when a non-path predicate can match a child of a skipped directory.
-Each evaluated include-OR date leaf scans at most the parent path length, with no
+Each evaluated include date leaf scans at most the parent path length, with no
 per-directory cache or new checkpoint state. To decide whether to descend, the filter
 may check another include AND or exclude OR operand, or the include after an
 entry-only exclusion. The parser records whether each binary subtree contains

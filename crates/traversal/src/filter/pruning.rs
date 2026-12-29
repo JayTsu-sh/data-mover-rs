@@ -66,6 +66,13 @@ impl FilterExpression {
                         could_skip,
                     ))
                 }
+                // v5 checked ancestors only inside an include OR. A failed parent
+                // observation can also bypass a date constraint outside an OR.
+                FilterASTNode::Condition(FilterCondition::DirDate { .. })
+                    if mode == FilterMode::Include =>
+                {
+                    8
+                }
                 FilterASTNode::Condition(condition)
                     if condition.exclusion_can_flip_below_directory(mode) =>
                 {
@@ -157,6 +164,19 @@ mod tests {
             );
             assert_eq!(EVALUATED_LEAVES.get(), 1, "{include}, {exclude:?}");
         }
+    }
+
+    #[test]
+    fn outer_dates_check_ancestors_but_not_file_names() {
+        let include = "dir_date <= 20240301";
+        for path in ["20240501/x/recent", "20240501/20240101/recent"] {
+            assert!(decision(include, None, path, "file", None).0);
+        }
+        assert!(!decision(include, None, "20240101/20240501", "file", None).0);
+        assert_eq!(
+            decision(include, None, "20240501/x", "dir", None),
+            (true, false, false)
+        );
     }
 
     #[test]
