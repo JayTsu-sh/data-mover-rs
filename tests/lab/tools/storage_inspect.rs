@@ -168,15 +168,60 @@ async fn inspect(args: Args) -> Result<()> {
                 Ok::<_, std::io::Error>(())
             } => result?,
         }
-        let start = Instant::now();
-        cancel.cancel();
-        // Keep polling the original read. Dropping it would hide an ignored token.
-        let result = tokio::time::timeout(Duration::from_secs(2), read).await?;
-        eprintln!("cancel_elapsed_ms={}", start.elapsed().as_millis());
-        result?;
-        return Err("cancelled read unexpectedly succeeded".into());
+        return cancel_read(&cancel, read, Duration::from_secs(2)).await;
     }
     let hash = read.await?;
     println!("{size}\t{hash}");
     Ok(())
+}
+
+async fn cancel_read(
+    cancel: &CancellationToken,
+    read: impl std::future::Future<Output = Result<String>>,
+    limit: Duration,
+) -> Result<()> {
+    let start = Instant::now();
+    cancel.cancel();
+    // A poll can run past the timer and still return Ready. Check wall time
+    // before propagating the typed cancellation to the gate.
+    let result = tokio::time::timeout(limit, read).await;
+    let elapsed = start.elapsed();
+    eprintln!("cancel_elapsed_ms={}", elapsed.as_millis());
+    if elapsed > limit {
+        return Err("read exceeded cancellation deadline".into());
+    }
+    result??;
+    Err("cancelled read unexpectedly succeeded".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn timely_read_error_keeps_its_original_type() {
+        let cancel = CancellationToken::new();
+        let read = async {
+            cancel.cancelled().await;
+            Err(std::io::Error::other("read cancelled").into())
+        };
+        let error = cancel_read(&cancel, read, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(error.is::<std::io::Error>());
+    }
+
+    #[tokio::test]
+    async fn late_ready_result_cannot_certify_cancellation() {
+        let cancel = CancellationToken::new();
+        let read = async {
+            assert!(cancel.is_cancelled());
+            std::thread::sleep(Duration::from_millis(20));
+            Err("late cancellation".into())
+        };
+        let error = cancel_read(&cancel, read, Duration::from_millis(5))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "read exceeded cancellation deadline");
+    }
 }

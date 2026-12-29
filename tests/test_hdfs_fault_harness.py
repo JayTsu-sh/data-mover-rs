@@ -37,7 +37,7 @@ def test_mutation_checkpoints_are_killed_and_independently_inspected() -> None:
 def test_replica_failover_read_uses_a_start_barrier_before_socket_detection() -> None:
     assert '--ready-file "$single_ready" --go-file "$single_go"' in RUNNER
     assert ': >"$single_go"' in RUNNER
-    assert 'active_datanode="$(fault state' in RUNNER
+    assert 'active_datanode="$(wait_for_replica_connections reading)' in RUNNER
     assert 'start_fault replica-read down "$active_datanode"' in RUNNER
     assert '[[ "$actual" == "$expected" ]]' in RUNNER
 
@@ -255,6 +255,81 @@ cleanup_fault_run 0
         assert "cleanup_status=0" in log
 
 
+def test_replica_injection_only_targets_connections_after_an_idle_barrier():
+    replica = RUNNER[RUNNER.index('single_output='):RUNNER.index('for role in datanodes')]
+    helpers = RUNNER[RUNNER.index("monotonic_ms() {"):RUNNER.index('local_root="/tmp/')]
+    script = r'''
+set -euo pipefail
+local_root=. artifact=artifact run_id=nightly-test hdfs_storage=unused
+inspect_binary=./inspect child_pid= fault_phase= expected=digest
+cleanup_hdfs_run_root() { echo cleanup >>events; }
+wait_for_inspect() { echo digest; }
+fault() {
+  case $1 in
+    state)
+      old=1 new=0
+      if [[ -e "$single_go" ]]; then
+        new=1
+        if [[ -e drained ]]; then old=0; fi
+      elif [[ $mode == invalid ]]; then
+        old=true
+      elif [[ $mode == drain && -f pending ]]; then
+        touch drained
+        old=0
+      else
+        touch pending
+      fi
+      printf '{"active":{"dn1":%s,"dn2":%s,"dn3":0},"rejected":{"dn1":1,"dn2":1}}' "$old" "$new" ;;
+    down) echo "down $2" >>events; touch hit ;;
+    clear) echo clear >>events ;;
+  esac
+}
+''' + helpers + replica.replace("{1..150}", "{1..4}")
+    for mode in ("drain", "stuck", "invalid"):
+        with tempfile.TemporaryDirectory() as root:
+            probe = Path(root, "inspect")
+            probe.write_text("""#!/bin/bash
+touch single-datanode.ready
+while [[ ! -e hit ]]; do sleep .01; done
+echo digest
+""")
+            probe.chmod(0o700)
+            result = subprocess.run(["bash", "-c", script], cwd=root, timeout=6, capture_output=True,
+                                    env=dict(os.environ, mode=mode), text=True)
+            events = Path(root, "events").read_text().splitlines()
+            assert events[-2:] == ["clear", "cleanup"]
+            if mode == "drain":
+                assert result.returncode == 0, result.stderr
+                assert events == ["down dn2", "clear", "clear", "cleanup"]
+                assert "readback=verified" in Path(root, "artifact").read_text()
+            else:
+                assert result.returncode != 0
+                assert not Path(root, "single-datanode.go").exists()
+                assert events == ["clear", "cleanup"]
+
+
+def test_token_gate_requires_one_in_budget_elapsed_sample():
+    helpers = RUNNER[RUNNER.index("redact_log() {"):RUNNER.index("wait_for_hdfs_write() {")]
+    token = RUNNER[RUNNER.index("wait_for_inspector_exit() {"):RUNNER.index("start_fault sigterm")]
+    script = helpers + r'''
+local_root=. artifact=artifact hdfs_storage=unused LAB_HDFS_RUN_ROOT=/private/run
+inspect_binary=./inspect
+start_fault() { :; }
+require_fault_hit() { :; }
+finish_fault() { touch finished; }
+''' + token
+    for values, valid in ((["0"], True), (["2000"], True), (["2001"], False), (["2200"], False),
+                          ([], False), (["10", "10"], False), (["-1", "2"], False), (["1ms"], False)):
+        with tempfile.TemporaryDirectory() as root:
+            probe = Path(root, "inspect")
+            probe.write_text("#!/bin/bash\necho 'FAULT Entry Read Cancelled Transient'\n"
+                             + "".join(f"echo cancel_elapsed_ms={v}\n" for v in values) + "exit 1\n")
+            probe.chmod(0o700)
+            result = subprocess.run(["bash", "-ceu", script], cwd=root, capture_output=True, timeout=5)
+            assert (result.returncode == 0) == valid, (values, result.stderr)
+            assert Path(root, "finished").exists() == valid
+
+
 def test_replica_failures_reap_term_ignoring_inspector_before_clear():
     cleanup = RUNNER[RUNNER.index("cleanup_fault_run() {"):RUNNER.index('local_root="/tmp/')]
     replica = RUNNER[RUNNER.index('single_output='):RUNNER.index('actual="$(cat "$single_output")"')]
@@ -272,7 +347,9 @@ sleep() {
 }
 fault() {
   case $1 in
-    state) printf '{"active":{"dn1":%s,"dn2":0,"dn3":0}}' "$active" ;;
+    state)
+      if [[ ! -f "$single_go" ]]; then active=0; fi
+      printf '{"active":{"dn1":%s,"dn2":0,"dn3":0}}' "$active" ;;
     clear) ! kill -0 "$(<pid)" 2>/dev/null && echo clear >> events ;;
   esac
 }

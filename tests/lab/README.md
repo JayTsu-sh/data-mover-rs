@@ -942,12 +942,16 @@ still fails the gate rather than being silently retried.
 
 `run-hdfs-fault-e2e.sh` exercises the real HDFS client through the shared tunnel
 in `--client-faults` mode. The proxy controls only this run's NameNode and DataNode
-connections. The gate interrupts an active replica read and verifies unchanged
+connections. Before releasing the replica read barrier, the gate requires all
+DataNode connections from the preceding write to close. It then interrupts
+a newly observed replica connection and verifies unchanged
 content, checks bounded failures when every path to a role is unavailable,
 and cancels a read whose DataNode connections accept requests without answering.
 The inspector must return exit code 1 and the expected typed scope, operation,
 class and transience. After the proxy confirms a stalled connection, the inspector
 cancels its read token and waits up to two seconds for that read to return Cancelled.
+The inspector checks elapsed time even when a single poll overruns the timer.
+The driver requires exactly one `cancel_elapsed_ms` sample at or below 2000.
 SIGTERM tests process termination separately. Both cases have a 12-second process
 watchdog that reaps a stuck inspector before proxy recovery. Each recovery
 independently reads the 256 MiB fixture. A complete read may use the full

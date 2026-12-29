@@ -233,6 +233,7 @@ required-features = ["full"]
 [[example]]
 name = "storage_inspect"
 path = "tests/lab/tools/storage_inspect.rs"
+test = true
 required-features = ["full"]
 
 [[example]]

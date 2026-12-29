@@ -295,22 +295,37 @@ if [[ ! -f "$single_ready" ]]; then
   echo "replica failover read did not reach its start barrier" >&2
   exit 1
 fi
-: >"$single_go"
-active_datanode=
-for _ in {1..150}; do
-  active_datanode="$(fault state | python3 -c '
+# No other client uses this run's proxy. Wait for the preceding write's sockets
+# to disappear while the inspector is still blocked at the metadata barrier.
+wait_for_replica_connections() {
+  local phase="$1" deadline=$((SECONDS + 10)) node
+  for _ in {1..150}; do
+    node="$(fault state | python3 -c '
 import json, sys
 active = json.load(sys.stdin)["active"]
-print(next((node for node in ("dn1", "dn2", "dn3") if active[node]), ""))
-')"
-  [[ -z "$active_datanode" ]] || break
-  kill -0 "$child_pid" 2>/dev/null || break
-  sleep 0.03
-done
-if [[ -z "$active_datanode" ]]; then
+nodes = ("dn1", "dn2", "dn3")
+if any(type(active.get(n)) is not int or active[n] < 0 for n in nodes):
+    sys.exit("Invalid proxy connection counts")
+print(next((n for n in nodes if active[n]), ""))
+')" || return 1
+    kill -0 "$child_pid" 2>/dev/null && (( SECONDS < deadline )) || return 1
+    if [[ "$phase" == idle && -z "$node" || "$phase" == reading && -n "$node" ]]; then
+      printf '%s' "$node"
+      return 0
+    fi
+    sleep 0.03
+  done
+  return 1
+}
+wait_for_replica_connections idle || {
+  echo "could not confirm idle DataNode connections before replica read" >&2
+  exit 1
+}
+: >"$single_go"
+active_datanode="$(wait_for_replica_connections reading)" || {
   echo "could not resolve the active DataNode connection" >&2
   exit 1
-fi
+}
 start_fault replica-read down "$active_datanode"
 require_fault_hit
 for _ in {1..900}; do
@@ -372,7 +387,16 @@ require_fault_hit
 : >"$cancel_file"
 wait_for_inspector_exit
 verify_failure 'cancel stalled read' 12 "$local_root/token-read.log" 'Entry Read Cancelled Transient' "$status"
-grep -Eq '^cancel_elapsed_ms=[0-9]+$' "$local_root/token-read.log"
+awk -F= '
+  /^cancel_elapsed_ms=/ {
+    samples++
+    if ($0 !~ /^cancel_elapsed_ms=[0-9]+$/ || $2 + 0 > 2000) invalid = 1
+  }
+  END { exit (samples != 1 || invalid) }
+' "$local_root/token-read.log" || {
+  echo "expected one cancellation latency within 2000 ms" >&2
+  exit 1
+}
 finish_fault
 echo "silent DataNode connection: token cancellation and readback verified" >>"$artifact"
 
