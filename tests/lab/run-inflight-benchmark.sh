@@ -9,13 +9,12 @@ require_s3_credentials
 
 local_root="/tmp/data-mover-lab/$run_id"
 fixture="$local_root/seed/inflight-benchmark.bin"
-target_directory="$(cargo metadata --locked --no-deps --format-version 1 | \
-  python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-binary="$target_directory/release/examples/storage_copy"
+source .claude/skills/_shared/cargo_examples.sh
+cargo_build_examples --release --locked storage_copy
+binary="$(cargo_example_binary storage_copy)"
 size=$((128 * 1024 * 1024 + 137))
 chunk_bytes=$((2 * 1024 * 1024))
 mkdir -p "$local_root/source" "$local_root/destination" "$local_root/seed"
-[[ -x "$binary" ]] || cargo build --release --locked --example storage_copy
 
 storage_url() {
   local role="$1"
