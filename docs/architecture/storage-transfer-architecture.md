@@ -747,7 +747,9 @@ the requested verification guarantee. The destination pointer is versioned, inte
 
 Recovery bindings also include a source content-version observation, separate from object identity.
 Local captures mtime and ctime from the same stat as its descriptor (mtime and creation time on
-non-Unix platforms). NFS needs both server mtime and ctime to supply a version. Atime is excluded.
+non-Unix platforms). NFS needs both server mtime and ctime to supply a version. CIFS takes
+LastWriteTime and ChangeTime from the same CREATE response as the file ID and content version.
+A stable file ID can survive an in-place edit. Atime is excluded from version comparisons.
 For an ordinary `Checkpointed` transfer that can discover progress, a `StableWithinBackend`
 identity requires a nonempty `content_version`. Automatic metadata observation and planning
 run first. Their errors, including a timeout or a missing required mtime, retain their own

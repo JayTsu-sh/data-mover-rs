@@ -129,30 +129,8 @@ impl CifsReadCursor for DomainReadCursor {
 
 #[async_trait]
 impl CifsSourceProtocol for SmbDomainProtocol {
-    async fn describe(&self, path: &StoragePath) -> smb_domain::Result<CifsSourceFacts> {
-        let share_path = self.share_path(path)?;
-        let resource = self.share.open(&share_path).await?;
-        match resource {
-            // The CREATE response already carried everything a describe needs, so no
-            // QUERY_INFO round trip: CREATE + CLOSE instead of CREATE + 2×QUERY_INFO + CLOSE.
-            smb_domain::Resource::File(file) => {
-                let maximum_read_chunk = file.io_capabilities().maximum_read_chunk();
-                let metadata = file.opened_metadata();
-                close_file(*file).await?;
-                Ok(self.facts(path, EntryKind::File, &metadata, maximum_read_chunk))
-            }
-            smb_domain::Resource::Directory(directory) => {
-                let metadata = directory.opened_metadata();
-                close_directory(directory).await?;
-                Ok(self.facts(path, EntryKind::Directory, &metadata, u32::MAX))
-            }
-            smb_domain::Resource::Pipe(pipe) => {
-                let _ = close_pipe(pipe).await;
-                Err(smb_domain::Error::UnsupportedOperation(
-                    "named pipes are not storage entries".into(),
-                ))
-            }
-        }
+    async fn describe(&self, path: &StoragePath) -> smb_domain::Result<CifsInlineMetadata> {
+        self.opened_entry(path).await
     }
 
     async fn open(
@@ -180,7 +158,7 @@ impl CifsSourceProtocol for SmbDomainProtocol {
 #[async_trait]
 impl CifsNamespaceProtocol for SmbDomainProtocol {
     async fn stat(&self, path: &StoragePath) -> smb_domain::Result<CifsSourceFacts> {
-        CifsSourceProtocol::describe(self, path).await
+        Ok(self.opened_entry(path).await?.facts)
     }
 
     async fn create_directory(&self, path: &StoragePath) -> smb_domain::Result<()> {
@@ -532,21 +510,7 @@ impl CifsStagedProtocol for SmbDomainProtocol {
 #[async_trait]
 impl CifsMetadataProtocol for SmbDomainProtocol {
     async fn metadata(&self, path: &StoragePath) -> smb_domain::Result<CifsInlineMetadata> {
-        let share_path = self.share_path(path)?;
-        let resource = self.share.open(&share_path).await?;
-        let kind = resource_kind(&resource).unwrap_or(EntryKind::File);
-        let metadata = resource.opened_metadata();
-        close_resource(resource).await?;
-        let metadata = metadata?;
-        Ok(CifsInlineMetadata {
-            facts: self.facts(path, kind, &metadata, u32::MAX),
-            accessed: metadata.accessed(),
-            modified: metadata.written(),
-            changed: metadata.changed(),
-            created: metadata.created(),
-            readonly: Some(metadata.is_readonly()),
-            reparse_point: metadata.is_reparse_point(),
-        })
+        self.opened_entry(path).await
     }
 
     async fn set_timestamps(
@@ -711,6 +675,33 @@ async fn close_pipe(pipe: smb_domain::Pipe) -> smb_domain::Result<()> {
 }
 
 impl SmbDomainProtocol {
+    async fn opened_entry(&self, path: &StoragePath) -> smb_domain::Result<CifsInlineMetadata> {
+        let share_path = self.share_path(path)?;
+        let resource = self.share.open(&share_path).await?;
+        // CREATE carries identity, content version and all four timestamps.
+        let maximum_read_chunk = match &resource {
+            smb_domain::Resource::File(file) => file.io_capabilities().maximum_read_chunk(),
+            _ => u32::MAX,
+        };
+        let kind = resource_kind(&resource);
+
+        let metadata = resource.opened_metadata();
+        close_resource(resource).await?;
+        let metadata = metadata?;
+        let kind = kind.ok_or_else(|| {
+            smb_domain::Error::UnsupportedOperation("named pipes are not storage entries".into())
+        })?;
+        Ok(CifsInlineMetadata {
+            facts: self.facts(path, kind, &metadata, maximum_read_chunk),
+            accessed: metadata.accessed(),
+            modified: metadata.written(),
+            changed: metadata.changed(),
+            created: metadata.created(),
+            readonly: Some(metadata.is_readonly()),
+            reparse_point: metadata.is_reparse_point(),
+        })
+    }
+
     fn facts(
         &self,
         path: &StoragePath,
@@ -799,12 +790,12 @@ async fn probe_both_paths(base: &SmbDomainProtocol) -> smb_domain::Result<Option
         return Ok(None);
     };
     let mut last_error = match CifsSourceProtocol::describe(base, &root).await {
-        Ok(facts) => return Ok(Some((listing_has_id, facts.file_id.is_some()))),
+        Ok(inline) => return Ok(Some((listing_has_id, inline.facts.file_id.is_some()))),
         Err(error) => error,
     };
     for (child, _) in listing.candidates {
         match CifsSourceProtocol::describe(base, &child).await {
-            Ok(facts) => return Ok(Some((listing_has_id, facts.file_id.is_some()))),
+            Ok(inline) => return Ok(Some((listing_has_id, inline.facts.file_id.is_some()))),
             Err(error) => {
                 tracing::debug!(
                     %error,

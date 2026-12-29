@@ -67,13 +67,22 @@ impl CifsReadCursor for MemoryCursor {
 
 #[async_trait]
 impl CifsSourceProtocol for MemoryCifs {
-    async fn describe(&self, _path: &StoragePath) -> smb_domain::Result<CifsSourceFacts> {
-        Ok(CifsSourceFacts {
-            kind: EntryKind::File,
-            size: self.payload.len() as u64,
-            identity: self.described_identity.clone(),
-            file_id: self.file_id,
-            maximum_read_chunk: 4,
+    async fn describe(&self, _path: &StoragePath) -> smb_domain::Result<CifsInlineMetadata> {
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        Ok(CifsInlineMetadata {
+            facts: CifsSourceFacts {
+                kind: EntryKind::File,
+                size: self.payload.len() as u64,
+                identity: self.described_identity.clone(),
+                file_id: self.file_id,
+                maximum_read_chunk: 4,
+            },
+            accessed: stamp,
+            modified: stamp,
+            changed: stamp,
+            created: stamp,
+            readonly: Some(false),
+            reparse_point: false,
         })
     }
 
@@ -101,7 +110,7 @@ impl CifsSourceProtocol for MemoryCifs {
 #[async_trait]
 impl CifsNamespaceProtocol for MemoryCifs {
     async fn stat(&self, path: &StoragePath) -> smb_domain::Result<CifsSourceFacts> {
-        CifsSourceProtocol::describe(self, path).await
+        Ok(CifsSourceProtocol::describe(self, path).await?.facts)
     }
 
     async fn create_directory(&self, _path: &StoragePath) -> smb_domain::Result<()> {
