@@ -34,7 +34,7 @@ pub(super) fn decide(
     let is_dir = input.file_type == Some("dir");
     let excluded = exclude(exclude_expressions, &input, now_epoch, is_dir);
     if let Some(decision @ (_, descend, _)) = excluded
-        && (!is_dir || !descend)
+        && (!is_dir || !descend || !match_expressions.is_some_and(|expr| expr.root.can_prune()))
     {
         return decision;
     }

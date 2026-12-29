@@ -191,13 +191,13 @@ impl<'a> Bdd<'a> {
                 CompileTask::Visit(FilterASTNode::Condition(condition)) => {
                     result = self.condition(condition)?;
                 }
-                CompileTask::Visit(FilterASTNode::And(left, right)) => {
-                    pending.push(CompileTask::AfterLeft(Op::And, right));
-                    pending.push(CompileTask::Visit(left));
+                CompileTask::Visit(FilterASTNode::And(pair)) => {
+                    pending.push(CompileTask::AfterLeft(Op::And, &pair.right));
+                    pending.push(CompileTask::Visit(&pair.left));
                 }
-                CompileTask::Visit(FilterASTNode::Or(left, right)) => {
-                    pending.push(CompileTask::AfterLeft(Op::Or, right));
-                    pending.push(CompileTask::Visit(left));
+                CompileTask::Visit(FilterASTNode::Or(pair)) => {
+                    pending.push(CompileTask::AfterLeft(Op::Or, &pair.right));
+                    pending.push(CompileTask::Visit(&pair.left));
                 }
                 CompileTask::AfterLeft(op, right) => {
                     pending.push(CompileTask::AfterRight(op, result));
@@ -292,7 +292,7 @@ mod tests {
     use std::mem::discriminant;
 
     use super::*;
-    use crate::filter::{FilterInput, parse_filter_expression, should_skip};
+    use crate::filter::{FilterInput, Operands, parse_filter_expression, should_skip};
     use crate::{AssertTestError, AssertTestValue};
 
     fn assert_equivalence(left: &str, right: &str, expected: bool) {
@@ -561,19 +561,21 @@ mod tests {
                 assignment & (1 << value) != 0
             }
             FilterASTNode::Condition(_) => panic!("only size atoms in this truth-table test"),
-            FilterASTNode::And(left, right) => {
-                evaluate_boolean(left, assignment) && evaluate_boolean(right, assignment)
+            FilterASTNode::And(pair) => {
+                evaluate_boolean(&pair.left, assignment)
+                    && evaluate_boolean(&pair.right, assignment)
             }
-            FilterASTNode::Or(left, right) => {
-                evaluate_boolean(left, assignment) || evaluate_boolean(right, assignment)
+            FilterASTNode::Or(pair) => {
+                evaluate_boolean(&pair.left, assignment)
+                    || evaluate_boolean(&pair.right, assignment)
             }
         }
     }
 
     fn boolean_combinations(left: &FilterASTNode, right: &FilterASTNode) -> [FilterASTNode; 2] {
         [
-            FilterASTNode::And(Box::new(left.clone()), Box::new(right.clone())),
-            FilterASTNode::Or(Box::new(left.clone()), Box::new(right.clone())),
+            FilterASTNode::And(Box::new(Operands::new(left.clone(), right.clone()))),
+            FilterASTNode::Or(Box::new(Operands::new(left.clone(), right.clone()))),
         ]
     }
 

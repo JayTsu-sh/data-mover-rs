@@ -1,3 +1,6 @@
+#[cfg(test)]
+use std::cell::Cell;
+
 use super::{CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterMode};
 
 impl FilterCondition {
@@ -17,19 +20,22 @@ impl FilterExpression {
     pub(crate) fn selection_version(include: Option<&Self>, exclude: Option<&Self>) -> u8 {
         fn visit(node: &FilterASTNode, mode: FilterMode, could_skip: bool) -> u8 {
             match node {
-                FilterASTNode::And(left, right) => visit(left, mode, could_skip).max(visit(
-                    right,
+                FilterASTNode::And(pair) => visit(&pair.left, mode, could_skip).max(visit(
+                    &pair.right,
                     mode,
                     could_skip || mode == FilterMode::Include,
                 )),
-                FilterASTNode::Or(left, right) if mode == FilterMode::Exclude => {
-                    visit(left, mode, could_skip).max(visit(right, mode, true))
+                FilterASTNode::Or(pair) if mode == FilterMode::Exclude => {
+                    visit(&pair.left, mode, could_skip).max(visit(&pair.right, mode, true))
                 }
                 // v5 already checked both sides of AND inside include OR branches.
-                FilterASTNode::Or(left, right) => {
+                FilterASTNode::Or(pair) => {
                     let branch = FilterMode::IncludeOrBranch;
-                    5.max(visit(left, branch, could_skip))
-                        .max(visit(right, branch, could_skip))
+                    5.max(visit(&pair.left, branch, could_skip)).max(visit(
+                        &pair.right,
+                        branch,
+                        could_skip,
+                    ))
                 }
                 FilterASTNode::Condition(condition)
                     if mode == FilterMode::Exclude
@@ -37,9 +43,7 @@ impl FilterExpression {
                 {
                     7
                 }
-                FilterASTNode::Condition(
-                    FilterCondition::Path { .. } | FilterCondition::DirDate { .. },
-                ) if could_skip => 6,
+                FilterASTNode::Condition(_) if could_skip && node.can_prune() => 6,
                 FilterASTNode::Condition(FilterCondition::DirDate {
                     operator: CompareOp::Eq | CompareOp::Ne,
                     epoch,
@@ -64,15 +68,21 @@ pub(super) fn allows_unfiltered_descendants(node: &FilterASTNode) -> bool {
             operator: CompareOp::Eq,
             ..
         }) => true,
-        FilterASTNode::And(left, right) | FilterASTNode::Or(left, right) => {
-            allows_unfiltered_descendants(left) && allows_unfiltered_descendants(right)
+        FilterASTNode::And(pair) | FilterASTNode::Or(pair) => {
+            allows_unfiltered_descendants(&pair.left) && allows_unfiltered_descendants(&pair.right)
         }
         FilterASTNode::Condition(_) => false,
     }
 }
 
 #[cfg(test)]
+thread_local! {
+    pub(super) static EVALUATED_LEAVES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
+    use super::EVALUATED_LEAVES;
     use crate::AssertTestValue;
     use crate::filter::{FilterInput, parse_filter_expression, should_skip};
     use crate::time_util::now_secs;
@@ -100,6 +110,25 @@ mod tests {
             },
             None,
         )
+    }
+
+    #[test]
+    fn directory_short_circuits_skip_branches_that_cannot_prune() {
+        let names = "name == '*.csv' or name == '*.txt'";
+        let include = format!("type == file and ({names})");
+        let exclude = format!("type == dir or ({names})");
+        for (include, exclude) in [
+            (include.as_str(), None),
+            (names, Some(exclude.as_str())),
+            (names, Some("type == dir")),
+        ] {
+            EVALUATED_LEAVES.set(0);
+            assert_eq!(
+                decision(include, exclude, "k", "dir", None),
+                (true, true, true)
+            );
+            assert_eq!(EVALUATED_LEAVES.get(), 1, "{include}, {exclude:?}");
+        }
     }
 
     #[test]

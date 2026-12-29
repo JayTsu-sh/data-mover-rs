@@ -26,9 +26,9 @@ impl FilterExpression {
                     },
                 ) => return true,
                 FilterASTNode::Condition(_) => {}
-                FilterASTNode::And(left, right) | FilterASTNode::Or(left, right) => {
-                    pending.push(left.as_ref());
-                    pending.push(right.as_ref());
+                FilterASTNode::And(pair) | FilterASTNode::Or(pair) => {
+                    pending.push(&pair.left);
+                    pending.push(&pair.right);
                 }
             }
         }

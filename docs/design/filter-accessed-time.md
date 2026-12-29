@@ -327,7 +327,12 @@ directories when a non-path predicate can match a child of a skipped directory.
 Each evaluated include-OR date leaf scans at most the parent path length, with no
 per-directory cache or new checkpoint state. To decide whether to descend, the filter
 may check another include AND or exclude OR operand, or the include after an
-entry-only exclusion. These checks use metadata already available to the filter.
+entry-only exclusion. The parser records whether each binary subtree contains
+`path` or `dir_date`. Once the directory is hidden, the evaluator can skip an
+entire remaining subtree without either condition in constant time. The flag
+is derived once per operator and excluded from the selection key. Timestamp
+dependencies still cover all branches. These checks use metadata already
+available to the filter.
 A v12 timestamp record uses one presence byte for `changed`, plus 16 bytes of
 nanoseconds and one precision byte when present. With all other fields unchanged, this adds
 1 or 18 bytes compared with v11. Within v12 the difference is 17 bytes. NFS moves ctime

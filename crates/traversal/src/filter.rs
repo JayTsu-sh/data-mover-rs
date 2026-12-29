@@ -1,4 +1,5 @@
 // 标准库
+use std::fmt;
 use std::ops::{BitAnd, BitOr};
 
 // 外部crate
@@ -871,11 +872,57 @@ fn parse_dir_date_value(value: &str) -> Result<i64> {
 }
 
 // 表达式节点
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum FilterASTNode {
     Condition(FilterCondition),
-    And(Box<FilterASTNode>, Box<FilterASTNode>),
-    Or(Box<FilterASTNode>, Box<FilterASTNode>),
+    And(Box<Operands>),
+    Or(Box<Operands>),
+}
+
+#[derive(Clone)]
+struct Operands {
+    left: FilterASTNode,
+    right: FilterASTNode,
+    can_prune: bool,
+}
+
+impl Operands {
+    fn new(left: FilterASTNode, right: FilterASTNode) -> Self {
+        let can_prune = left.can_prune() || right.can_prune();
+        Self {
+            left,
+            right,
+            can_prune,
+        }
+    }
+}
+
+impl FilterASTNode {
+    // Only paths and directory dates can turn an entry-only decision into a prune.
+    fn can_prune(&self) -> bool {
+        match self {
+            Self::Condition(condition) => matches!(
+                condition,
+                FilterCondition::Path { .. } | FilterCondition::DirDate { .. }
+            ),
+            Self::And(pair) | Self::Or(pair) => pair.can_prune,
+        }
+    }
+}
+
+// The selection key hashes this representation. Keep derived pruning hints out of it.
+impl fmt::Debug for FilterASTNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (name, operands) = match self {
+            Self::Condition(leaf) => return f.debug_tuple("Condition").field(leaf).finish(),
+            Self::And(pair) => ("And", pair),
+            Self::Or(pair) => ("Or", pair),
+        };
+        f.debug_tuple(name)
+            .field(&operands.left)
+            .field(&operands.right)
+            .finish()
+    }
 }
 
 // ========== Parser（语法分析器） ==========
@@ -930,7 +977,7 @@ impl FilterParser {
         while let Some(Token::Or) = self.current_token() {
             self.consume(); // 消费 'or'
             let right = self.parse_and_expr()?;
-            left = FilterASTNode::Or(Box::new(left), Box::new(right));
+            left = FilterASTNode::Or(Box::new(Operands::new(left, right)));
         }
 
         Ok(left)
@@ -943,7 +990,7 @@ impl FilterParser {
         while let Some(Token::And) = self.current_token() {
             self.consume(); // 消费 'and'
             let right = self.parse_primary()?;
-            left = FilterASTNode::And(Box::new(left), Box::new(right));
+            left = FilterASTNode::And(Box::new(Operands::new(left, right)));
         }
 
         Ok(left)
@@ -1059,7 +1106,8 @@ impl FilterExpression {
             FilterASTNode::Condition(condition) => {
                 Self::evaluate_condition(condition, input, now_epoch, mode)
             }
-            FilterASTNode::And(left, right) => {
+            FilterASTNode::And(pair) => {
+                let Operands { left, right, .. } = pair.as_ref();
                 let left_result = Self::evaluate_recursive(left, input, now_epoch, mode);
 
                 // Rejecting the directory alone does not settle whether to descend.
@@ -1067,7 +1115,8 @@ impl FilterExpression {
                 if let MatchResult::MisMatch(reason) = &left_result
                     && (mode == FilterMode::Exclude
                         || input.file_type != Some("dir")
-                        || *reason == MisMatchAddon::FullPathNotMatch)
+                        || *reason == MisMatchAddon::FullPathNotMatch
+                        || !right.can_prune())
                 {
                     trace!(
                         "\n[FilterExpression::evaluate_recursive] and short-circuit: left={:?} => {:?}",
@@ -1089,7 +1138,8 @@ impl FilterExpression {
 
                 left_result & right_result
             }
-            FilterASTNode::Or(left, right) => {
+            FilterASTNode::Or(pair) => {
+                let Operands { left, right, .. } = pair.as_ref();
                 let mode = match mode {
                     FilterMode::Exclude => FilterMode::Exclude,
                     FilterMode::Include | FilterMode::IncludeOrBranch => {
@@ -1102,7 +1152,8 @@ impl FilterExpression {
                 if let MatchResult::Match(kind) = &left_result
                     && (mode != FilterMode::Exclude
                         || input.file_type != Some("dir")
-                        || *kind != MatchAddon::NonPath)
+                        || *kind != MatchAddon::NonPath
+                        || !right.can_prune())
                 {
                     trace!(
                         "\n[FilterExpression::evaluate_recursive] or short-circuit: left={:?} => {:?}",
@@ -1143,6 +1194,8 @@ impl FilterExpression {
         now_epoch: i64,
         mode: FilterMode,
     ) -> MatchResult {
+        #[cfg(test)]
+        pruning::EVALUATED_LEAVES.with(|count| count.set(count.get() + 1));
         let FilterInput {
             file_name,
             file_path,
@@ -1340,9 +1393,9 @@ impl FilterExpression {
             FilterASTNode::Condition(FilterCondition::Accessed { .. }) => fields.accessed = true,
             FilterASTNode::Condition(FilterCondition::Size { .. }) => fields.size = true,
             FilterASTNode::Condition(_) => {}
-            FilterASTNode::And(left, right) | FilterASTNode::Or(left, right) => {
-                Self::collect_referenced_fields(left, fields);
-                Self::collect_referenced_fields(right, fields);
+            FilterASTNode::And(pair) | FilterASTNode::Or(pair) => {
+                Self::collect_referenced_fields(&pair.left, fields);
+                Self::collect_referenced_fields(&pair.right, fields);
             }
         }
     }
@@ -1358,8 +1411,8 @@ impl FilterExpression {
     fn count_nodes_in_expr(expr: &FilterASTNode) -> usize {
         match expr {
             FilterASTNode::Condition(_) => 1,
-            FilterASTNode::And(left, right) | FilterASTNode::Or(left, right) => {
-                1 + Self::count_nodes_in_expr(left) + Self::count_nodes_in_expr(right)
+            FilterASTNode::And(pair) | FilterASTNode::Or(pair) => {
+                1 + Self::count_nodes_in_expr(&pair.left) + Self::count_nodes_in_expr(&pair.right)
             }
         }
     }

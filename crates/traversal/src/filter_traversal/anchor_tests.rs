@@ -66,6 +66,21 @@ pub(super) fn key_at_version(
 }
 
 #[test]
+fn pruning_hints_do_not_change_the_selection_key() {
+    // Captured before caching pruning capability on binary operators.
+    let filter =
+        DslTraversalFilter::parse(Some("type == file and (size < 2 or type == dir)"), None)
+            .assert_value("filter");
+    assert_eq!(
+        filter.selection_key(),
+        &[
+            26, 26, 35, 201, 166, 106, 100, 164, 238, 5, 100, 85, 109, 113, 57, 19, 78, 72, 200,
+            201, 120, 213, 105, 39, 240, 3, 17, 248, 235, 8, 51, 26
+        ]
+    );
+}
+
+#[test]
 fn selection_key_changes_only_for_affected_filter_rules() {
     for (include, exclude, version) in [
         (Some("dir_date <= 20240301 or accessed < 7d"), None, 5),
