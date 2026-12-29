@@ -735,11 +735,34 @@ async fn missing_mode_blocks_purge_for_both_listed_and_stat_observations()
         let result = purge::verify_current(&entry.clone().with_metadata(facts), &current);
         assert!(matches!(result, Err(err) if err.class == FailureClass::Unsupported));
     }
-    assert!(
-        adapter
-            .observe_listed(&listed, plan.with_ownership_mode(ObservationMode::Required))
-            .is_none()
-    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_owner_io_can_fill_an_absent_listed_owner() -> Result<(), Box<dyn std::error::Error>> {
+    let protocol = Arc::new(CancellingProtocol::default());
+    let id = BackendIdentity::new(BackendKind::Nfs, "missing-owner")?;
+    let adapter = NfsMetadataAdapter::new(protocol.clone(), id.clone());
+    let mut listed = listed_like_stat(&protocol, &StoragePath::new("file")?, id).await;
+    listed.inline_ownership = None;
+    for plan in ObservationPlan::every().filter(|p| {
+        p.acl() == ObservationMode::Omit
+            && p.xattrs() == ObservationMode::Omit
+            && p.tags() == ObservationMode::Omit
+    }) {
+        let answer = adapter.observe_listed(&listed, plan);
+        if plan.ownership_mode().permits_io() {
+            assert!(answer.is_none(), "{plan:?}");
+            let fetched = adapter.observe(&listed.path, plan).await?;
+            assert!(fetched.ownership_mode().value().is_some());
+        } else {
+            let facts = answer.ok_or("unrelated time mode triggered owner stat")??;
+            assert_eq!(
+                facts.ownership_mode(),
+                missing_facts(plan.ownership_mode()).ownership_mode()
+            );
+        }
+    }
     Ok(())
 }
 

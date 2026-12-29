@@ -505,7 +505,7 @@ impl Metadata for NfsMetadataAdapter {
         let xattrs = listed_optional(plan.xattrs(), symlink, self.protocol.supports_xattrs())?;
         let timestamps = descriptor.inline_timestamps?;
         let owner = descriptor.inline_ownership;
-        if owner.is_none() && plan.permits_io() {
+        if owner.is_none() && plan.ownership_mode().permits_io() {
             return None;
         }
         // Preserve missing attributes as protocol failures, just like GETATTR.

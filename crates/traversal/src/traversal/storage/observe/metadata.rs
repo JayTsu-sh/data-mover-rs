@@ -92,17 +92,19 @@ pub(super) fn inline(
 ) -> Result<MetadataObservations, StorageRoleFailure> {
     let capabilities = role.observation_capabilities();
     if !descriptor.listing.listing_only {
+        // The role declined the full plan. Asking for an absent owner as
+        // InlineOnly can turn a pending lookup into a terminal failure. Leave
+        // it to io_plan, but still ask the role to validate listed timestamps.
+        let defer_owner =
+            plan.ownership_mode().permits_io() && descriptor.inline_ownership.is_none();
         let inline_plan = F::ALL
             .into_iter()
             .fold(ObservationPlan::default(), |p, family| {
-                p.with(
-                    family,
-                    if plan.mode(family) == M::Omit {
-                        M::Omit
-                    } else {
-                        M::InlineOnly
-                    },
-                )
+                if plan.mode(family) == M::Omit || (family == F::OwnershipMode && defer_owner) {
+                    p
+                } else {
+                    p.with(family, M::InlineOnly)
+                }
             });
         if let Some(answer) = role.observe_listed(descriptor, inline_plan) {
             return answer.map(|metadata| apply_support(metadata, plan, capabilities));

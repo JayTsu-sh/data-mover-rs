@@ -140,6 +140,11 @@ filter rules above. Omitting the timestamp family still yields `NotRequested`.
 An NFS listing missing requested ownership attributes reports the same permanent
 protocol failure as GETATTR under `InlineOnly`. Available timestamps survive that
 failure. The failure prevents source purge even for an empty directory.
+When ownership itself is `BestEffort` or `Required` and the listing has no
+ownership attributes, traversal leaves that family pending for a point lookup.
+The lookup preserves listed timestamps. Only its final result determines the
+ownership value, observation failure or required child failure. Enabling I/O
+for timestamps alone does not authorize an ownership lookup.
 
 For automatic and captured copies requiring a stored mtime, a nonempty partial timestamp
 value without mtime fails plan compilation

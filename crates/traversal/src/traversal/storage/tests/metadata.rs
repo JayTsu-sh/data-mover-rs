@@ -7,8 +7,8 @@ use super::filter::TreeNamespace;
 use super::*;
 use crate::model::{
     HistoryOrder, MetadataCapabilities, MetadataFamily as F, MetadataRequirements, ObjectHistory,
-    ObservationMode as M, ObservationSupport as S, RecordKind, StorageTimestamp, TimePrecision,
-    VersionRecord,
+    ObservationMode as M, ObservationSupport as S, OwnershipMode, RecordKind, StorageTimestamp,
+    TimePrecision, VersionRecord,
 };
 use crate::storage::CopiedMetadataObservation;
 use crate::traversal::{TraversalConfigurationError, TraversalOrder};
@@ -60,9 +60,28 @@ struct Observed {
 
 #[async_trait]
 impl Metadata for Observed {
+    // A partial listing can fail an explicit inline-only request while a stat
+    // can still supply the owner. Other families keep the descriptor's facts.
+    fn observe_listed(
+        &self,
+        descriptor: &SourceDescriptor,
+        plan: ObservationPlan,
+    ) -> Option<Result<MetadataObservations, StorageRoleFailure>> {
+        if plan.ownership_mode() != M::InlineOnly {
+            return None;
+        }
+        let mut facts = descriptor.inline_observations(plan, self.observation_capabilities());
+        facts.set_ownership_mode(MetadataObservation::Failed {
+            class: FailureClass::Protocol,
+            transience: Transience::Permanent,
+        });
+        Some(Ok(facts))
+    }
+
     fn observation_capabilities(&self) -> MetadataCapabilities {
         MetadataCapabilities::default()
             .with(F::Tags, self.support)
+            .with(F::OwnershipMode, self.support)
             .with_timestamp_field(crate::model::TimestampField::Modified, S::Supported)
     }
 
@@ -85,6 +104,9 @@ impl Metadata for Observed {
             .unwrap_or_else(PoisonError::into_inner)
             .push(plan);
         let mut metadata = crate::model::MetadataObservationParts::default();
+        if plan.ownership_mode().permits_io() {
+            metadata.ownership_mode = fetched_owner(self.reply);
+        }
         if plan.tags() != M::Omit {
             metadata.tags = match self.reply {
                 Reply::Value => MetadataObservation::Value {
@@ -217,6 +239,7 @@ impl TraversalFilter for Depends {
     fn decide(&self, candidate: &TraversalCandidate<'_>) -> TraversalDecision {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let state = match self.family {
+            F::OwnershipMode => format!("{:?}", candidate.metadata.ownership_mode()),
             F::Tags => format!("{:?}", candidate.metadata.tags()),
             F::Timestamps => {
                 assert_eq!(
@@ -594,6 +617,110 @@ async fn a_required_dependency_failure_on_a_directory_still_visits_its_subtree()
         assert!(listed.contains(&"keep/b".to_owned()));
         assert_eq!(filter.calls.load(Ordering::SeqCst), 0);
     }
+}
+
+const OWNER: OwnershipMode = OwnershipMode {
+    uid: 42,
+    gid: 7,
+    mode: 0o640,
+};
+
+fn fetched_owner(reply: Reply) -> MetadataObservation<OwnershipMode> {
+    match reply {
+        Reply::Value => MetadataObservation::Value {
+            value: OWNER,
+            provenance: MetadataProvenance::AdditionalCall,
+        },
+        Reply::Failed => MetadataObservation::Failed {
+            class: FailureClass::PermissionDenied,
+            transience: Transience::Permanent,
+        },
+        _ => unreachable!("unexpected owner fixture"),
+    }
+}
+
+#[tokio::test]
+async fn missing_listed_owner_respects_the_original_mode_and_reports_only_final_failures() {
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        for mode in [M::Omit, M::InlineOnly, M::BestEffort, M::Required] {
+            for reply in [Reply::Value, Reply::Failed] {
+                for dependency in [F::Timestamps, F::OwnershipMode] {
+                    if mode == M::Omit && dependency == F::OwnershipMode {
+                        continue;
+                    }
+                    let fixture = fixture(true, S::Supported, reply, None);
+                    let request = TraversalRequest::new(StoragePath::root())
+                        .order(order)
+                        .filter(Arc::new(depends(dependency, true)))
+                        .observation_plan(
+                            ObservationPlan::default()
+                                .with_ownership_mode(mode)
+                                .with_timestamps(M::Required),
+                        );
+                    let (items, outcome) = run(&fixture.source, request).await;
+                    let Ok(TraversalOutcome::Completed(done)) = outcome else {
+                        panic!("unexpected outcome: {outcome:?}");
+                    };
+                    let calls = fixture
+                        .observations
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let expected = mode
+                        .permits_io()
+                        .then(|| ObservationPlan::default().with_ownership_mode(mode));
+                    assert_eq!(
+                        calls.as_slice(),
+                        expected.as_slice(),
+                        "{order:?} {dependency:?} {mode:?}"
+                    );
+                    let failed = mode == M::Required && matches!(reply, Reply::Failed);
+                    assert!(done.totals.is_balanced());
+                    assert_eq!(done.totals.listed, 1);
+                    assert_eq!(done.totals.failed_children, u64::from(failed));
+                    assert_eq!(done.totals.emitted, u64::from(!failed));
+                    assert_owner_result(&items, mode, reply, failed);
+                }
+            }
+        }
+    }
+}
+
+fn assert_owner_result(items: &[TraversalItem], mode: M, reply: Reply, failed: bool) {
+    let mut errors = Vec::new();
+    for item in items {
+        match item {
+            TraversalItem::Entry(entry) => {
+                assert!(!failed);
+                assert_eq!(entry.metadata().timestamps().value(), Some(&times()));
+                let expected = match mode {
+                    M::Omit => MetadataObservation::NotRequested,
+                    M::InlineOnly => MetadataObservation::Failed {
+                        class: FailureClass::Protocol,
+                        transience: Transience::Permanent,
+                    },
+                    M::BestEffort | M::Required => fetched_owner(reply),
+                };
+                assert_eq!(entry.metadata().ownership_mode(), &expected);
+            }
+            TraversalItem::ObservationFailure(error) => {
+                assert_eq!(error.family, F::OwnershipMode);
+                errors.push(error.class);
+            }
+            TraversalItem::Failure(error) => {
+                assert!(failed);
+                errors.push(error.failure.class());
+            }
+            _ => {}
+        }
+    }
+    let expected = match mode {
+        M::InlineOnly => Some(FailureClass::Protocol),
+        M::BestEffort | M::Required if matches!(reply, Reply::Failed) => {
+            Some(FailureClass::PermissionDenied)
+        }
+        _ => None,
+    };
+    assert_eq!(errors, expected.as_slice(), "{items:?}");
 }
 
 mod directory_objects;
