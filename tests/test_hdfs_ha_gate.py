@@ -1,26 +1,71 @@
 """Check the maintenance observer's read-only NameNode state classification."""
 from datetime import datetime, timezone
+import json
+import subprocess
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
-from hdfs_ha_gate import active_namenode
+from hdfs_ha_gate import GATEWAYS, active_namenode
 from hdfs_ha_evidence import gate_record
 from validate_current_evidence_baseline import validate_record
 
 
 class HaGateTests(unittest.TestCase):
     def test_active_requires_both_namenode_roles(self):
-        for states, active in ((("active", "standby"), "nn1"), (("standby", "active"), "nn2")):
-            with self.subTest(states=states), patch(
-                "hdfs_ha_gate.jmx", side_effect=[{"tag.HAState": state} for state in states]
-            ):
+        for roles, active in ((("active", "standby"), "nn1"), (("standby", "active"), "nn2")):
+            states = dict(zip(("nn1", "nn2"), roles))
+
+            def fetch(_, gateway, node, path, *, timeout):
+                return json.dumps({"beans": [{"tag.HAState": states[node]}]})
+
+            with self.subTest(states=states), patch("hdfs_ha_gate.fetch_ssh", side_effect=fetch):
                 self.assertEqual(active_namenode("ssh-config"), active)
 
-    def test_observer_tries_next_gateway_and_rejects_non_ha_state(self):
-        with patch("hdfs_ha_gate.jmx", side_effect=[
-            TimeoutError(), {"tag.HAState": "active"}, {"tag.HAState": "active"},
-        ]), self.assertRaisesRegex(ValueError, "active/standby"):
-            active_namenode("ssh-config")
+    def test_observer_does_not_combine_partial_or_inconsistent_pairs(self):
+        for roles in (("active", "active"), ("standby", "standby"), ("unknown", "standby"), (None, "standby")):
+            def sample(_, gateway, node, path, *, timeout):
+                if gateway == GATEWAYS[0]:
+                    if node == "nn2":
+                        raise TimeoutError()
+                    state = "active"
+                else:
+                    state = roles[0 if node == "nn1" else 1]
+                return json.dumps({"beans": [{"tag.HAState": state}]})
+
+            with self.subTest(roles=roles), patch("hdfs_ha_gate.fetch_ssh", side_effect=sample), \
+                    self.assertRaisesRegex(ValueError, "active/standby"):
+                active_namenode("ssh-config")
+
+    def test_slow_partial_gateway_leaves_time_for_concurrent_fallback(self):
+        barrier = Barrier(2, timeout=1)
+        budgets = {}
+
+        def fetch(_, gateway, node, path, *, timeout):
+            budgets[gateway, node] = timeout
+            barrier.wait()
+            if gateway == GATEWAYS[0] and node == "nn2":
+                raise subprocess.TimeoutExpired("ssh", budgets[gateway, node])
+            state = "active" if node == "nn2" else "standby"
+            return json.dumps({"beans": [{"tag.HAState": state}]})
+
+        for window, elapsed, limits in ((20, 9, (9, 9)), (4, 1, (2, 3))):
+            with self.subTest(window=window), patch("hdfs_ha_gate.fetch_ssh", side_effect=fetch), \
+                    patch("hdfs_ha_gate.monotonic", side_effect=[0, 0, elapsed, window - 0.1]):
+                budgets.clear()
+                self.assertEqual(active_namenode("ssh-config", window), "nn2")
+                self.assertEqual(budgets, {(gateway, node): limit for gateway, limit in zip(GATEWAYS, limits)
+                                           for node in ("nn1", "nn2")})
+
+    def test_late_complete_pair_is_rejected(self):
+        def fetch(_, gateway, node, path, *, timeout):
+            state = "active" if node == "nn1" else "standby"
+            return json.dumps({"beans": [{"tag.HAState": state}]})
+
+        with patch("hdfs_ha_gate.fetch_ssh", side_effect=fetch), \
+                patch("hdfs_ha_gate.monotonic", side_effect=[0, 0, 4]), \
+                self.assertRaisesRegex(ValueError, "active/standby"):
+            active_namenode("ssh-config", 4)
 
 
 class MaintenanceEvidenceTests(unittest.TestCase):

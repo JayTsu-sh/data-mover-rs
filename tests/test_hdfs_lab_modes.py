@@ -9,6 +9,8 @@ import unittest
 
 import yaml
 
+from hdfs_memory_capacity import GATEWAYS
+
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCH = ROOT / "tests/lab/with-hdfs-lab.sh"
 HA = "tests/lab/run-hdfs-ha-e2e.sh"
@@ -505,27 +507,37 @@ socket.getaddrinfo = resolve
                 self.assertEqual(record["reconciliation"], "success" if failure else "skipped")
 
     def test_shared_observer_reports_actual_roles_and_cleanup(self):
-        self.script("python3", """
-        if [[ $1 == tests/hdfs_ha_gate.py ]]; then
-            echo query >> "$HOME/observed"
-            count=$(wc -l < "$HOME/observed")
-            if [[ $count == 1 ]]; then echo nn1; else echo nn2; fi
-            if [[ $count == ${FAIL_QUERY:-0} ]]; then exit 1; fi
+        # Exercise the real gate on every sample, including both confirmations.
+        self.script("ssh", r"""
+        node="${!#}"
+        node="${node%% *}"
+        if [[ "$*" == *"@$FIRST_GATEWAY "* ]]; then
+            [[ $node == nn1 ]] || exit 1
+            echo '{"beans":[{"tag.HAState":"active"}]}'
             exit 0
         fi
-        exec /usr/bin/python3 "$@"
+        echo query >> "$HOME/$node"
+        count=$(wc -l < "$HOME/$node")
+        active=nn2
+        if [[ $count == 1 ]]; then active=nn1; fi
+        state=standby
+        if [[ $node == "$active" ]]; then state=active; fi
+        printf '{"beans":[{"tag.HAState":"%s"}]}\n' "$state"
+        if [[ $count == "$FAIL_QUERY" ]]; then exit 1; fi
         """)
         site = self.home / "hdfs-site.xml"
         site.write_text(site.read_text().replace("hdfs-ha", "hdfscluster"))
         output = self.home / "output"
         env = dict(self.env, LAB_HDFS_MODE="shared", LAB_HDFS_LOCATION="hdfs://ci@hdfscluster/",
                    LAB_HDFS_BASE_PATH="/tmp/terrasync-nightly/terrasync-lab-ci",
-                   LAB_HDFS_FINGERPRINT="shared/test", HDFS_HA_OUTPUT=str(output))
+                   LAB_HDFS_FINGERPRINT="shared/test", HDFS_HA_OUTPUT=str(output),
+                   FIRST_GATEWAY=GATEWAYS[0])
         for result, fail_query in (("success", 0), ("failure", 0), ("success", 3), ("success", 4)):
             with self.subTest(cleanup=result, fail_query=fail_query):
                 env["FAIL_QUERY"] = str(fail_query)
                 env["CLEANUP_STATUS"] = "42" if result == "failure" else "0"
-                (self.home / "observed").unlink(missing_ok=True)
+                for node in ("nn1", "nn2"):
+                    (self.home / node).unlink(missing_ok=True)
                 output.write_text("")
                 process = subprocess.run([HA, self.run_id], cwd=ROOT, env=env, capture_output=True,
                                          text=True, timeout=10)

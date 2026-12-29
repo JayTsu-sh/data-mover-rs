@@ -27,6 +27,7 @@ from hdfs_memory_budget import (
 )
 
 GATEWAYS = ("10.128.135.164", "10.128.135.161")
+SSH_QUERY_TIMEOUT = 9
 CAPACITY_QUERIES = {
     "/jmx?qry=Hadoop:service=NameNode,name=FSNamesystem": "summary",
     "/jmx?qry=Hadoop:service=NameNode,name=NameNodeInfo": "nodes",
@@ -64,7 +65,7 @@ def fetch_https(connection, path):
     return payload
 
 
-def fetch_ssh(ssh_dir, gateway, node, path):
+def fetch_ssh(ssh_dir, gateway, node, path, *, timeout=SSH_QUERY_TIMEOUT):
     response = subprocess.run(
         [
             "ssh", "-F", "/dev/null", "-T", "-i", str(ssh_dir / "capacity_key"),
@@ -74,7 +75,7 @@ def fetch_ssh(ssh_dir, gateway, node, path):
             "-o", "GlobalKnownHostsFile=/dev/null", f"terrasync-hdfs-capacity@{gateway}",
             f"{node} {CAPACITY_QUERIES[path]}",
         ],
-        stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=9,
+        stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=timeout,
     )
     if response.returncode != 0:
         diagnostics = response.stderr.decode(errors="replace").strip().splitlines()

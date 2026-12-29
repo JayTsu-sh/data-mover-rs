@@ -105,7 +105,7 @@ active_namenode() {
     return
   fi
   local budget=$((remaining < 20 ? remaining : 20))
-  timeout --kill-after=1s "${budget}s" python3 tests/hdfs_ha_gate.py --ssh-dir \
+  timeout --kill-after=1s "${budget}s" python3 tests/hdfs_ha_gate.py --timeout "$budget" --ssh-dir \
     "${LAB_HDFS_MEMORY_CAPACITY_SSH_DIR:-$HOME/.local/share/terrasync-hdfs-ci}"
 }
 
