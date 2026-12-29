@@ -75,6 +75,22 @@ fn assert_completed(scan: &Scan) -> ScanTotals {
     done.totals
 }
 
+fn assert_resumed_paths(
+    order: TraversalOrder,
+    mut prefix: Vec<String>,
+    resumed: Scan,
+    expected: &[String],
+) {
+    assert_completed(&resumed);
+    prefix.extend(resumed.paths);
+    prefix.sort();
+    // Blocks checkpoints confirm complete blocks. Only Unordered can replay entries.
+    if order == TraversalOrder::Unordered {
+        prefix.dedup();
+    }
+    assert_eq!(prefix, expected, "{order:?}");
+}
+
 #[tokio::test]
 async fn lisa3849_excluded_files_stay_excluded_under_a_matched_directory() -> io::Result<()> {
     let root = tempfile::tempdir()?;
@@ -291,14 +307,10 @@ async fn date_branch_stays_rejected_below_a_skipped_directory_even_on_resume() -
                     .iter()
                     .any(|(seen, _)| seen.len() < full.paths.len())
             );
-            for (mut delivered, checkpoint) in full.saved {
+            for (delivered, checkpoint) in full.saved {
                 reset()?;
                 let resumed = scan(root.path(), make().resume_from(checkpoint)).await?;
-                assert_completed(&resumed);
-                delivered.extend(resumed.paths);
-                delivered.sort();
-                delivered.dedup();
-                assert_eq!(delivered, full.paths, "{order:?}: {include}");
+                assert_resumed_paths(order, delivered, resumed, &full.paths);
             }
         }
     }
@@ -310,7 +322,7 @@ async fn directory_pruning_keeps_outer_date_constraints_on_resume() -> io::Resul
     let root = tempfile::tempdir()?;
     let now = now_secs();
     let old = FileTime::from_unix_time(now - 30 * 86_400, 0);
-    for day in ["20240101", "20240501"] {
+    for day in ["20240101", "20240201", "20240501"] {
         let dir = root.path().join(day);
         std::fs::create_dir(&dir)?;
         std::fs::write(dir.join("recent.txt"), b"recent")?;
@@ -324,23 +336,26 @@ async fn directory_pruning_keeps_outer_date_constraints_on_resume() -> io::Resul
             let make = || anchored_request(order, now, include);
             let reset = || {
                 set_file_atime(root.path().join("20240101"), old)?;
+                set_file_atime(root.path().join("20240201"), old)?;
                 set_file_atime(root.path().join("20240501"), old)
             };
             reset()?;
             let full = scan(root.path(), make()).await?;
             let totals = assert_completed(&full);
-            assert_eq!(full.paths, ["20240101/recent.txt"], "{order:?}: {include}");
-            assert_eq!((totals.listed, totals.pruned_dirs), (3, 1));
+            assert_eq!(
+                full.paths,
+                ["20240101/recent.txt", "20240201/recent.txt"],
+                "{order:?}: {include}"
+            );
+            assert_eq!((totals.listed, totals.pruned_dirs), (5, 1));
+            if order == TraversalOrder::Blocks {
+                assert!(full.saved.iter().any(|(seen, _)| seen.len() == 1));
+            }
             assert!(full.saved.iter().any(|(seen, _)| seen.is_empty()));
-            for (mut delivered, checkpoint) in full.saved {
+            for (delivered, checkpoint) in full.saved {
                 reset()?;
                 let resumed = scan(root.path(), make().resume_from(checkpoint)).await?;
-                assert_completed(&resumed);
-                // Unordered may replay entries from an unfinished directory.
-                delivered.extend(resumed.paths);
-                delivered.sort();
-                delivered.dedup();
-                assert_eq!(delivered, full.paths, "{order:?}: {include}");
+                assert_resumed_paths(order, delivered, resumed, &full.paths);
             }
         }
     }
@@ -725,14 +740,9 @@ async fn current_dsl_checkpoints_resume_without_losing_entries_or_bypassing_excl
         assert_completed(&full);
         assert_eq!(full.paths, ["k", "k/sub", "k/sub/top.txt"]);
         assert_ne!(full.saved, [] as [(Vec<String>, Checkpoint); 0]);
-        for (mut delivered, checkpoint) in full.saved {
+        for (delivered, checkpoint) in full.saved {
             let resumed = scan(root.path(), make().resume_from(checkpoint)).await?;
-            assert_completed(&resumed);
-            assert!(resumed.paths.iter().all(|path| !path.ends_with("/123.txt")));
-            delivered.extend(resumed.paths);
-            delivered.sort();
-            delivered.dedup();
-            assert_eq!(delivered, full.paths, "{order:?}");
+            assert_resumed_paths(order, delivered, resumed, &full.paths);
         }
     }
     Ok(())
