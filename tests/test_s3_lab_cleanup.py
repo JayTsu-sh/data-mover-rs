@@ -132,12 +132,14 @@ class MultipartCleanupTests(unittest.TestCase):
     prefix = f"ci/{RUN}/s3-architecture/"
     key = "copy-target/objects/published.bin"
 
-    def run_helper(self, command, s3):
+    def run_helper(self, command, s3, *, single=True):
         helper = ROOT / "tests/lab/s3_helper.py"
         modules = {"boto3": Mock(), "botocore.config": Mock(), "botocore.exceptions": Mock()}
         modules["boto3"].client.return_value = s3
         argv = [str(helper), command, "--endpoint", "local", "--bucket", "test",
-                "--prefix", self.prefix, "--upload-key", self.key, "--single-delete"]
+                "--prefix", self.prefix]
+        if single:
+            argv.extend(["--upload-key", self.key, "--single-delete"])
         with patch.dict(sys.modules, modules), patch.object(sys, "argv", argv), patch.dict(
             os.environ, LAB_S3_ACCESS_KEY="test-id", LAB_S3_SECRET_KEY="test-secret"
         ):
@@ -154,6 +156,20 @@ class MultipartCleanupTests(unittest.TestCase):
         s3.list_objects_v2.return_value = {}
         with self.assertRaisesRegex(SystemExit, "still contains multipart uploads"):
             self.run_helper("delete-prefix", s3)
+
+    def test_mixed_page_is_rejected_before_any_object_deletion(self):
+        for single in (True, False):
+            with self.subTest(single=single):
+                s3 = Mock()
+                s3.list_objects_v2.side_effect = [
+                    {"Contents": [{"Key": self.prefix + self.key}, {"Key": f"ci/{RUN}-other/keep"}]},
+                    {},
+                ]
+                s3.list_multipart_uploads.return_value = {}
+                with self.assertRaisesRegex(SystemExit, "outside the requested scope"):
+                    self.run_helper("delete-prefix", s3, single=single)
+                s3.delete_object.assert_not_called()
+                s3.delete_objects.assert_not_called()
 
     def test_unrelated_upload_is_never_aborted(self):
         s3 = Mock()

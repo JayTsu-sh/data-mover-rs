@@ -111,6 +111,8 @@ elif args.command == "delete-prefix":
             kwargs["ContinuationToken"] = token
         page = s3.list_objects_v2(**kwargs)
         objects = [{"Key": item["Key"]} for item in page.get("Contents", [])]
+        if any(not item["Key"].startswith(args.prefix) for item in objects):
+            raise SystemExit("object listing returned a key outside the requested scope")
         if args.single_delete:
             for item in objects:
                 s3.delete_object(Bucket=args.bucket, Key=item["Key"])
