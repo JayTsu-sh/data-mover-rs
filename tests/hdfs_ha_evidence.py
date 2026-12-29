@@ -15,17 +15,23 @@ def _matches_attempt(env, mode):
 
 def has_verified_switch(record):
     """Recompute success from the original attempt's evidence, ignoring its declared outcome."""
+    # Compare with the identities emitted by the dedicated controller and
+    # pinned shared tunnel, independently of the validating runner's settings.
     mode = record["mode"]
     if mode == "dedicated-failover":
+        fingerprints = ("hdfs-ha-kerberos/10.131.9.30+10.131.9.33",)
         restoration = "success"
         required = ("hdfs-native",)
     elif mode == "shared-maintenance":
+        fingerprints = (
+            "hdfscluster-kerberos/10.30.3.160+10.30.3.162/ssh-gateway-10.128.135.164",
+            "hdfscluster-kerberos/10.30.3.160+10.30.3.162/ssh-gateway-10.128.135.161",
+        )
         restoration = "operator-managed"
         required = ("hdfs-native", "deepsync-rs")
     else:
         return False
     dependencies = record["dependency_commits"]
-    fingerprint = record["environment_fingerprint"].strip()
     roles = record.get("active_before"), record.get("active_after")
     return (
         record["source_profile"] == record["destination_profile"] == "hdfs"
@@ -33,7 +39,7 @@ def has_verified_switch(record):
         and record.get("step_outcome") == record.get("observation") == record.get("cleanup") == "success"
         and record.get("restoration") == restoration and record.get("reconciliation") == "skipped"
         and roles in (("nn1", "nn2"), ("nn2", "nn1"))
-        and fingerprint not in ("", "unavailable")
+        and record["environment_fingerprint"] in fingerprints
         and all(re.fullmatch("[0-9a-f]{40}", dependencies.get(name) or "") for name in required)
     )
 

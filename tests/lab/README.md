@@ -27,8 +27,8 @@ Release validation can select a candidate different from the workflow revision.
 Before the DXN contract, Release checks that the candidate explicitly handles
 `--cleanup-only` without invoking the runner. In dedicated mode, a separate
 check verifies the controller's recovery option and report fields, then calls
-the candidate's report builder in memory with successful and failed restoration
-results and a mismatched workflow attempt. The report must preserve the original
+the candidate's report builder in memory with successful, failed and cancelled
+steps, failed restoration and a mismatched workflow attempt. The report must preserve the original
 step outcome. An incompatible candidate fails the affected check before the
 contract or switch starts. Independent tests and cleanup retain their own
 prerequisites.
@@ -450,7 +450,9 @@ For both modes the ledger rechecks each claimed pass from the recorded fields.
 It requires a successful step, observation and cleanup, a switch between distinct
 NameNodes, a gateway or cluster fingerprint, the HA fixture and locked HDFS revision,
 and no reconciliation. Dedicated runs require successful restoration. Shared runs
-require operator-managed restoration and the tunnel revision. A record missing
+require operator-managed restoration and the tunnel revision. The fingerprint
+must identify the dedicated VM pair or, for shared maintenance, the pinned
+hdfscluster NameNodes and one of the tunnel's two gateways. A record missing
 the original step outcome cannot establish a pass.
 
 The position-read contract `nightly_lab_reads_positional_ranges_and_common_stream` checks

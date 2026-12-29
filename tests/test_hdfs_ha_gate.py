@@ -69,12 +69,15 @@ class HaGateTests(unittest.TestCase):
 
 
 class MaintenanceEvidenceTests(unittest.TestCase):
+    dedicated = "hdfs-ha-kerberos/10.131.9.30+10.131.9.33"
+    shared = "hdfscluster-kerberos/10.30.3.160+10.30.3.162/ssh-gateway-10.128.135.164"
+
     def setUp(self):
         self.env = dict(
             GITHUB_REPOSITORY="owner/data-mover-rs", GITHUB_SERVER_URL="https://github.com",
             GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2", RUN_ID="release-ha-123-2",
             CANDIDATE_COMMIT="a" * 40, TUNNEL_COMMIT="b" * 40, OBSERVATION="success", STEP_OUTCOME="success",
-            ACTIVE_BEFORE="nn1", ACTIVE_AFTER="nn2", FINGERPRINT="hdfscluster/test-gateway",
+            ACTIVE_BEFORE="nn1", ACTIVE_AFTER="nn2", FINGERPRINT=self.shared,
             STARTED_AT="2025-01-01T00:00:00+00:00", CLEANUP="success", RECONCILIATION="skipped",
         )
 
@@ -85,12 +88,13 @@ class MaintenanceEvidenceTests(unittest.TestCase):
         self.assertEqual(record["run_id"], "release-ha-123-2")
         self.assertEqual(record["exact_commit"], "a" * 40)
         self.assertEqual(record["dependency_commits"], {"deepsync-rs": "b" * 40, "hdfs-native": "c" * 40})
-        self.assertEqual(record["environment_fingerprint"], "hdfscluster/test-gateway")
+        self.assertEqual(record["environment_fingerprint"], self.shared)
         self.assertTrue(record["artifact_links"][0].endswith("/runs/123/attempts/2"))
 
     def test_report_and_ledger_reject_cross_attempt_evidence(self):
         for mode, prefix in (("shared", "release-ha"), ("dedicated", "nightly"), ("dedicated", "release")):
-            env = dict(self.env, LAB_HDFS_MODE=mode, RUN_ID=f"{prefix}-123-2", RESTORATION="success")
+            env = dict(self.env, LAB_HDFS_MODE=mode, RUN_ID=f"{prefix}-123-2", RESTORATION="success",
+                       FINGERPRINT=self.dedicated if mode == "dedicated" else self.shared)
             good = gate_record(env, "c" * 40)
             link = good["artifact_links"][0]
             now = datetime.now(timezone.utc)
@@ -115,7 +119,8 @@ class MaintenanceEvidenceTests(unittest.TestCase):
     def test_ledger_rechecks_switch_and_original_attempt_before_accepting_a_pass(self):
         for mode, prefix in (("shared", "release-ha"), ("dedicated", "nightly")):
             env = dict(self.env, LAB_HDFS_MODE=mode, RUN_ID=f"{prefix}-123-2",
-                       RESTORATION="success", ACTIVE_BEFORE="nn2", ACTIVE_AFTER="nn1")
+                       RESTORATION="success", ACTIVE_BEFORE="nn2", ACTIVE_AFTER="nn1",
+                       FINGERPRINT=self.dedicated if mode == "dedicated" else self.shared)
             good = gate_record(env, "c" * 40)
             self.assertEqual(validate_record(good, "hdfs", 0, datetime.now(timezone.utc)), "passed")
             for change in (
@@ -145,8 +150,25 @@ class MaintenanceEvidenceTests(unittest.TestCase):
                     validate_record(dict(good, **change), change.get("source_profile", "hdfs"), 0,
                                     datetime.now(timezone.utc))
 
+    def test_report_and_ledger_bind_fingerprint_to_ha_mode(self):
+        dedicated = dict(self.env, LAB_HDFS_MODE="dedicated", RUN_ID="release-123-2", RESTORATION="success")
+        for env, valid, invalid in (
+            (self.env, (self.shared, self.shared.replace(".164", ".161")),
+             (self.dedicated, self.shared.replace(".164", ".169"), self.shared.replace(".162/", ".163/"))),
+            (dedicated, (self.dedicated,), (self.shared, self.dedicated.replace(".33", ".34"))),
+        ):
+            for fingerprint in valid:
+                good = gate_record(dict(env, FINGERPRINT=fingerprint), "c" * 40)
+                self.assertEqual(validate_record(good, "hdfs", 0, datetime.now(timezone.utc)), "passed")
+            for fingerprint in (*invalid, valid[0] + " "):
+                with self.subTest(fingerprint=fingerprint):
+                    bad = gate_record(dict(env, FINGERPRINT=fingerprint), "c" * 40)
+                    self.assertEqual(bad["outcome"], "failed")
+                    with self.assertRaisesRegex(ValueError, "HA"):
+                        validate_record(dict(bad, outcome="passed"), "hdfs", 0, datetime.now(timezone.utc))
+
     def test_report_requires_real_fingerprint_and_locked_revision(self):
-        for fingerprint, revision in (("unavailable", "c" * 40), (" ", "c" * 40), ("gateway", "abc")):
+        for fingerprint, revision in (("unavailable", "c" * 40), (" ", "c" * 40), (self.shared, "abc")):
             with self.subTest(fingerprint=fingerprint, revision=revision):
                 self.assertEqual(gate_record(dict(self.env, FINGERPRINT=fingerprint), revision)["outcome"], "failed")
 
@@ -159,7 +181,7 @@ class MaintenanceEvidenceTests(unittest.TestCase):
 
     def test_dedicated_requires_verified_restoration_without_a_tunnel(self):
         env = dict(self.env, LAB_HDFS_MODE="dedicated", RUN_ID="nightly-123-2",
-                   FINGERPRINT="hdfs-ha/301+304", RESTORATION="success")
+                   FINGERPRINT=self.dedicated, RESTORATION="success")
         del env["TUNNEL_COMMIT"]
         record = gate_record(env, "c" * 40)
         self.assertEqual(validate_record(record, "hdfs", 0, datetime.now(timezone.utc)), "passed")

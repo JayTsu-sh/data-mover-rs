@@ -136,6 +136,16 @@ def gate_record(env, revision):
     return record
 """)
             check("dedicated_ha_supported", False)
+            for status in ("failure", "cancelled"):
+                with self.subTest(status=status):
+                    report.write_text(current + f"""
+build = gate_record
+def gate_record(env, revision):
+    if env["STEP_OUTCOME"] == "{status}":
+        env = dict(env, STEP_OUTCOME="success")
+    return build(env, revision)
+""")
+                    check("dedicated_ha_supported", False)
             shutil.copy(ROOT / "tests/hdfs_ha_evidence.py", report)
             controller.write_text(controller.read_text().replace("restoration=%s", "old_field=%s"))
             check("dedicated_ha_supported", False)

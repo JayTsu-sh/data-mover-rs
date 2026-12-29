@@ -93,15 +93,19 @@ jobs:
           env = dict(LAB_HDFS_MODE="dedicated", CANDIDATE_COMMIT="0" * 40, RUN_ID="release-1-1",
                      STEP_OUTCOME="success", OBSERVATION="success", RESTORATION="success",
                      CLEANUP="success", RECONCILIATION="skipped", ACTIVE_BEFORE="nn1", ACTIVE_AFTER="nn2",
-                     FINGERPRINT="preflight", STARTED_AT="2000-01-01T00:00:00Z", GITHUB_REPOSITORY="local/check",
+                     FINGERPRINT="hdfs-ha-kerberos/10.131.9.30+10.131.9.33",
+                     STARTED_AT="2000-01-01T00:00:00Z", GITHUB_REPOSITORY="local/check",
                      GITHUB_SERVER_URL="https://example.invalid", GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1")
-          for restoration, outcome in (("success", "passed"), ("failure", "failed")):
-              record = gate_record(dict(env, RESTORATION=restoration), revision)
-              if record.get("step_outcome") != env["STEP_OUTCOME"]:
+          for step, restoration, outcome in (
+              ("success", "success", "passed"), ("success", "failure", "failed"),
+              ("failure", "success", "failed"), ("cancelled", "success", "failed"),
+          ):
+              record = gate_record(dict(env, STEP_OUTCOME=step, RESTORATION=restoration), revision)
+              if record.get("step_outcome") != step:
                   raise SystemExit("The selected revision cannot record the original HA step outcome")
               if (record.get("mode"), record.get("restoration"), record.get("outcome")) != (
                       "dedicated-failover", restoration, outcome):
-                  raise SystemExit("The selected revision cannot report dedicated HA restoration")
+                  raise SystemExit("The selected revision cannot report dedicated HA step and restoration results")
           if gate_record(dict(env, GITHUB_RUN_ATTEMPT="2"), revision).get("outcome") != "failed":
               raise SystemExit("The selected revision cannot bind HA evidence to the workflow attempt")
           PY
