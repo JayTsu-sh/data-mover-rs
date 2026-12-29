@@ -255,6 +255,57 @@ cleanup_fault_run 0
         assert "cleanup_status=0" in log
 
 
+def test_replica_failures_reap_term_ignoring_inspector_before_clear():
+    cleanup = RUNNER[RUNNER.index("cleanup_fault_run() {"):RUNNER.index('local_root="/tmp/')]
+    replica = RUNNER[RUNNER.index('single_output='):RUNNER.index('actual="$(cat "$single_output")"')]
+    # Keep the actual launch, failure branches and EXIT trap. Shorten polling only.
+    script = r'''
+set -euo pipefail
+local_root=. artifact=artifact run_id=nightly-test hdfs_storage=unused
+inspect_binary=./inspect child_pid= fault_phase=
+sleep() {
+  for _ in {1..100}; do
+    [[ -s pid ]] && return 0
+    command sleep .01
+  done
+  return 1
+}
+fault() {
+  case $1 in
+    state) printf '{"active":{"dn1":%s,"dn2":0,"dn3":0}}' "$active" ;;
+    clear) ! kill -0 "$(<pid)" 2>/dev/null && echo clear >> events ;;
+  esac
+}
+start_fault() { fault_phase=$1; fault_started=0; }
+require_fault_hit() { :; }
+fault_hits() { echo hits=1; }
+monotonic_ms() { echo 1; }
+cleanup_hdfs_run_root() { echo cleanup >> events; }
+''' + cleanup + replica.replace("{1..150}", "{1..1}")
+    for stage, error in (("ready", "start barrier"), ("node", "active DataNode"), ("read", "90 seconds")):
+        with tempfile.TemporaryDirectory() as root:
+            probe = Path(root, "inspect")
+            probe.write_text('''#!/usr/bin/env python3
+import os, signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if os.environ["stage"] != "ready":
+    Path(sys.argv[sys.argv.index("--ready-file") + 1]).touch()
+Path("pid").write_text(str(os.getpid()))
+time.sleep(2)
+Path("expired").touch()
+''')
+            probe.chmod(0o700)
+            result = subprocess.run(["bash", "-c", script], cwd=root, timeout=5, capture_output=True,
+                                    env=dict(os.environ, stage=stage, active=str(int(stage == "read"))), text=True)
+            assert result.returncode == 1 and error in result.stderr, result
+            assert not Path(root, "expired").exists(), stage
+            assert Path(root, "events").read_text().splitlines() == ["clear", "cleanup"]
+            log = Path(root, "artifact").read_text()
+            assert "run_status=1 cleanup_status=0" in log
+            assert ("phase=replica-read outcome=failed hits=1" in log) == (stage == "read")
+
+
 def test_sigterm_watchdog_reaps_an_unresponsive_inspector_before_recovery():
     functions = []
     for name in ("cleanup_fault_run", "wait_for_inspector_exit"):

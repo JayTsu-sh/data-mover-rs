@@ -284,16 +284,14 @@ rm -f -- "$single_ready" "$single_go"
   --ready-file "$single_ready" --go-file "$single_go" \
   --chunk-delay-ms 500 \
   >"$single_output" 2>"$single_error" &
-inspect_pid=$!
-child_pid="$inspect_pid"
+# The EXIT trap owns all failure paths until the inspector has exited.
+child_pid=$!
 for _ in {1..600}; do
   [[ -f "$single_ready" ]] && break
-  kill -0 "$inspect_pid" 2>/dev/null || break
+  kill -0 "$child_pid" 2>/dev/null || break
   sleep 0.05
 done
 if [[ ! -f "$single_ready" ]]; then
-  kill "$inspect_pid" 2>/dev/null || true
-  wait "$inspect_pid" 2>/dev/null || true
   echo "replica failover read did not reach its start barrier" >&2
   exit 1
 fi
@@ -306,28 +304,24 @@ active = json.load(sys.stdin)["active"]
 print(next((node for node in ("dn1", "dn2", "dn3") if active[node]), ""))
 ')"
   [[ -z "$active_datanode" ]] || break
-  kill -0 "$inspect_pid" 2>/dev/null || break
+  kill -0 "$child_pid" 2>/dev/null || break
   sleep 0.03
 done
 if [[ -z "$active_datanode" ]]; then
-  kill "$inspect_pid" 2>/dev/null || true
-  wait "$inspect_pid" 2>/dev/null || true
   echo "could not resolve the active DataNode connection" >&2
   exit 1
 fi
 start_fault replica-read down "$active_datanode"
 require_fault_hit
 for _ in {1..900}; do
-  kill -0 "$inspect_pid" 2>/dev/null || break
+  kill -0 "$child_pid" 2>/dev/null || break
   sleep 0.1
 done
-if kill -0 "$inspect_pid" 2>/dev/null; then
-  kill "$inspect_pid" 2>/dev/null || true
-  wait "$inspect_pid" 2>/dev/null || true
+if kill -0 "$child_pid" 2>/dev/null; then
   echo "replica failover read did not finish within 90 seconds" >&2
   exit 1
 fi
-wait "$inspect_pid"
+wait "$child_pid"
 child_pid=
 actual="$(cat "$single_output")"
 [[ "$actual" == "$expected" ]]
