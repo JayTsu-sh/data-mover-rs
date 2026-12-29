@@ -66,7 +66,7 @@ require_fault_hit() {
 }
 
 finish_fault() {
-  local ended hits recovery_start recovered
+  local ended hits recovery_start recovered readback
   ended="$(monotonic_ms)"
   if ! hits="$(fault_hits)"; then
     echo "phase=$fault_phase ${hits:-hits=unknown} outcome=unconfirmed" >>"$artifact"
@@ -78,10 +78,11 @@ finish_fault() {
   if [[ "${1:-}" == check-write ]]; then
     wait_for_hdfs_write
   fi
-  [[ "$(wait_for_inspect replicated.bin)" == "$expected" ]] || {
+  # A full 256 MiB read can take longer than a lease-recovery probe.
+  if ! readback="$(wait_for_inspect replicated.bin 90)" || [[ "$readback" != "$expected" ]]; then
     echo "phase=$fault_phase readback=failed" >>"$artifact"
     return 1
-  }
+  fi
   recovered="$(monotonic_ms)"
   echo "phase=$fault_phase recovery_elapsed_ms=$((recovered - recovery_start)) readback=verified" >>"$artifact"
   fault_phase=
@@ -252,13 +253,13 @@ recover_killed_append() {
 }
 
 wait_for_inspect() {
-  local path="$1" output remaining probe_seconds
+  local path="$1" attempt_limit="${2:?probe time limit required}" output remaining probe_seconds
   local deadline=$((SECONDS + 90)) log_file="$local_root/inspect-recovery.log"
-  while (( SECONDS < deadline )); do
-    remaining=$((deadline - SECONDS))
-    probe_seconds=$((remaining < 15 ? remaining : 15))
+  while (( (remaining = deadline - SECONDS) > 0 )); do
+    probe_seconds=$((remaining < attempt_limit ? remaining : attempt_limit))
     if output="$(timeout --kill-after=1s "${probe_seconds}s" \
       "$inspect_binary" --storage "$hdfs_storage" --path "$path" 2>"$log_file")"; then
+      (( SECONDS < deadline )) || break
       printf '%s\n' "$output"
       return 0
     fi
@@ -408,7 +409,7 @@ kill_mutation_at_checkpoint close close-killed.bin
 before_append="$("$inspect_binary" --storage "$hdfs_storage" --path append-killed.bin)"
 kill_mutation_at_checkpoint append append-killed.bin
 recover_killed_append append-killed.bin
-after_append="$(wait_for_inspect append-killed.bin)"
+after_append="$(wait_for_inspect append-killed.bin 15)"
 # The barrier before write_bytes was never released. Recovery must retain the seeded length and digest.
 [[ "$after_append" == "$before_append" ]]
 

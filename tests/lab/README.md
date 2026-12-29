@@ -932,7 +932,9 @@ The inspector must return exit code 1 and the expected typed scope, operation,
 class and transience. After the proxy confirms a stalled connection, the inspector
 cancels its read token and waits up to two seconds for that read to return Cancelled.
 SIGTERM tests process termination separately. Both cases have a 12-second process
-watchdog that reaps a stuck inspector before proxy recovery. Each recovery uses an independent content check.
+watchdog that reaps a stuck inspector before proxy recovery. Each recovery
+independently reads the 256 MiB fixture. A complete read may use the full
+90-second window. Retries share the remaining time and late results fail.
 For each network injection, `hdfs-fault.log` records the target, per-node and total connection
 hits, milliseconds from injection to observed client exit, and milliseconds from clearing
 the proxy to verified readback (including the write probe for role outages). Only hits on
@@ -949,7 +951,7 @@ barrier and makes no claim that the pending mutation encountered a network fault
 The raw append probe opens a writer and stops at the pre-write checkpoint.
 After SIGKILL the harness recovers only that writer's file lease, with a
 120-second RPC budget and a 125-second outer bound. Independent readback must
-match the original size and digest. Reopen retries share a 90-second deadline
+match the original size and digest. Append reopen attempts last at most 15 seconds each, share a 90-second deadline
 and preserve the final redacted failure. The other mutation checkpoints verify
 create, close, rename and permissions through independent reads.
 

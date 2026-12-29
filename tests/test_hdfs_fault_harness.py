@@ -83,6 +83,46 @@ wait_for_hdfs_write 3>&1
             assert result.stdout.splitlines() == ["0 5s", "sleep", "44 1s"], result
 
 
+def test_network_readback_uses_the_remaining_window_and_rejects_late_results():
+    functions = []
+    for name in ("redact_log", "finish_fault", "wait_for_inspect"):
+        start = RUNNER.index(f"{name}() {{")
+        functions.append(RUNNER[start:RUNNER.index("\n}", start) + 2])
+    script = "\n".join(functions) + r"""
+set -euT
+local_root=. artifact=artifact hdfs_storage=unused inspect_binary=unused expected=digest
+fault_phase=disconnect fault_started=0
+monotonic_ms() { echo 1; }
+fault_hits() { echo hits=1; }
+fault() { :; }
+unset SECONDS
+SECONDS=0
+timeout() {
+  echo "$2" >> budgets
+  if [[ $SCENARIO == slow ]]; then
+    (( ${2%s} >= 20 )) || return 124
+  elif (( SECONDS == 0 )); then
+    return 1
+  fi
+  echo digest
+}
+sleep() {
+  if [[ $SCENARIO == slow ]]; then SECONDS=90; else SECONDS=89; fi
+}
+# Advance the parent shell clock after the command substitution returns.
+trap 'if [[ ${output:-} == digest && $SCENARIO == late ]]; then SECONDS=90; fi' DEBUG
+finish_fault
+"""
+    for scenario, success, budgets in (("slow", True, ["90s"]), ("last", True, ["90s", "1s"]),
+                                       ("late", False, ["90s", "1s"])):
+        with tempfile.TemporaryDirectory() as root:
+            result = subprocess.run(["bash", "-c", script], cwd=root, env=dict(os.environ, SCENARIO=scenario),
+                                    text=True, capture_output=True, timeout=3)
+            assert (result.returncode == 0) == success, result
+            assert Path(root, "budgets").read_text().splitlines() == budgets
+            assert ("readback=verified" in Path(root, "artifact").read_text()) == success
+
+
 def test_killed_append_explicitly_recovers_its_lease_before_exact_content_validation() -> None:
     killed = RUNNER.index("kill_mutation_at_checkpoint append append-killed.bin")
     recover = RUNNER.index("recover_killed_append append-killed.bin", killed)
@@ -126,7 +166,7 @@ inspect_probe() {
   printf '4194321\tseed-digest\n'
 }
 recover_killed_append append-killed.bin
-output="$(wait_for_inspect append-killed.bin)"
+output="$(wait_for_inspect append-killed.bin 15)"
 [[ "$output" == $'4194321\tseed-digest' ]]
 '''
     for mode in ("none", "recovery", "inspection"):
@@ -145,7 +185,10 @@ output="$(wait_for_inspect append-killed.bin)"
                 assert "private-principal" not in (root / "artifact").read_text()
                 if mode == "recovery":
                     assert not (root / "inspected").exists()
-            assert "--kill-after=1s 125s" in (root / "timeouts").read_text()
+            timeouts = (root / "timeouts").read_text()
+            assert "--kill-after=1s 125s" in timeouts
+            if mode != "recovery":
+                assert "--kill-after=1s 15s" in timeouts
 
 
 def test_disconnect_requires_typed_evidence_and_normal_failure_exit():
