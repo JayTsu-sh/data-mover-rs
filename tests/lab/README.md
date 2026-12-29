@@ -10,7 +10,12 @@ The lab is shared by `nfs-rs`, `data-mover-rs`, and `terrasync-rs`.
 | Worker | 10.131.9.14 | 10.10.1.14 | RustFS, fault injection |
 
 Every run must call `prepare-run.sh` with a unique `nightly-*` or `release-*`
-identifier and call `cleanup-run.sh` from an `always()` step.
+identifier and call `cleanup-run.sh` from an `always()` step. Preparation attempts
+NFSv3, NFSv4.1 and the two standard S3 buckets independently. Any failure fails
+the step and blocks the full matrix. Each standalone NFSv3 or NFSv4.1 contract
+uses its own export result, and the standard S3 contract needs only the source
+bucket. NFSv4.0 and DXN use their own fixtures and run even after preparation
+fails. Cleanup still covers partial runs.
 
 Management traffic uses `10.131.9.0/20`. Test data uses `10.10.1.0/24`.
 Credentials are provisioned on the self-hosted runner and must not be committed.

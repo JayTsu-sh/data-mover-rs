@@ -1,0 +1,76 @@
+"""Exercise partial preparation without accessing lab hosts or buckets."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class LabPreparation(unittest.TestCase):
+    def test_fixture_failures_are_independent_and_fail_the_matrix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            output = home / "outputs"
+            ssh = home / "ssh"
+            ssh.write_text('''#!/bin/bash
+case "${!#}" in
+  *rustfs*) [[ "$FAIL" != credentials ]] || exit 1; printf 'test-id\\ntest-secret\\n' ;;
+  */srv/nfs/v3/*) [[ "$FAIL" != nfs3 ]] ;;
+  */srv/nfs/v4/*) [[ "$FAIL" != nfs41 ]] ;;
+  */var/lib/terrasync-ci/*) [[ "$FAIL" != management ]] ;;
+  *) exit 2 ;;
+esac
+''')
+            python = home / "python3"
+            python.write_text('''#!/bin/bash
+[[ "$2" == ensure-bucket && "$3" == --endpoint && "$4" != "$FAIL" ]]
+''')
+            for script in (ssh, python):
+                script.chmod(0o700)
+            keys = ("nfs3", "nfs41", "s3_source", "s3_destination")
+            for failure in ("none", "management", "credentials", *keys):
+                with self.subTest(failure=failure):
+                    output.write_text("")
+                    result = subprocess.run(
+                        ["tests/lab/prepare-run.sh", "nightly-123-1"], cwd=ROOT, timeout=5,
+                        env=dict(HOME=directory, PATH=directory + os.pathsep + os.defpath,
+                                 LAB_SOURCE_DATA="s3_source", LAB_DEST_DATA="s3_destination",
+                                 GITHUB_OUTPUT=str(output), FAIL=failure), capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, int(failure != "none"), result)
+                    expected = {key: "failure" if key == failure else "success" for key in keys
+                                if failure != "credentials" or not key.startswith("s3_")}
+                    self.assertEqual(dict(line.split("=") for line in output.read_text().splitlines()), expected)
+
+    def test_standalone_contracts_consume_only_their_own_preparation(self):
+        for workflow, job in (("nightly", "storage-contracts"), ("release-validation", "release")):
+            with self.subTest(workflow=workflow):
+                path = ROOT / f".github/workflows/{workflow}.yml"
+                steps = yaml.safe_load(path.read_text())["jobs"][job]["steps"]
+                conditions = {s["name"]: s.get("if", "") for s in steps if "name" in s}
+                base = "steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success'"
+                if job == "release":
+                    base += " && steps.lab_supported.outcome == 'success'"
+                independent = "${{ !cancelled() && " + base + " }}"
+                self.assertEqual(conditions["DM-DXN-CONTRACT"], independent)
+                self.assertEqual(conditions["Cleanup"], "always() && " + base)
+                self.assertIn("steps.lab_prepare.outcome == 'success'",
+                              conditions["Storage matrix E2E (protocol defaults)"])
+                if job == "storage-contracts":
+                    self.assertEqual(conditions["ArchitectureReady NFSv4.0 contract"], independent)
+                    for version, key in (("3", "nfs3"), ("4.1", "nfs41")):
+                        self.assertEqual(conditions[f"ArchitectureReady NFSv{version} contract"],
+                                         "${{ !cancelled() && steps.lab_prepare.outputs." + key + " == 'success' }}")
+                standard = conditions["ArchitectureReady standard S3 contract"]
+                self.assertIn("!cancelled()", standard)
+                self.assertIn("steps.lab_prepare.outputs.s3_source == 'success'", standard)
+                self.assertNotIn("s3_destination", standard)
+                self.assertNotIn("lab_ready", standard)
+
+
+if __name__ == "__main__":
+    unittest.main()

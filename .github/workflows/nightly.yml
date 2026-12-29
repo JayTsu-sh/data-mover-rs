@@ -75,19 +75,19 @@ jobs:
         if: ${{ !cancelled() && steps.lab_ready.outcome == 'success' }}
         run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_LAB" python3 tests/hdfs_upstream_contract.py --nightly --run-id "$RUN_ID"
       - name: ArchitectureReady NFSv3 contract
-        if: ${{ !cancelled() && steps.lab_prepare.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.lab_prepare.outputs.nfs3 == 'success' }}
         run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-nfs3-contract.sh "$RUN_ID"
       - name: ArchitectureReady NFSv4.0 contract
-        if: ${{ !cancelled() && steps.lab_prepare.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' }}
         run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-nfs40-contract.sh "$RUN_ID"
       - name: ArchitectureReady NFSv4.1 contract
-        if: ${{ !cancelled() && steps.lab_prepare.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.lab_prepare.outputs.nfs41 == 'success' }}
         run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-nfs41-contract.sh "$RUN_ID"
       - name: ArchitectureReady standard S3 contract
-        if: ${{ !cancelled() && steps.lab_prepare.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.lab_prepare.outputs.s3_source == 'success' }}
         run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-s3-architecture-contract.sh "$RUN_ID"
       - name: DM-DXN-CONTRACT
-        if: ${{ !cancelled() && steps.lab_prepare.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' }}
         env:
           LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_S3_ACCESS_KEY }}
           LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_S3_SECRET_KEY }}
@@ -207,7 +207,8 @@ jobs:
             hdfs-memory.csv
             hdfs-memory.csv.samples.csv
       - name: Cleanup
-        if: always() && (steps.lab_prepare.outcome == 'success' || steps.lab_prepare.outcome == 'failure' || steps.lab_prepare.outcome == 'cancelled')
+        # Independent contracts can create fixtures even when matrix preparation fails.
+        if: always() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success'
         run: |
           status=0
           flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock "$HDFS_LAB" tests/lab/cleanup-run.sh "$RUN_ID" --hdfs-only || status=$?
