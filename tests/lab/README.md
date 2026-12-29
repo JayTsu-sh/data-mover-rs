@@ -380,6 +380,13 @@ flock /tmp/terrasync-lab-tests.lock tests/lab/with-hdfs-lab.sh \
 
 Keep the receipt in `~/.local/state/data-mover-hdfs-ha/` until recovery succeeds.
 
+For each dedicated HA attempt, Nightly and Release upload `hdfs-ha-<run-id>`.
+The `DM-HDFS-HA` report binds the candidate and locked HDFS dependency to the
+two validated hosts, the observed roles and the workflow attempt. It records
+observation, restoration of the original roles, fixture cleanup and the recovery
+retry separately. Failed restoration leaves cleanup marked as skipped. A later
+successful retry cannot change the failed gate result.
+
 The position-read contract `nightly_lab_reads_positional_ranges_and_common_stream` checks
 external writes and deletes through a second client, including rejection of an outdated source
 identity. Run it using a Hadoop configuration selecting `ObserverReadProxyProvider` to exercise

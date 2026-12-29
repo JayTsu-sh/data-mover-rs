@@ -175,11 +175,35 @@ jobs:
       - name: Dedicated HDFS NameNode failover and restoration
         id: dedicated_ha
         if: ${{ env.LAB_HDFS_MODE == 'dedicated' && !cancelled() && steps.hdfs_smoke.outcome == 'success' }}
-        run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_LAB" tests/lab/run-hdfs-ha-e2e.sh "$RUN_ID"
+        run: |
+          echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          export HDFS_HA_OUTPUT="$GITHUB_OUTPUT"
+          exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_LAB" tests/lab/run-hdfs-ha-e2e.sh "$RUN_ID"
       - name: Retry dedicated NameNode restoration after interruption
         id: restore_ha
         if: always() && env.LAB_HDFS_MODE == 'dedicated' && (steps.dedicated_ha.outcome == 'failure' || steps.dedicated_ha.outcome == 'cancelled')
         run: exec flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock "$HDFS_LAB" tests/lab/run-hdfs-ha-e2e.sh "$RUN_ID" --restore-only
+      - name: Record dedicated HA evidence
+        if: always() && env.LAB_HDFS_MODE == 'dedicated' && steps.dedicated_ha.outcome != 'skipped' && steps.checkout.outcome == 'success'
+        env:
+          STARTED_AT: ${{ steps.dedicated_ha.outputs.started_at }}
+          CANDIDATE_COMMIT: ${{ steps.checkout.outputs.commit }}
+          STEP_OUTCOME: ${{ steps.dedicated_ha.outcome }}
+          OBSERVATION: ${{ steps.dedicated_ha.outputs.observation }}
+          ACTIVE_BEFORE: ${{ steps.dedicated_ha.outputs.active_before }}
+          ACTIVE_AFTER: ${{ steps.dedicated_ha.outputs.active_after }}
+          FINGERPRINT: ${{ steps.dedicated_ha.outputs.fingerprint }}
+          RESTORATION: ${{ steps.dedicated_ha.outputs.restoration }}
+          CLEANUP: ${{ steps.dedicated_ha.outputs.cleanup }}
+          RECONCILIATION: ${{ steps.restore_ha.outcome }}
+        run: python3 tests/hdfs_ha_evidence.py
+      - name: Upload dedicated HA evidence
+        if: always() && env.LAB_HDFS_MODE == 'dedicated' && steps.dedicated_ha.outcome != 'skipped' && steps.checkout.outcome == 'success'
+        uses: actions/upload-artifact@v6
+        with:
+          name: hdfs-ha-${{ env.RUN_ID }}
+          path: ${{ runner.temp }}/${{ env.RUN_ID }}-evidence.json
+          if-no-files-found: error
       - name: Report HDFS coverage
         if: always()
         run: |

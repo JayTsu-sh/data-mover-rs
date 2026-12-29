@@ -1,7 +1,9 @@
 """Exercise the real launcher and controller with local stand-ins for all I/O."""
+import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -187,8 +189,17 @@ class LabModes(unittest.TestCase):
     def test_both_initial_roles(self):
         for original in ("nn1", "nn2"):
             self.active.write_text(original)
-            output = self.launch(HA, self.run_id)
+            evidence = self.home / "output"
+            evidence.write_text("")
+            output = self.launch(HA, self.run_id, HDFS_HA_OUTPUT=str(evidence))
             self.assertIn(f"switch {original} to", output)
+            fields = dict(line.split("=", 1) for line in evidence.read_text().splitlines())
+            self.assertEqual(fields["active_before"], original)
+            self.assertEqual({fields["active_after"], original}, {"nn1", "nn2"})
+            for key in ("observation", "restoration", "cleanup"):
+                self.assertEqual(fields[key], "success")
+            for host in ("10.131.9.30", "10.131.9.33"):
+                self.assertIn(host, fields["fingerprint"])
             deleted = (self.home / "deleted").read_text().splitlines()
             self.assertTrue(deleted[-1].endswith(f"@hdfs-ha/tmp/data-mover-nightly/{self.run_id}/hdfs"))
             self.assertEqual(self.active.read_text().strip(), original)
@@ -201,6 +212,49 @@ class LabModes(unittest.TestCase):
             self.assertTrue((self.home / "stopped").exists())
             self.assertEqual(self.active.read_text().strip(), "nn1")
             self.assertFalse(self.receipt.exists())
+
+    def test_dedicated_workflows_save_the_actual_attempt_report(self):
+        for workflow, job, run, failure in (
+            ("nightly", "storage-contracts", self.run_id, False),
+            ("release-validation", "release", "release-123-1", True),
+        ):
+            with self.subTest(workflow=workflow):
+                path = ROOT / f".github/workflows/{workflow}.yml"
+                steps = yaml.safe_load(path.read_text())["jobs"][job]["steps"]
+                observe = next(step for step in steps if step.get("id") == "dedicated_ha")
+                report = next(step for step in steps if step.get("run") == "python3 tests/hdfs_ha_evidence.py")
+                upload = next(step for step in steps if step.get("name") == "Upload dedicated HA evidence")
+                for step in (report, upload):
+                    self.assertIn("always()", step["if"])
+                    self.assertIn("env.LAB_HDFS_MODE == 'dedicated'", step["if"])
+                self.assertEqual(upload["with"]["path"], "${{ runner.temp }}/${{ env.RUN_ID }}-evidence.json")
+                output = self.home / f"{run}.outputs"
+                command = observe["run"].replace("/tmp/terrasync-lab-tests.lock", '"$HOME/lab.lock"')
+                env = dict(self.env, RUN_ID=run, HDFS_LAB=str(LAUNCH), GITHUB_OUTPUT=str(output),
+                           FAIL_START="1" if failure else "")
+                result = subprocess.run(["bash", "-e", "-c", command], cwd=ROOT, env=env,
+                                        text=True, capture_output=True, timeout=12)
+                self.assertEqual(result.returncode == 0, not failure, result)
+                if failure:
+                    self.launch(HA, run, "--restore-only", RUN_ID=run)
+                values = {"steps.checkout.outputs.commit": "a" * 40,
+                          "steps.dedicated_ha.outcome": "failure" if failure else "success",
+                          "steps.restore_ha.outcome": "success" if failure else "skipped"}
+                for line in output.read_text().splitlines():
+                    key, value = line.split("=", 1)
+                    values[f"steps.dedicated_ha.outputs.{key}"] = value
+                bindings = {key: values[expr.removeprefix("${{ ").removesuffix(" }}")]
+                            for key, expr in report["env"].items()}
+                env.update(bindings, RUNNER_TEMP=str(self.home), GITHUB_REPOSITORY="owner/repo",
+                           GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1", GITHUB_SERVER_URL="https://github.com",
+                           GITHUB_STEP_SUMMARY=str(self.home / "summary"))
+                subprocess.run([sys.executable, "tests/hdfs_ha_evidence.py"], cwd=ROOT, env=env,
+                               check=True, timeout=5)
+                record = json.loads((self.home / f"{run}-evidence.json").read_text())
+                self.assertEqual(record["run_id"], run)
+                self.assertEqual(record["outcome"], "failed" if failure else "passed")
+                self.assertEqual(record["restoration"], "failure" if failure else "success")
+                self.assertEqual(record["reconciliation"], "success" if failure else "skipped")
 
     def test_shared_observer_reports_actual_roles_and_cleanup(self):
         self.script("python3", """
@@ -254,7 +308,12 @@ class LabModes(unittest.TestCase):
         self.assertFalse((self.home / "deleted").exists())
 
     def test_failed_restart_requires_retry(self):
-        self.launch(HA, self.run_id, success=False, FAIL_START="1")
+        evidence = self.home / "output"
+        self.launch(HA, self.run_id, success=False, FAIL_START="1", HDFS_HA_OUTPUT=str(evidence))
+        fields = dict(line.split("=", 1) for line in evidence.read_text().splitlines())
+        self.assertEqual(fields["observation"], "success")
+        self.assertEqual(fields["restoration"], "failure")
+        self.assertEqual(fields["cleanup"], "skipped")
         self.assertEqual(self.receipt.read_text().strip(), "nn1")
         self.assertFalse((self.home / "deleted").exists())
         self.launch("tests/lab/cleanup-run.sh", self.run_id, "--hdfs-only", success=False)

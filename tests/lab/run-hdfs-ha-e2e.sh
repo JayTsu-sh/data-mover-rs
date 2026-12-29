@@ -40,25 +40,38 @@ after=
 
 cleanup() {
   local status=$? cleanup_status=0
+  local restoration=skipped observation=success outcome=success fingerprint="${LAB_HDFS_FINGERPRINT:-}"
   if [[ -n "$observer_pid" ]]; then
     kill "$observer_pid" 2>/dev/null || true
     wait "$observer_pid" 2>/dev/null || true
   fi
   if [[ "$mode" == dedicated ]]; then
-    ha_restore || cleanup_status=1
+    fingerprint="hdfs-ha-kerberos/$LAB_HDFS_HA_NAMENODE1_HOST+$LAB_HDFS_HA_NAMENODE2_HOST"
+    if [[ -f "$restore_file" ]]; then
+      if ha_restore; then
+        restoration=success
+      else
+        restoration=failure
+        cleanup_status=1
+      fi
+    fi
   fi
   # Leave the fixture intact while restoration is pending. The normal cleanup
   # entry point also checks for outstanding service recovery receipts.
   if (( cleanup_status == 0 )); then
     timeout --kill-after=5s 300s "$(dirname "$0")/cleanup-run.sh" "$run_id" --hdfs-only || cleanup_status=$?
+  else
+    outcome=skipped
   fi
   rm -r -- "$local_root" || cleanup_status=$?
-  if [[ "$mode" == shared && -n "${HDFS_HA_OUTPUT:-}" ]]; then
-    local observation=success outcome=success
+  if [[ -n "${HDFS_HA_OUTPUT:-}" ]]; then
     if (( status != 0 )); then observation=failure; fi
-    if (( cleanup_status != 0 )); then outcome=failure; fi
+    if (( cleanup_status != 0 )) && [[ "$outcome" != skipped ]]; then outcome=failure; fi
     printf 'fingerprint=%s\nactive_before=%s\nactive_after=%s\nobservation=%s\ncleanup=%s\n' \
-      "${LAB_HDFS_FINGERPRINT:-}" "${before:-}" "${after:-}" "$observation" "$outcome" >> "$HDFS_HA_OUTPUT"
+      "$fingerprint" "$before" "$after" "$observation" "$outcome" >> "$HDFS_HA_OUTPUT"
+    if [[ "$mode" == dedicated ]]; then
+      printf 'restoration=%s\n' "$restoration" >> "$HDFS_HA_OUTPUT"
+    fi
   fi
   if (( status != 0 )); then exit "$status"; fi
   exit "$cleanup_status"

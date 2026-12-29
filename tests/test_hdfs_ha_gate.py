@@ -50,6 +50,26 @@ class MaintenanceEvidenceTests(unittest.TestCase):
         self.assertEqual(record["cleanup"], "failure")
         self.assertEqual(record["outcome"], "failed")
 
+    def test_dedicated_requires_verified_restoration_without_a_tunnel(self):
+        env = dict(self.env, LAB_HDFS_MODE="dedicated", RUN_ID="nightly-123-2",
+                   FINGERPRINT="hdfs-ha/301+304", RESTORATION="success")
+        del env["TUNNEL_COMMIT"]
+        record = gate_record(env, "c" * 40)
+        self.assertEqual(validate_record(record, "hdfs", 0, datetime.now(timezone.utc)), "passed")
+        self.assertEqual(record["mode"], "dedicated-failover")
+        self.assertEqual(record["dependency_commits"], {"hdfs-native": "c" * 40})
+        self.assertEqual(record["restoration"], "success")
+        for overrides in (
+            dict(RESTORATION="failure", CLEANUP="skipped", RECONCILIATION="success"),
+            dict(RESTORATION=""), dict(RESTORATION="skipped"), dict(RECONCILIATION="success"),
+            dict(CLEANUP="failure"), dict(OBSERVATION="failure"), dict(ACTIVE_AFTER="nn1"),
+            dict(FINGERPRINT=""), dict(STARTED_AT=""), dict(STEP_OUTCOME="cancelled"),
+        ):
+            with self.subTest(overrides=overrides):
+                failed = gate_record(dict(env, **overrides), "c" * 40)
+                self.assertEqual(failed["outcome"], "failed")
+                self.assertEqual(failed["reconciliation"], overrides.get("RECONCILIATION", "skipped"))
+
     def test_retry_or_incomplete_evidence_cannot_turn_into_a_pass(self):
         for overrides in (
             dict(OBSERVATION="failure", CLEANUP="failure", RECONCILIATION="success"),
