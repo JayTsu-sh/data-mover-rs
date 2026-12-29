@@ -90,7 +90,9 @@ absent. The general planner reports dropped fields without queuing an empty time
 An empty or change-only observation has no writable times to lose. For a timestamp target
 marked `NotApplicable`, all three copy policies report `NotApplicable` with no loss or skip.
 
-CIFS descriptors expose LastWriteTime and ChangeTime from the CREATE that supplied the file ID.
+CIFS `ReadSource::describe` exposes LastWriteTime and ChangeTime from the same CREATE
+response as the file ID. Listed entries use QUERY_DIRECTORY. `Namespace::stat`
+projects only the entry facts and carries no inline timestamps.
 During automatic transfer a mismatch on either timestamp in the subsequent bound observation
 causes a source conflict before prefix reuse, even if the file ID is stable.
 
