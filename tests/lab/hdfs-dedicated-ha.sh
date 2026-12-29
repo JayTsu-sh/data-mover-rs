@@ -59,19 +59,19 @@ ha_pair() {
   esac
 }
 
-ha_service() {
-  local n="$1" action="$2" host
+ha_check_service_target() {
+  local n="$1" gate_mode="$2"
   [[ "$n" == 1 || "$n" == 2 ]] || return 2
-  [[ "$action" == start || "$action" == stop ]] || return 2
-  local gate_mode=--switch
-  if [[ "$action" == start ]]; then gate_mode=--restore-only; fi
   timeout --kill-after=2s 30s python3 tests/hdfs_dedicated_gate.py "$run_id" "$gate_mode" || return 2
-  ha_check_node "$n" || return 1
-  host="$(ha_node "$n" HOST)"
-  ha_ssh 30 "$LAB_HDFS_SSH_USER@$host" "sudo -n systemctl $action hadoop-namenode.service" || return 1
-  if [[ "$action" == start ]]; then
-    ha_ssh 30 "$LAB_HDFS_SSH_USER@$host" 'sudo -n systemctl reset-failed hadoop-zkfc.service; sudo -n systemctl start hadoop-zkfc.service'
-  fi
+  ha_check_node "$n"
+}
+
+ha_start() {
+  local n="$1" host
+  ha_check_service_target "$n" --restore-only || return 1
+  host="$(ha_node "$n" HOST)" || return 1
+  ha_ssh 30 "$LAB_HDFS_SSH_USER@$host" "sudo -n systemctl start hadoop-namenode.service" || return 1
+  ha_ssh 30 "$LAB_HDFS_SSH_USER@$host" 'sudo -n systemctl reset-failed hadoop-zkfc.service; sudo -n systemctl start hadoop-zkfc.service'
 }
 
 ha_wait_pair() {
@@ -94,7 +94,7 @@ ha_restore() {
   original="$(<"$restore_file")"
   [[ "$original" == nn1 || "$original" == nn2 ]] || return 2
   peer=$((3 - ${original#nn}))
-  ha_service "${original#nn}" start || return 1
+  ha_start "${original#nn}" || return 1
   current="$(ha_wait_pair)" || return 1
   if [[ "$current" != "$original" ]]; then
     ha_admin 30 "$peer" -failover "$current" "$original" || return 1
@@ -110,11 +110,15 @@ ha_restore() {
 }
 
 ha_stop_active() {
-  local original="$1" current
+  local original="$1" current host
   [[ "$original" == nn1 || "$original" == nn2 ]] || return 2
+  ha_check_service_target "${original#nn}" --switch || return 1
+  host="$(ha_node "${original#nn}" HOST)" || return 1
+  # No receipt until every check passes. A failed SSH stop may already have
+  # changed the service, so record the recovery target before sending it.
   current="$(ha_pair)" || return 1
   [[ "$current" == "$original" ]] || return 1
   kill -0 "$observer_pid" 2>/dev/null || return 1
   (set -C; printf '%s\n' "$original" >"$restore_file") || return 1
-  ha_service "${original#nn}" stop
+  ha_ssh 30 "$LAB_HDFS_SSH_USER@$host" "sudo -n systemctl stop hadoop-namenode.service"
 }

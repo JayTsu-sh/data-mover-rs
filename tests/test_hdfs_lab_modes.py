@@ -70,7 +70,12 @@ socket.getaddrinfo = resolve
         case "$6" in
           seed) ;;
           inspect) if [[ -f $HOME/stopped && -n ${BAD_DIGEST:-} ]]; then echo bad; else echo ok; fi ;;
-          metadata-loop) touch "$8"; while [[ ! -e ${10} ]]; do sleep 0.02; done ;;
+          metadata-loop)
+            touch "$8"
+            while [[ ! -e ${10} ]]; do
+              [[ ! -e "$HOME/end-observer" ]] || exit 9
+              sleep 0.02
+            done ;;
           *) exit 2 ;;
         esac""")
         self.script("ssh", """
@@ -366,6 +371,46 @@ socket.getaddrinfo = resolve
         self.assertGreaterEqual(preparation, 240)
         self.assertGreaterEqual(events[observer][1], 10 + preparation + 360 + 60 + 30 + 60)
 
+    def test_pre_stop_failures_leave_services_and_external_role_changes_alone(self):
+        (self.home / "ssh").rename(self.home / "normal-ssh")
+        self.script("ssh", """
+        case "${!#}" in
+          *'systemctl stop '*|*'systemctl start '*|*'-failover '*) echo "${!#}" >> "$HOME/actions" ;;
+        esac
+        exec "$HOME/normal-ssh" "$@"
+        """)
+        self.script("timeout", """
+        if [[ "$*" == *" --action metadata-loop "* ]]; then
+          echo $$ > "$HOME/observer-pid"
+        elif [[ "$*" == *" tests/hdfs_dedicated_gate.py "*" --switch" ]]; then
+          touch "$HOME/checked"
+          case "$FAILURE" in
+            rejected) echo nn2 > "$HOME/active"; exit 2 ;;
+            changed) echo nn2 > "$HOME/active" ;;
+            observer)
+              touch "$HOME/end-observer"
+              pid="$(cat "$HOME/observer-pid")"
+              for _ in {1..100}; do
+                kill -0 "$pid" 2>/dev/null || break
+                sleep 0.02
+              done ;;
+          esac
+        fi
+        exec /usr/bin/timeout "$@"
+        """)
+        for failure in ("rejected", "changed", "observer"):
+            with self.subTest(failure=failure):
+                self.active.write_text("nn1")
+                for name in ("checked", "end-observer", "actions", "report"):
+                    (self.home / name).unlink(missing_ok=True)
+                self.launch(HA, self.run_id, success=False, FAILURE=failure,
+                            HDFS_HA_OUTPUT=str(self.home / "report"))
+                self.assertTrue((self.home / "checked").exists())
+                self.assertFalse((self.home / "actions").exists())
+                self.assertFalse(self.receipt.exists())
+                self.assertEqual(self.active.read_text().strip(), "nn1" if failure == "observer" else "nn2")
+                self.assertIn("restoration=skipped", (self.home / "report").read_text())
+
     def test_failed_ssh_with_active_output_does_not_confirm_switch(self):
         ssh = self.home / "ssh"
         ssh.rename(self.home / "normal-ssh")
@@ -555,7 +600,7 @@ socket.getaddrinfo = resolve
         controller = (ROOT / "tests/lab/hdfs-dedicated-ha.sh").read_text()
         script = controller.replace("SECONDS + 120", "SECONDS + 1") + """
         restore_file="$HOME/receipt"
-        ha_service() { return 0; }
+        ha_start() { return 0; }
         ha_admin() {
           echo "$1 $2" >> "$HOME/queries"
           if [[ "$2" == "$SLOW" ]]; then sleep 2; fi

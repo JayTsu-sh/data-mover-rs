@@ -381,7 +381,10 @@ launcher root before checking capacity, writing fixtures or installing cleanup. 
 trusted SSH host keys for
 the hypervisor and both VMs. The controller checks VM 301 and 304, hostnames,
 Hadoop configuration and active/standby roles before stopping the active
-NameNode. The dedicated observer has a 14-minute budget including the role
+NameNode. After the last VM and RPC checks, it confirms the original roles
+and live observer, then writes the recovery receipt immediately before sending
+the stop command. A failed preflight cannot trigger service restoration.
+The dedicated observer has a 14-minute budget including the role
 checks and stop. The six-minute switch window begins after the stop completes.
 The controller checks the peer and payload, starts the former active and ZKFC,
 then restores and verifies the initial roles. A failed restoration blocks

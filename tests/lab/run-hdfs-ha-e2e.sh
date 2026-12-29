@@ -122,7 +122,7 @@ switch_window=360
 observer_budget=$((switch_window + 240))
 if [[ "$mode" == dedicated ]]; then
   # Verify both VMs outside the observer lifetime. The service action still
-  # rechecks the active VM after sampling the pair a second time.
+  # rechecks the active VM before the final role and observer checks.
   ha_check_node 1
   ha_check_node 2
   # Two role samples (120s), RPC validation (30s), VM recheck (60s) and stop (30s).
