@@ -16,6 +16,7 @@ class HdfsDirectedMatrixTests(unittest.TestCase):
     def test_contract_only_does_not_require_lab_credentials(self) -> None:
         environment = os.environ.copy()
         for variable in (
+            "RUN_ID",
             "LAB_HDFS_ADMIN_USER",
             "LAB_HDFS_CONFIG_DIR",
             "LAB_HDFS_KEYTAB",

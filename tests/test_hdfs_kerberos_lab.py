@@ -57,6 +57,7 @@ def test_hdfs_root_accepts_only_configured_port_free_nameservices() -> None:
         )
         env = {
             **os.environ,
+            "RUN_ID": "nightly-test",
             "LAB_HDFS_CONFIG_DIR": directory,
             "LAB_HDFS_ADMIN_USER": "hdfs/runner@LAB.LOCAL",
             "LAB_HDFS_BASE_PATH": "",
@@ -104,7 +105,7 @@ def test_tunnel_root_is_confined_to_the_shared_cluster() -> None:
             result = subprocess.run(
                 ["bash", "-c", 'source tests/lab/common.sh; hdfs_run_root "$1"', "_", f"{kind}-test"],
                 cwd=ROOT,
-                env={**env, "LAB_HDFS_LOCATION": location, "LAB_HDFS_BASE_PATH": path},
+                env={**env, "RUN_ID": f"{kind}-test", "LAB_HDFS_LOCATION": location, "LAB_HDFS_BASE_PATH": path},
                 text=True, capture_output=True, check=False,
             )
             if expected:
@@ -131,6 +132,7 @@ def test_hdfs_smoke_keeps_failure_status_after_successful_cleanup() -> None:
             cwd=ROOT,
             env={
                 **os.environ,
+                "RUN_ID": "nightly-test",
                 "PATH": directory + os.pathsep + os.environ["PATH"],
                 "LAB_HDFS_CONFIG_DIR": directory,
                 "LAB_HDFS_KEYTAB": str(keytab),

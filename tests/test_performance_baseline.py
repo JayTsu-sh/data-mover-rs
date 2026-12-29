@@ -106,7 +106,7 @@ exit "$STATUS"
                                             "target": {"kind": ["example"], "name": "storage_copy"}}))
             for status in (0, 44):
                 result = subprocess.run(["bash", "-c", setup, str(runner), "nightly-fixture"],
-                                        cwd=ROOT, env=dict(env, STATUS=str(status)),
+                                        cwd=ROOT, env=dict(env, RUN_ID="nightly-fixture", STATUS=str(status)),
                                         text=True, capture_output=True, timeout=5)
                 self.assertEqual(result.returncode, status, result.stderr)
                 self.assertEqual(result.stdout.strip(), "fresh" if not status else "")

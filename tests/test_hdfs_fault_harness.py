@@ -11,7 +11,7 @@ RUNNER = (ROOT / "tests/lab/run-hdfs-fault-e2e.sh").read_text()
 def test_fault_gate_requires_its_own_proxy_before_preparing_credentials():
     result = subprocess.run(
         ["bash", str(ROOT / "tests/lab/run-hdfs-fault-e2e.sh"), "nightly-no-fault-proxy"],
-        env={**os.environ, "LAB_HDFS_BASE_PATH": "/tmp/shared-lab",
+        env={**os.environ, "RUN_ID": "nightly-no-fault-proxy", "LAB_HDFS_BASE_PATH": "/tmp/shared-lab",
              "LAB_HDFS_CLIENT_FAULT_SOCKET": "", "LAB_HDFS_CLIENT_FAULT_PROXY": ""},
         text=True, capture_output=True, timeout=5, check=False,
     )
