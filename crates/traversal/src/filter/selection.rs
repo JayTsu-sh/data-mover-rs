@@ -68,13 +68,7 @@ fn exclude(
     is_dir: bool,
 ) -> Option<(bool, bool, bool)> {
     let expr = expression?;
-    if input
-        .file_path
-        .is_some_and(|path| expr.excludes_dated_ancestor(path, now_epoch))
-    {
-        return Some((true, false, false));
-    }
-    let match_result = evaluate_filter(expr, input, now_epoch, FilterMode::Exclude);
+    let match_result = expr.evaluate_exclusion(input, now_epoch);
     trace!(
         "[filter::should_skip:FILTER-EXCLUDE] 黑名单匹配结果: expr={:?}, result={:?}",
         expr, match_result

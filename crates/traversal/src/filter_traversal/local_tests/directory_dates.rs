@@ -108,3 +108,29 @@ async fn invalid_dates_do_not_reject_descendants_or_mask_later_dates() -> io::Re
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn dated_exclusion_uses_only_glob_matches_at_or_above_each_prefix() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let kept = ["20240501/cache/20240101/c", "20240501/other/d"];
+    for name in kept
+        .into_iter()
+        .chain(["cache/20240501/a", "a/cache/20240501/b"])
+    {
+        let file = root.path().join(name);
+        std::fs::create_dir_all(file.parent().assert_value("parent"))?;
+        std::fs::write(file, b"x")?;
+    }
+    let expected = kept.map(String::from);
+    for rule in [
+        "path == '**/cache' and dir_date > 20240301",
+        "dir_date > 20240301 and path == '**/**/cache'",
+    ] {
+        for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+            let make = || Ok(anchored_filters(order, 0, Some("type == file"), Some(rule)));
+            let totals = check_scan_and_resume(root.path(), order, make, &expected).await?;
+            assert_eq!(totals.pruned_dirs, 2, "{order:?} {rule}");
+        }
+    }
+    Ok(())
+}

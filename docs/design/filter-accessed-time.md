@@ -375,7 +375,8 @@ See the [transfer recovery requirements](../architecture/storage-transfer-archit
   filter dependencies, interrupted ownership lookups, recovery and cancellation
   with two concurrent children. It checks the event order, terminal result and
   lookup counts.
-
+- `filter/pruning.rs` checks prefix work by counting glob matches at several depths
+  and tests inherited matches when short-circuiting skips an undated component.
 ## Acceptance and resource costs
 
 Run `make ci` for deterministic tests, architecture checks, features and Local contracts.
@@ -392,7 +393,15 @@ additional source requests or per-entry storage. CIFS keeps one extra `SystemTim
 listing record. The read descriptor reuses timestamps from CREATE. Mixed OR can visit more
 directories when a non-path predicate can match a child of a skipped directory.
 Each evaluated include date leaf scans at most the parent path length, with no
-per-directory cache or new checkpoint state. To decide whether to descend, the filter
+per-directory cache or new checkpoint state. Date exclusions evaluate the rule
+on each dated ancestor. Within one candidate, each path pattern reuses its
+shallowest matching prefix or a recorded miss, including when checking the
+candidate itself. This takes at most one inherited-prefix scan per pattern and
+one temporary map entry per distinct path pattern visited on ancestors. A scan
+with `**` can match up to one prefix per level, so total characters examined
+can still grow quadratically with depth. Ordinary paths use borrowed slices.
+Paths with empty components may need a normalized copy for inherited matches.
+To decide whether to descend, the filter
 may check another include AND or exclude OR operand, or the include after an
 entry-only exclusion. The parser records whether each binary subtree contains
 `path` or `dir_date`. Once the directory is hidden, the evaluator can skip an

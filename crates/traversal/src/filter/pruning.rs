@@ -1,5 +1,6 @@
 #[cfg(test)]
 use std::cell::Cell;
+use std::collections::HashMap;
 
 use super::{
     CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterInput, FilterMode,
@@ -43,22 +44,66 @@ impl FilterCondition {
     }
 }
 
+/// One candidate only. A glob that matches any prefix is inherited at every
+/// deeper level, even when short-circuiting skipped the matching component.
+pub(super) struct PrefixMatches<'a> {
+    path: &'a str,
+    pub(super) ancestor_depth: Option<usize>,
+    first: HashMap<&'a str, Option<usize>>,
+}
+
+impl<'a> PrefixMatches<'a> {
+    pub(super) fn matches(
+        &mut self,
+        pattern: &super::PathPatternMatch<'a>,
+        prefix: &str,
+        depth: usize,
+    ) -> bool {
+        let hit = *self
+            .first
+            .entry(pattern.raw_value)
+            .or_insert_with(|| super::first_matching_ancestor(self.path, pattern));
+        // Full matches see the original spelling. Only inherited matches
+        // ignore empty components, just like match_path_with_pattern.
+        if prefix.starts_with('/') || prefix.contains("//") {
+            hit.is_some_and(|d| d < depth)
+                || pattern
+                    .pattern
+                    .matches_with(prefix, super::GLOB_MATCH_OPTIONS)
+        } else {
+            hit.is_some_and(|d| d <= depth)
+        }
+    }
+
+    pub(super) fn inherited(&self, pattern: &str) -> Option<bool> {
+        self.first.get(pattern).map(Option::is_some)
+    }
+}
+
 impl FilterExpression {
     // A failed observation may have left a directory open without visiting its filter.
     // Evaluate the entire expression on the same dated prefix. Neither the child's
     // metadata nor a lazy size match proves anything about the missing parent.
-    pub(super) fn excludes_dated_ancestor(&self, path: &str, now: i64) -> bool {
-        if !self.root.has_date() {
-            return false;
-        }
+    pub(super) fn evaluate_exclusion(&self, input: &FilterInput<'_>, now: i64) -> MatchResult {
+        let Some(path) = input.file_path.filter(|_| self.root.has_date()) else {
+            return self.evaluate(input, now, FilterMode::Exclude);
+        };
         let path = path.trim_end_matches('/');
+        let mut prefixes = PrefixMatches {
+            path,
+            ancestor_depth: None,
+            first: HashMap::new(),
+        };
+        let mut depth = 0;
         let mut start = 0;
         for (end, _) in path.match_indices('/') {
             let name = &path[start..end];
             start = end + 1;
+            depth += usize::from(!name.is_empty());
             if super::extract_date_from_dir_name(name).is_none() {
                 continue;
             }
+            prefixes.ancestor_depth = Some(depth);
             let parent = FilterInput {
                 file_name: Some(name),
                 file_path: Some(&path[..end]),
@@ -69,13 +114,26 @@ impl FilterExpression {
                 modified_epoch: None,
             };
             if matches!(
-                Self::evaluate_recursive::<true>(&self.root, &parent, now, FilterMode::Exclude),
+                Self::evaluate_recursive(
+                    &self.root,
+                    &parent,
+                    now,
+                    FilterMode::Exclude,
+                    Some(&mut prefixes)
+                ),
                 MatchResult::Match(MatchAddon::Path | MatchAddon::Mixed)
             ) {
-                return true;
+                return MatchResult::Match(MatchAddon::Path);
             }
         }
-        false
+        prefixes.ancestor_depth = None;
+        Self::evaluate_recursive(
+            &self.root,
+            input,
+            now,
+            FilterMode::Exclude,
+            Some(&mut prefixes),
+        )
     }
 
     /// Select the newest rule that can affect this pair of ordered expressions.
@@ -140,6 +198,7 @@ pub(super) fn allows_unfiltered_descendants(node: &FilterASTNode) -> bool {
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static PREFIX_CHECKS: Cell<usize> = const { Cell::new(0) };
     pub(super) static EVALUATED_LEAVES: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -173,6 +232,38 @@ mod tests {
             },
             None,
         )
+    }
+
+    #[test]
+    fn dated_exclusions_bound_globstar_prefix_work_per_candidate() {
+        for depth in [8, 64, 128] {
+            let path = "20240501/".repeat(depth) + "x";
+            for rule in [
+                "path == '**/cache' and dir_date <= 20240301",
+                "dir_date <= 20240301 or path == '**/cache'",
+                "dir_date >= 20240301 and path == '**/**/cache'",
+            ] {
+                super::PREFIX_CHECKS.set(0);
+                assert!(!decision("type == file", Some(rule), &path, "file", None).0);
+                let checks = super::PREFIX_CHECKS.get();
+                assert!(checks <= depth, "{depth}: {checks} checks for {rule}");
+            }
+        }
+    }
+
+    #[test]
+    fn dated_exclusions_inherit_undated_matches_across_short_circuits() {
+        for rule in [
+            "dir_date > 20240301 and path == '**/cache'",
+            "path == '**/cache' and dir_date > 20240301",
+            "(name == 20240501 and path == '**/**/cache') and dir_date > 20240301",
+        ] {
+            let skip = |path| decision("type == file", Some(rule), path, "file", None).0;
+            assert!(skip("20240101/cache/20240501/x"), "{rule}");
+            assert!(!skip("20240501/cache/20240101/x"), "{rule}");
+            assert!(!skip("20240501/cache/x"), "{rule}");
+            assert!(skip("cache/20240501/x"), "{rule}");
+        }
     }
 
     #[test]

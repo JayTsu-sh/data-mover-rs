@@ -1063,7 +1063,7 @@ impl FilterExpression {
             input.extension
         );
 
-        let result = Self::evaluate_recursive::<false>(&self.root, input, now_epoch, mode);
+        let result = Self::evaluate_recursive(&self.root, input, now_epoch, mode, None);
 
         trace!(
             "[FilterExpression::evaluate] evaluated filter expression result: {:?}",
@@ -1073,11 +1073,12 @@ impl FilterExpression {
     }
 
     /// 递归评估过滤表达式树（含短路求值）
-    fn evaluate_recursive<const ANCESTOR: bool>(
-        ast_node: &FilterASTNode,
+    fn evaluate_recursive<'a>(
+        ast_node: &'a FilterASTNode,
         input: &FilterInput<'_>,
         now_epoch: i64,
         mode: FilterMode,
+        mut ancestors: Option<&mut pruning::PrefixMatches<'a>>,
     ) -> MatchResult {
         match ast_node {
             // 时间字段缺值不能证明排除。在叶子处处理，避免 AND 吞掉 LazyMatch，
@@ -1085,17 +1086,25 @@ impl FilterExpression {
             FilterASTNode::Condition(condition)
                 if mode == FilterMode::Exclude
                     && (Self::time_value_missing(condition, input)
-                        || (ANCESTOR && matches!(condition, FilterCondition::Size { .. }))) =>
+                        || (ancestors
+                            .as_ref()
+                            .is_some_and(|p| p.ancestor_depth.is_some())
+                            && matches!(condition, FilterCondition::Size { .. }))) =>
             {
                 MatchResult::MisMatch(MisMatchAddon::Other)
             }
             FilterASTNode::Condition(condition) => {
-                Self::evaluate_condition(condition, input, now_epoch, mode)
+                Self::evaluate_condition(condition, input, now_epoch, mode, ancestors)
             }
             FilterASTNode::And(pair) => {
                 let Operands { left, right, .. } = pair.as_ref();
-                let left_result =
-                    Self::evaluate_recursive::<ANCESTOR>(left, input, now_epoch, mode);
+                let left_result = Self::evaluate_recursive(
+                    left,
+                    input,
+                    now_epoch,
+                    mode,
+                    ancestors.as_deref_mut(),
+                );
 
                 // Rejecting the directory alone does not settle whether to descend.
                 // A later path or date constraint may still prune its entire subtree.
@@ -1113,7 +1122,7 @@ impl FilterExpression {
                 }
 
                 let right_result =
-                    Self::evaluate_recursive::<ANCESTOR>(right, input, now_epoch, mode);
+                    Self::evaluate_recursive(right, input, now_epoch, mode, ancestors);
 
                 trace!(
                     "\n[FilterExpression::evaluate_recursive] and(left: {:?} => {:?}, right: {:?} => {:?}) => {:?}",
@@ -1134,8 +1143,13 @@ impl FilterExpression {
                         FilterMode::IncludeOrBranch
                     }
                 };
-                let left_result =
-                    Self::evaluate_recursive::<ANCESTOR>(left, input, now_epoch, mode);
+                let left_result = Self::evaluate_recursive(
+                    left,
+                    input,
+                    now_epoch,
+                    mode,
+                    ancestors.as_deref_mut(),
+                );
 
                 // An ordinary exclusion hides the directory but another branch may prune it.
                 if let MatchResult::Match(kind) = &left_result
@@ -1152,7 +1166,7 @@ impl FilterExpression {
                 }
 
                 let right_result =
-                    Self::evaluate_recursive::<ANCESTOR>(right, input, now_epoch, mode);
+                    Self::evaluate_recursive(right, input, now_epoch, mode, ancestors);
 
                 trace!(
                     "\n[FilterExpression::evaluate_recursive] or(left: {:?} => {:?}, right: {:?} => {:?}) => {:?}",
@@ -1178,11 +1192,12 @@ impl FilterExpression {
     }
 
     /// 评估单个过滤条件对文件的匹配情况
-    fn evaluate_condition(
-        condition: &FilterCondition,
+    fn evaluate_condition<'a>(
+        condition: &'a FilterCondition,
         input: &FilterInput<'_>,
         now_epoch: i64,
         mode: FilterMode,
+        mut ancestors: Option<&mut pruning::PrefixMatches<'a>>,
     ) -> MatchResult {
         #[cfg(test)]
         pruning::EVALUATED_LEAVES.with(|count| count.set(count.get() + 1));
@@ -1216,18 +1231,33 @@ impl FilterExpression {
                 pattern_after_wildcard,
             } => file_path.map_or(MatchResult::LazyMatch, |file_path| {
                 let file_path = file_path.trim_end_matches('/');
-                let match_result = match_path_with_pattern(
-                    file_path,
-                    file_type,
-                    &PathPatternMatch {
-                        pattern,
-                        raw_value,
-                        pattern_parts,
-                        pattern_depth: *pattern_depth,
-                        has_double_wildcard: *has_double_wildcard,
-                        pattern_after_wildcard,
-                    },
-                );
+                let path_pattern = PathPatternMatch {
+                    pattern,
+                    raw_value,
+                    pattern_parts,
+                    pattern_depth: *pattern_depth,
+                    has_double_wildcard: *has_double_wildcard,
+                    pattern_after_wildcard,
+                };
+                let match_result = if let Some(prefixes) = ancestors.as_deref_mut()
+                    && let Some(depth) = prefixes.ancestor_depth
+                {
+                    if prefixes.matches(&path_pattern, file_path, depth) {
+                        MatchResult::Match(MatchAddon::Path)
+                    } else if *operator == CompareOp::Eq {
+                        // Partial positives cannot prove a subtree exclusion.
+                        MatchResult::MisMatch(MisMatchAddon::Other)
+                    } else {
+                        match_directory_prefix(file_path, depth, &path_pattern)
+                    }
+                } else {
+                    match_path_with_pattern(
+                        file_path,
+                        file_type,
+                        &path_pattern,
+                        ancestors.and_then(|p| p.inherited(raw_value)),
+                    )
+                };
                 match operator {
                     CompareOp::Eq => match_result,
                     CompareOp::Ne => condition.negate_path_match(&match_result, mode),
@@ -1561,48 +1591,69 @@ struct PathPatternMatch<'a> {
     pattern_after_wildcard: &'a [String],
 }
 
-fn matches_ancestor(file_parts: &[&str], path_pattern: &PathPatternMatch<'_>) -> bool {
-    if path_pattern.has_double_wildcard {
-        // Each `**` may match zero segments, so a matched ancestor can be shallower
-        // than the pattern's textual depth, including when it has multiple globstars.
-        let min_depth = path_pattern
-            .pattern_parts
-            .iter()
-            .filter(|part| part.as_str() != "**")
-            .count();
-        (min_depth..file_parts.len()).any(|depth| {
-            path_pattern
-                .pattern
-                .matches_with(&file_parts[..depth].join("/"), GLOB_MATCH_OPTIONS)
-        })
-    } else if file_parts.len() > path_pattern.pattern_depth {
-        path_pattern.pattern.matches_with(
-            &file_parts[..path_pattern.pattern_depth].join("/"),
-            GLOB_MATCH_OPTIONS,
-        )
+/// Return the shallowest matching prefix. Prefixes are slices of the
+/// candidate, not freshly joined strings. Preserve the legacy normalization
+/// of empty components for inherited matches only.
+fn first_matching_ancestor(path: &str, pattern: &PathPatternMatch<'_>) -> Option<usize> {
+    let normalized;
+    let path = if path.starts_with('/') || path.contains("//") {
+        normalized = path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("/");
+        normalized.as_str()
     } else {
-        false
+        path
+    };
+    if path.is_empty() {
+        return None;
     }
+    // ** can match zero segments. A pattern made entirely of globstars
+    // may even match the empty prefix.
+    let min_depth = pattern
+        .pattern_parts
+        .iter()
+        .filter(|part| part.as_str() != "**")
+        .count();
+    let count = if pattern.has_double_wildcard {
+        usize::MAX
+    } else {
+        1
+    };
+    std::iter::once(0)
+        .chain(path.match_indices('/').map(|(end, _)| end))
+        .enumerate()
+        .skip(min_depth)
+        .take(count)
+        .find_map(|(depth, end)| {
+            #[cfg(test)]
+            pruning::PREFIX_CHECKS.set(pruning::PREFIX_CHECKS.get() + 1);
+            pattern
+                .pattern
+                .matches_with(&path[..end], GLOB_MATCH_OPTIONS)
+                .then_some(depth)
+        })
 }
 
 fn match_directory_prefix(
     file_path: &str,
-    file_parts: &[&str],
+    file_depth: usize,
     path_pattern: &PathPatternMatch<'_>,
 ) -> MatchResult {
-    if !path_pattern.has_double_wildcard && file_parts.len() >= path_pattern.pattern_depth {
+    if !path_pattern.has_double_wildcard && file_depth >= path_pattern.pattern_depth {
         return MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch);
     }
     let mut new_parts = Vec::new();
     let mut depth = 0;
     let mut hit_double_wildcard = false;
     for part in path_pattern.pattern_parts {
-        if depth >= file_parts.len() {
+        if depth >= file_depth {
             break;
         }
         new_parts.push(part.as_str());
         if part == "**" {
-            depth = file_parts.len();
+            depth = file_depth;
             hit_double_wildcard = true;
         } else {
             depth += 1;
@@ -1641,6 +1692,7 @@ fn match_path_with_pattern(
     file_path: &str,
     file_type: Option<&str>,
     path_pattern: &PathPatternMatch<'_>,
+    inherited: Option<bool>,
 ) -> MatchResult {
     let PathPatternMatch {
         pattern, raw_value, ..
@@ -1662,8 +1714,7 @@ fn match_path_with_pattern(
     // 祖先路径匹配：当 file_depth > pattern_depth 时，截取祖先路径用原始 pattern 匹配
     // 因为 require_literal_separator=true，* 只匹配单段，** 匹配多段，
     // pattern.matches_with() 本身已正确处理两种情况，无需截断 pattern
-    let file_parts: Vec<&str> = file_path.split('/').filter(|s| !s.is_empty()).collect();
-    if matches_ancestor(&file_parts, path_pattern) {
+    if inherited.unwrap_or_else(|| first_matching_ancestor(file_path, path_pattern).is_some()) {
         return MatchResult::Match(MatchAddon::Path);
     }
 
@@ -1676,7 +1727,8 @@ fn match_path_with_pattern(
         return MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch);
     }
 
-    match_directory_prefix(file_path, &file_parts, path_pattern)
+    let depth = file_path.split('/').filter(|s| !s.is_empty()).count();
+    match_directory_prefix(file_path, depth, path_pattern)
 }
 
 #[cfg(test)]
