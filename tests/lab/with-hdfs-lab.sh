@@ -3,7 +3,7 @@
 set -euo pipefail
 case "${LAB_HDFS_MODE:-shared}" in
   shared)
-    unset LAB_HDFS_MEMORY_LOCATION LAB_HDFS_HA_LOCATION LAB_HDFS_MEMORY_JMX_URLS
+    unset LAB_HDFS_MEMORY_LOCATION LAB_HDFS_HA_LOCATION LAB_HDFS_MEMORY_JMX_URLS LAB_HDFS_MEMORY_JMX_CA_FILE
     exec .lab/terrasync-hdfs/tests/lab/with-hdfs-tunnel.sh "$@"
     ;;
   dedicated) ;;

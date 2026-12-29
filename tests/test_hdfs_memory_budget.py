@@ -158,6 +158,7 @@ else:
                 "LAB_HDFS_LOCATION": "hdfs://test@127.0.0.1:9000/", "LAB_HDFS_ADMIN_USER": "test",
                 "LAB_HDFS_MEMORY_LOCATION": "hdfs://test@127.0.0.1:9000/tmp/data-mover-nightly/nightly-test/hdfs",
                 "LAB_HDFS_MEMORY_JMX_URLS": "https://nn1:9871,https://nn2:9871",
+                "LAB_HDFS_MEMORY_JMX_CA_FILE": "direct.pem",
             }
             for run, status in (("nightly-new", 2), ("nightly-test", 47)):
                 with self.subTest(run=run):
@@ -168,12 +169,25 @@ else:
                     )
                     self.assertEqual(result.returncode, status, result.stderr)
                     if status == 47:
-                        self.assertEqual((root / "calls").read_text().splitlines()[0],
-                                         "tests/hdfs_memory_capacity.py")
+                        args = (root / "calls").read_text().splitlines()
+                        self.assertEqual(args[0], "tests/hdfs_memory_capacity.py")
+                        self.assertEqual(args[-4:], ["--ca-file", "direct.pem", "https://nn1:9871", "https://nn2:9871"])
                     else:
                         self.assertFalse((root / "calls").exists())
                     self.assertFalse((root / "cargo-calls").exists())
                     self.assertFalse((root / "hdfs-memory.csv").exists())
+
+            (root / "hdfs-site.xml").write_text(
+                "<configuration><property><name>dfs.nameservices</name>"
+                "<value>hdfscluster</value></property></configuration>"
+            )
+            env.update(LAB_HDFS_LOCATION="hdfs://test@hdfscluster/", LAB_HDFS_MEMORY_LOCATION="",
+                       LAB_HDFS_BASE_PATH="/tmp/terrasync-nightly/terrasync-lab-ci",
+                       LAB_HDFS_MEMORY_CAPACITY_SSH_DIR=directory, HOME=directory)
+            result = subprocess.run(["bash", str(runner), "nightly-test"], env=env,
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 47, result.stderr)
+            self.assertEqual((root / "calls").read_text().splitlines()[5:], ["--ssh-dir", directory])
 
     def test_capacity_check_counts_both_copies_and_the_replica_budget(self) -> None:
         from hdfs_memory_capacity import require_capacity

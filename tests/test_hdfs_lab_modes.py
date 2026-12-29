@@ -78,10 +78,11 @@ class LabModes(unittest.TestCase):
 
     def test_shared_delegates_only_client_faults(self):
         self.script(".lab/terrasync-hdfs/tests/lab/with-hdfs-tunnel.sh",
-                    'echo "$* ${LAB_HDFS_HA_LOCATION:-unset}"')
+                    'echo "$* ${LAB_HDFS_HA_LOCATION:-unset} ${LAB_HDFS_MEMORY_JMX_CA_FILE:-unset}"')
         self.env.pop("LAB_HDFS_MODE")
         self.assertEqual(self.launch("--client-faults", "probe", cwd=self.home,
-                                     LAB_HDFS_HA_LOCATION="old"), "--client-faults probe unset")
+                                     LAB_HDFS_HA_LOCATION="old", LAB_HDFS_MEMORY_JMX_CA_FILE="old.pem"),
+                         "--client-faults probe unset unset")
 
     def test_workflow_cleanup_uses_shared_tunnel_and_preserves_failures(self):
         self.script(".lab/terrasync-hdfs/tests/lab/with-hdfs-tunnel.sh",

@@ -26,22 +26,23 @@ LAB_HDFS_RUN_ROOT="$(hdfs_run_root "$run_id")"
   exit 2
 }
 
-if [[ -n "${LAB_HDFS_MEMORY_JMX_URLS:-}" ]]; then
-  IFS=, read -r -a capacity_args <<< "$LAB_HDFS_MEMORY_JMX_URLS"
-elif [[ -n "${LAB_HDFS_BASE_PATH:-}" ]]; then
+if [[ -n "${LAB_HDFS_BASE_PATH:-}" ]]; then
   capacity_args=(--ssh-dir "${LAB_HDFS_MEMORY_CAPACITY_SSH_DIR:-$HOME/.local/share/terrasync-hdfs-ci}")
 else
-  capacity_args=("https://${LAB_HDFS_HA_NAMENODE1_HOST:-$LAB_HDFS_NAMENODE_HOST}:$LAB_HDFS_NAMENODE_HTTPS_PORT")
-  if [[ -n "${LAB_HDFS_HA_NAMENODE2_HOST:-}" ]]; then
-    capacity_args+=("https://$LAB_HDFS_HA_NAMENODE2_HOST:$LAB_HDFS_NAMENODE_HTTPS_PORT")
+  if [[ -n "${LAB_HDFS_MEMORY_JMX_URLS:-}" ]]; then
+    IFS=, read -r -a capacity_args <<< "$LAB_HDFS_MEMORY_JMX_URLS"
+  else
+    capacity_args=("https://${LAB_HDFS_HA_NAMENODE1_HOST:-$LAB_HDFS_NAMENODE_HOST}:$LAB_HDFS_NAMENODE_HTTPS_PORT")
+    if [[ -n "${LAB_HDFS_HA_NAMENODE2_HOST:-}" ]]; then
+      capacity_args+=("https://$LAB_HDFS_HA_NAMENODE2_HOST:$LAB_HDFS_NAMENODE_HTTPS_PORT")
+    fi
+  fi
+  if [[ -n "${LAB_HDFS_MEMORY_JMX_CA_FILE:-}" ]]; then
+    capacity_args=(--ca-file "$LAB_HDFS_MEMORY_JMX_CA_FILE" "${capacity_args[@]}")
   fi
 fi
-capacity_ca=()
-if [[ -n "${LAB_HDFS_MEMORY_JMX_CA_FILE:-}" ]]; then
-  capacity_ca=(--ca-file "$LAB_HDFS_MEMORY_JMX_CA_FILE")
-fi
 python3 tests/hdfs_memory_capacity.py --scale-gib "$scale_gib" --hdfs-root "$LAB_HDFS_RUN_ROOT" \
-  "${capacity_ca[@]}" "${capacity_args[@]}"
+  "${capacity_args[@]}"
 
 cleanup_memory_run() {
   local original_status="$1" cleanup_status=0
