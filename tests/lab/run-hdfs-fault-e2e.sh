@@ -92,8 +92,7 @@ cleanup_fault_run() {
       >>"$artifact" || cleanup_status=1
   fi
   fault clear >/dev/null || cleanup_status=1
-  cargo test --test hdfs_native_contract nightly_lab_cleanup_confined_run_root -- \
-    --ignored --exact --test-threads=1 || cleanup_status=1
+  cleanup_hdfs_run_root "$run_id" || cleanup_status=1
   echo "run_status=$original_status cleanup_status=$cleanup_status" >>"$artifact" || cleanup_status=1
   if (( original_status != 0 )); then exit "$original_status"; fi
   exit "$cleanup_status"

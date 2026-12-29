@@ -10,15 +10,10 @@ export LAB_HDFS_RUN_ROOT
 LAB_HDFS_RUN_ROOT="$(hdfs_run_root "$run_id")"
 HDFS_SMOKE_ATTEMPTS="${HDFS_SMOKE_ATTEMPTS:-2}"
 
-cleanup_hdfs_run_root() {
-  cargo test --test hdfs_native_contract nightly_lab_cleanup_confined_run_root -- \
-    --ignored --exact --test-threads=1
-}
-
 cleanup_hdfs_run() {
   local test_status="$1"
   local cleanup_status=0
-  cleanup_hdfs_run_root || cleanup_status=$?
+  cleanup_hdfs_run_root "$run_id" || cleanup_status=$?
   if (( test_status != 0 )); then
     exit "$test_status"
   fi
@@ -44,7 +39,7 @@ while (( attempt <= HDFS_SMOKE_ATTEMPTS )); do
     exit "$status"
   fi
   echo "HDFS contract attempt $attempt failed; cleaning the isolated root before retry" >&2
-  cleanup_hdfs_run_root || true
+  cleanup_hdfs_run_root "$run_id" || exit "$status"
   sleep 5
   ((attempt++))
 done

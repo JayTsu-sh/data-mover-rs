@@ -9,15 +9,6 @@ case "$scope" in
   ''|--hdfs-only|--non-hdfs) ;;
   *) echo 'Unexpected cleanup option' >&2; exit 2 ;;
 esac
-restore_pending=''
-if [[ -f "/tmp/data-mover-lab/$run_id/hdfs-fault/restore-required" ||
-      -f "$HOME/.local/state/data-mover-hdfs-ha/$run_id" ]]; then
-  restore_pending=1
-fi
-if [[ -n "$restore_pending" && "$scope" != --non-hdfs ]]; then
-  echo 'An earlier service fault run needs operator reconciliation before HDFS cleanup' >&2
-  exit 1
-fi
 if [[ "$scope" != --non-hdfs ]]; then
   prepare_hdfs_kerberos "$run_id"
   export LAB_HDFS_RUN_ROOT
@@ -25,8 +16,7 @@ if [[ "$scope" != --non-hdfs ]]; then
 fi
 
 if [[ "$scope" == --hdfs-only ]]; then
-  cargo test --test hdfs_native_contract nightly_lab_cleanup_confined_run_root -- \
-    --ignored --exact --test-threads=1
+  cleanup_hdfs_run_root "$run_id"
   exit 0
 fi
 
@@ -63,13 +53,12 @@ fi
 
 # A pending reconciliation owns the run directory: removing it would destroy the
 # receipt the operator still needs.
-if [[ ! -e "$receipt" && -z "$restore_pending" ]]; then
+if [[ ! -e "$receipt" ]] && ! hdfs_restore_pending "$run_id"; then
   rm -rf -- "/tmp/data-mover-lab/$run_id" || cleanup_status=1
 fi
 
 if [[ "$scope" != --non-hdfs ]]; then
-  cargo test --test hdfs_native_contract nightly_lab_cleanup_confined_run_root -- \
-    --ignored --exact --test-threads=1 || cleanup_status=1
+  cleanup_hdfs_run_root "$run_id" || cleanup_status=1
 fi
 
 for host in "$LAB_SOURCE_MGMT" "$LAB_DEST_MGMT"; do

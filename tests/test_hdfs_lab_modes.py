@@ -212,6 +212,31 @@ class LabModes(unittest.TestCase):
                                  dict(fingerprint="shared/test", active_before="nn1",
                                       active_after="nn2", observation="success", cleanup=result))
 
+    def test_pending_restore_blocks_smoke_and_memory_before_any_io(self):
+        self.receipt.parent.mkdir(parents=True, mode=0o700)
+        self.receipt.write_text("nn1\n")
+        self.script("python3", """
+        if [[ $1 == tests/hdfs_memory_capacity.py ]]; then touch "$HOME/capacity"; exit 0; fi
+        exec /usr/bin/python3 "$@"
+        """)
+        self.script("cargo", 'touch "$HOME/cargo-called"; exit 1')
+        for runner in ("run-hdfs-smoke.sh", "run-hdfs-memory-e2e.sh"):
+            with self.subTest(runner=runner):
+                self.launch("tests/lab/" + runner, self.run_id, success=False, HDFS_SMOKE_ATTEMPTS="1")
+                self.assertFalse((self.home / "capacity").exists())
+                self.assertFalse((self.home / "cargo-called").exists())
+                self.assertEqual(self.receipt.read_text(), "nn1\n")
+
+    def test_smoke_rechecks_restore_receipt_at_cleanup(self):
+        self.script("cargo", """
+        if [[ $4 == nightly_lab_cleanup_confined_run_root ]]; then touch "$HOME/deleted"; exit 0; fi
+        mkdir -p "$HOME/.local/state/data-mover-hdfs-ha"
+        echo nn1 > "$HOME/.local/state/data-mover-hdfs-ha/$RUN_ID"
+        """)
+        self.launch("tests/lab/run-hdfs-smoke.sh", self.run_id, success=False)
+        self.assertTrue(self.receipt.exists())
+        self.assertFalse((self.home / "deleted").exists())
+
     def test_failed_restart_requires_retry(self):
         self.launch(HA, self.run_id, success=False, FAIL_START="1")
         self.assertEqual(self.receipt.read_text().strip(), "nn1")

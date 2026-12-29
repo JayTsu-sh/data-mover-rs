@@ -164,7 +164,8 @@ hdfs_storage=unused
 fault() {
   [[ "$1" == clear ]] && ! kill -0 "$(<"$local_root/pid")" 2>/dev/null
 }
-cargo() { :; }
+run_id=nightly-test
+cleanup_hdfs_run_root() { [[ $1 == "$run_id" ]]; }
 ''' + launch + r'''
 for _ in {1..100}; do
   [[ -s "$local_root/pid" ]] && break
@@ -206,7 +207,8 @@ timeout() {
   command timeout 0.2s "$@"
 }
 fault() { ! kill -0 "$(<"$local_root/pid")" 2>/dev/null && touch "$local_root/reaped"; }
-cargo() { :; }
+run_id=nightly-test
+cleanup_hdfs_run_root() { [[ $1 == "$run_id" ]]; }
 trap 'cleanup_fault_run $?' EXIT
 ''' + RUNNER[start:RUNNER.index('finish_fault', start)]
     with tempfile.TemporaryDirectory() as root:

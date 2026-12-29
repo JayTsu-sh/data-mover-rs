@@ -45,8 +45,7 @@ python3 tests/hdfs_memory_capacity.py --scale-gib "$scale_gib" --hdfs-root "$LAB
 
 cleanup_memory_run() {
   local original_status="$1" cleanup_status=0
-  cargo test --test hdfs_native_contract nightly_lab_cleanup_confined_run_root -- \
-    --ignored --exact --test-threads=1 || cleanup_status=1
+  cleanup_hdfs_run_root "$run_id" || cleanup_status=1
   if (( original_status != 0 )); then exit "$original_status"; fi
   exit "$cleanup_status"
 }

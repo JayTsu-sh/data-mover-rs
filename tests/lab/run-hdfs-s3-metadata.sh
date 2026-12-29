@@ -18,8 +18,7 @@ cleanup() {
     --endpoint "$LAB_SOURCE_DATA" --bucket "$LAB_S3_BUCKET" --prefix "$prefix/" || cleanup_status=$?
   python3 "$(dirname "$0")/s3_helper.py" abort-multipart-prefix \
     --endpoint "$LAB_SOURCE_DATA" --bucket "$LAB_S3_BUCKET" --prefix "$prefix/" || cleanup_status=$?
-  cargo test --test hdfs_native_contract nightly_lab_cleanup_confined_run_root -- \
-    --ignored --exact --test-threads=1 || cleanup_status=$?
+  cleanup_hdfs_run_root "$run_id" || cleanup_status=$?
   if (( test_status != 0 )); then
     exit "$test_status"
   fi

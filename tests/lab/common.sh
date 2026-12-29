@@ -106,8 +106,28 @@ isolate_hdfs_process_cache() {
   export KRB5CCNAME="FILE:$runtime_dir/data-mover-invalid-$run_id.ccache"
 }
 
+hdfs_restore_pending() {
+  local home=~
+  [[ -f "/tmp/data-mover-lab/$1/hdfs-fault/restore-required" ||
+     -f "$home/.local/state/data-mover-hdfs-ha/$1" ]]
+}
+
+require_hdfs_run_available() {
+  if hdfs_restore_pending "$1"; then
+    echo "Restore HDFS services before reusing or cleaning run $1" >&2
+    return 1
+  fi
+}
+
+cleanup_hdfs_run_root() {
+  require_hdfs_run_available "$1" || return 1
+  cargo test --test hdfs_native_contract nightly_lab_cleanup_confined_run_root -- \
+    --ignored --exact --test-threads=1
+}
+
 prepare_hdfs_kerberos() {
   local run_id="$1"
+  require_hdfs_run_available "$run_id"
   require_hdfs_kerberos_credentials
   isolate_hdfs_process_cache "$run_id"
   export LAB_HDFS_LOCATION LAB_HDFS_ADMIN_USER LAB_HDFS_CONFIG_DIR LAB_HDFS_KEYTAB KRB5CCNAME
