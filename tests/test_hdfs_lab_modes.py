@@ -47,8 +47,15 @@ class LabModes(unittest.TestCase):
           exit "${CLEANUP_STATUS:-0}"
         elif [[ $1 == metadata ]]; then
           echo '{"target_directory":"'"$HOME"'"}'
+        elif [[ $1 == build ]]; then
+          [[ " $* " == *" --locked "* && " $* " == *" --example hdfs_ha_probe "* ]]
+          [[ -z ${NO_ARTIFACT:-} ]] || exit 0
+          target='{"kind":["example"],"name":"hdfs_ha_probe"}'
+          printf '{"reason":"compiler-artifact","target":%s,"executable":"%s"}\\n' \
+            "$target" "$HOME/host target/debug/examples/hdfs_ha_probe"
         fi""")
-        self.script("debug/examples/hdfs_ha_probe", """
+        self.script("debug/examples/hdfs_ha_probe", 'touch "$HOME/stale"; exit 42')
+        self.script("host target/debug/examples/hdfs_ha_probe", """
         case "$6" in
           seed) ;;
           inspect) if [[ -f $HOME/stopped && -n ${BAD_DIGEST:-} ]]; then echo bad; else echo ok; fi ;;
@@ -197,6 +204,11 @@ class LabModes(unittest.TestCase):
         root = f"hdfs://hdfs%2Fterrasync-runner%40HDFS.LOCAL@hdfs-ha/tmp/data-mover-nightly/{self.run_id}/hdfs"
         self.assertEqual((self.home / "capacity").read_text().strip(), f"{root} {self.home}")
         self.assertFalse((self.home / "cleanup").exists())
+
+    def test_missing_cargo_artifact_never_falls_back_to_cached_probe(self):
+        self.launch(HA, self.run_id, success=False, NO_ARTIFACT="1")
+        self.assertFalse((self.home / "stale").exists())
+        self.assertFalse((self.home / "stopped").exists())
 
     def test_both_initial_roles(self):
         for original in ("nn1", "nn2"):

@@ -79,10 +79,9 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 143' TERM INT HUP
 
-target_directory="$(cargo metadata --locked --no-deps --format-version 1 | \
-  python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-cargo build --locked --example hdfs_ha_probe
-probe="$target_directory/debug/examples/hdfs_ha_probe"
+source .claude/skills/_shared/cargo_examples.sh
+cargo_build_examples --locked hdfs_ha_probe
+probe="$(cargo_example_binary hdfs_ha_probe)"
 args=(--storage "$LAB_HDFS_RUN_ROOT/ha" --config-dir "$LAB_HDFS_CONFIG_DIR")
 active_namenode() {
   if [[ "$mode" == dedicated ]]; then
