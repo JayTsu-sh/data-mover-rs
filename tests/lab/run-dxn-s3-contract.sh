@@ -16,7 +16,7 @@ cleanup() {
   local status="$1"
   if [[ -n "$prefix" ]]; then
     export LAB_S3_ACCESS_KEY="$LAB_DXN_S3_ACCESS_KEY" LAB_S3_SECRET_KEY="$LAB_DXN_S3_SECRET_KEY"
-    cleanup_s3_contract "$endpoint" "$bucket" "$prefix" "$LAB_DXN_S3_ARCHITECTURE_KEY" \
+    cleanup_s3_with_contract_uploads "$endpoint" "$bucket" "$prefix" "" --single-delete \
       --upload-key "$LAB_DXN_S3_ARCHITECTURE_KEY.rename limit destination %?# 中文.bin" || status=1
   fi
   RUN_ID="$run_id" STARTED_AT="$started_at" EVIDENCE_PATH="$evidence_path" \
@@ -58,7 +58,7 @@ validate_run_id "$run_id"
 prefix="ci/$run_id/dxn-s3-architecture"
 # Native copy appends /copy-target to the storage root. Keep both roots inside the run.
 export LAB_DXN_S3_ARCHITECTURE_URL="s3://${LAB_DXN_S3_ACCESS_KEY}:${LAB_DXN_S3_SECRET_KEY}@${bucket}.${endpoint#http://}/$prefix?compat=dxn"
-export LAB_DXN_S3_ARCHITECTURE_KEY="objects/published.bin"
+export LAB_DXN_S3_ARCHITECTURE_KEY="$s3_contract_key"
 
 python3 tests/run_cargo_test.py dxn_s3_architecture_roles_and_known_limits \
   --test s3_architecture_contract --ignored --exact

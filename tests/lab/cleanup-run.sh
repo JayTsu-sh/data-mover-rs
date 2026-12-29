@@ -45,9 +45,13 @@ done
 # This step runs in a fresh process, so credentials discovered by prepare-run are gone.
 cleanup_s3_endpoint() (
   require_s3_credentials "$1" || return 1
-  cleanup_s3_prefix "$2" "$LAB_S3_BUCKET" "ci/$run_id"
+  if [[ -n "${3:-}" ]]; then
+    cleanup_s3_with_contract_uploads "$2" "$LAB_S3_BUCKET" "ci/$run_id" "$3"
+  else
+    cleanup_s3_prefix "$2" "$LAB_S3_BUCKET" "ci/$run_id"
+  fi
 )
-cleanup_s3_endpoint "$LAB_SOURCE_MGMT" "$LAB_SOURCE_DATA" || cleanup_status=1
+cleanup_s3_endpoint "$LAB_SOURCE_MGMT" "$LAB_SOURCE_DATA" "$standard_s3_contract_dir" || cleanup_status=1
 cleanup_s3_endpoint "$LAB_DEST_MGMT" "$LAB_DEST_DATA" || cleanup_status=1
 
 # A pending reconciliation owns the run directory: removing it would destroy the

@@ -66,9 +66,12 @@ if prefix.endswith('-architecture/'):
     expected = ['objects/published.bin', 'objects/published.bin.restart', 'copy-target/objects/published.bin']
     if prefix.endswith('/dxn-s3-architecture/'):
         expected.append('objects/published.bin.rename limit destination %?# 中文.bin')
+elif endpoint == 'source':
+    expected = ['s3-architecture/' + key for key in (
+        'objects/published.bin', 'objects/published.bin.restart', 'copy-target/objects/published.bin')]
 assert keys == expected
 if sys.argv[1] == 'delete-prefix':
-    assert ('--single-delete' in sys.argv) == bool(expected)
+    assert ('--single-delete' in sys.argv) == prefix.endswith('-architecture/')
 with open('calls', 'a') as log:
     print(endpoint, sys.argv[1], prefix, file=log)
 if sys.argv[1] == 'delete-prefix':
@@ -121,6 +124,39 @@ if sys.argv[1] == 'delete-prefix':
                     f"{host} {operation} ci/{RUN}/" for host in ("source", "dest")
                     for operation in ("abort-multipart-prefix", "delete-prefix")
                 ])
+
+    def test_finalizer_recovers_uploads_hidden_from_run_prefix_listing(self):
+        lab = self.home / "tests/lab"
+        shutil.copy(ROOT / "tests/lab/s3_helper.py", lab)
+        (lab / "botocore").mkdir()
+        (lab / "botocore/__init__.py").touch()
+        (lab / "botocore/config.py").write_text("def Config(**kwargs): return {}")
+        (lab / "botocore/exceptions.py").write_text("class ClientError(Exception): pass")
+        (lab / "boto3.py").write_text("""
+import os
+from pathlib import Path
+class client:
+    def __init__(self, service, **kwargs):
+        self.source = kwargs['endpoint_url'] == 'http://source:9000'
+    def list_objects_v2(self, **kwargs):
+        return {}
+    def list_multipart_uploads(self, Prefix, **kwargs):
+        if self.source and Path(Prefix).is_file():
+            return {'Uploads': [{'Key': Prefix, 'UploadId': 'unfinished'}]}
+        return {}
+    def abort_multipart_upload(self, Key, **kwargs):
+        if not os.getenv('KEEP_UPLOAD'):
+            Path(Key).unlink()
+""")
+        upload = self.home / f"ci/{RUN}/s3-architecture/copy-target/objects/published.bin"
+        upload.parent.mkdir(parents=True)
+        upload.touch()
+        result = self.run_lab("cleanup-run.sh", "--non-hdfs", KEEP_UPLOAD="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("still contains multipart uploads", result.stderr)
+        result = self.run_lab("cleanup-run.sh", "--non-hdfs")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(upload.exists())
 
     def test_contract_only_needs_source_credentials(self):
         result = self.run_lab("run-s3-architecture-contract.sh", FAIL_MGMT="dest")

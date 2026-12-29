@@ -4,13 +4,12 @@ source "$(dirname "$0")/common.sh"
 require_s3_credentials "$LAB_SOURCE_MGMT"
 run_id="${1:?run id required (nightly-* or release-*)}"
 validate_run_id "$run_id"
-prefix="ci/$run_id/s3-architecture"
+prefix="ci/$run_id/$standard_s3_contract_dir"
 export LAB_S3_ARCHITECTURE_URL="s3://$LAB_S3_ACCESS_KEY:$LAB_S3_SECRET_KEY@$LAB_S3_BUCKET.$LAB_SOURCE_DATA:9000/$prefix"
-export LAB_S3_ARCHITECTURE_KEY="objects/published.bin"
+export LAB_S3_ARCHITECTURE_KEY="$s3_contract_key"
 cleanup() {
   local status="$1"
-  cleanup_s3_contract "$LAB_SOURCE_DATA" "$LAB_S3_BUCKET" "$prefix" \
-    "$LAB_S3_ARCHITECTURE_KEY" || status=1
+  cleanup_s3_with_contract_uploads "$LAB_SOURCE_DATA" "$LAB_S3_BUCKET" "$prefix" "" --single-delete || status=1
   exit "$status"
 }
 trap 'cleanup $?' EXIT

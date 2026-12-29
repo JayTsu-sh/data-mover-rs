@@ -84,13 +84,17 @@ cleanup_s3_prefix() {
   return "$status"
 }
 
-# Some S3 servers list multipart uploads only when Prefix is the entire object key.
-cleanup_s3_contract() {
-  local endpoint="$1" bucket="$2" prefix="$3" key="$4"
+# Both the contract trap and the workflow finalizer must query complete upload
+# keys on servers that omit them from broader prefix listings.
+s3_contract_key=objects/published.bin
+standard_s3_contract_dir=s3-architecture
+cleanup_s3_with_contract_uploads() {
+  local endpoint="$1" bucket="$2" prefix="$3" relative_dir="$4"
   shift 4
-  # Small contract fixtures avoid bulk deletes that require legacy Content-MD5.
-  cleanup_s3_prefix "$endpoint" "$bucket" "$prefix" --single-delete --upload-key "$key" \
-    --upload-key "$key.restart" --upload-key "copy-target/$key" "$@"
+  local base="${relative_dir:+$relative_dir/}"
+  cleanup_s3_prefix "$endpoint" "$bucket" "$prefix" \
+    --upload-key "$base$s3_contract_key" --upload-key "$base$s3_contract_key.restart" \
+    --upload-key "${base}copy-target/$s3_contract_key" "$@"
 }
 
 require_hdfs_kerberos_credentials() {

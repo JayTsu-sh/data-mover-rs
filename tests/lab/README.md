@@ -1018,6 +1018,9 @@ therefore share the same cleanup scope. Cleanup attempts both multipart abort an
 deletion. Both scripts delete objects individually and recheck objects and uploads before passing. In addition to listing
 the run prefix, they query the exact keys of the publish, restart, native copy and applicable
 DXN rename operations for servers that only list multipart uploads by full key.
+If the standard S3 contract is interrupted before its exit trap runs, the workflow
+finalizer also aborts and rechecks those three exact upload keys on the source
+endpoint while cleaning the full run prefix.
 
 `run-s3-architecture-contract.sh` is the `DM-S3-CONTRACT` gate for the
 ArchitectureReady roles. It exercises multipart staging, interruption and
