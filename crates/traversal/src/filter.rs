@@ -833,6 +833,19 @@ fn parse_dir_date_value(value: &str) -> Result<i64> {
     parse_compact_date_to_epoch(raw)
 }
 
+/// Extension exactly as `Path::extension` reports it, which is what the NFS, Local, and S3
+/// walkers feed the DSL: text after the last `.`, but only when something precedes that dot, so
+/// a dotfile has no extension. `""` when there is none; directories are included.
+///
+/// Never `None`: an absent `extension` makes an `extension` condition return `LazyMatch`, which
+/// is a permissive keep rather than "unknown".
+pub(crate) fn extension(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => extension,
+        _ => "",
+    }
+}
+
 // 表达式节点
 #[derive(Clone)]
 enum FilterASTNode {
@@ -846,12 +859,14 @@ struct Operands {
     left: FilterASTNode,
     right: FilterASTNode,
     can_prune: bool,
+    has_date: bool,
 }
 
 impl Operands {
     fn new(left: FilterASTNode, right: FilterASTNode) -> Self {
         let can_prune = left.can_prune() || right.can_prune();
         Self {
+            has_date: left.has_date() || right.has_date(),
             left,
             right,
             can_prune,
@@ -860,6 +875,13 @@ impl Operands {
 }
 
 impl FilterASTNode {
+    fn has_date(&self) -> bool {
+        match self {
+            Self::Condition(leaf) => matches!(leaf, FilterCondition::DirDate { .. }),
+            Self::And(pair) | Self::Or(pair) => pair.has_date,
+        }
+    }
+
     // Only paths and directory dates can turn an entry-only decision into a prune.
     fn can_prune(&self) -> bool {
         match self {
@@ -1041,7 +1063,7 @@ impl FilterExpression {
             input.extension
         );
 
-        let result = Self::evaluate_recursive(&self.root, input, now_epoch, mode);
+        let result = Self::evaluate_recursive::<false>(&self.root, input, now_epoch, mode);
 
         trace!(
             "[FilterExpression::evaluate] evaluated filter expression result: {:?}",
@@ -1051,7 +1073,7 @@ impl FilterExpression {
     }
 
     /// 递归评估过滤表达式树（含短路求值）
-    fn evaluate_recursive(
+    fn evaluate_recursive<const ANCESTOR: bool>(
         ast_node: &FilterASTNode,
         input: &FilterInput<'_>,
         now_epoch: i64,
@@ -1061,7 +1083,9 @@ impl FilterExpression {
             // 时间字段缺值不能证明排除。在叶子处处理，避免 AND 吞掉 LazyMatch，
             // 同时允许 OR 的独立分支正常命中。
             FilterASTNode::Condition(condition)
-                if mode == FilterMode::Exclude && Self::time_value_missing(condition, input) =>
+                if mode == FilterMode::Exclude
+                    && (Self::time_value_missing(condition, input)
+                        || (ANCESTOR && matches!(condition, FilterCondition::Size { .. }))) =>
             {
                 MatchResult::MisMatch(MisMatchAddon::Other)
             }
@@ -1070,7 +1094,8 @@ impl FilterExpression {
             }
             FilterASTNode::And(pair) => {
                 let Operands { left, right, .. } = pair.as_ref();
-                let left_result = Self::evaluate_recursive(left, input, now_epoch, mode);
+                let left_result =
+                    Self::evaluate_recursive::<ANCESTOR>(left, input, now_epoch, mode);
 
                 // Rejecting the directory alone does not settle whether to descend.
                 // A later path or date constraint may still prune its entire subtree.
@@ -1087,7 +1112,8 @@ impl FilterExpression {
                     return left_result;
                 }
 
-                let right_result = Self::evaluate_recursive(right, input, now_epoch, mode);
+                let right_result =
+                    Self::evaluate_recursive::<ANCESTOR>(right, input, now_epoch, mode);
 
                 trace!(
                     "\n[FilterExpression::evaluate_recursive] and(left: {:?} => {:?}, right: {:?} => {:?}) => {:?}",
@@ -1108,7 +1134,8 @@ impl FilterExpression {
                         FilterMode::IncludeOrBranch
                     }
                 };
-                let left_result = Self::evaluate_recursive(left, input, now_epoch, mode);
+                let left_result =
+                    Self::evaluate_recursive::<ANCESTOR>(left, input, now_epoch, mode);
 
                 // An ordinary exclusion hides the directory but another branch may prune it.
                 if let MatchResult::Match(kind) = &left_result
@@ -1124,7 +1151,8 @@ impl FilterExpression {
                     return left_result;
                 }
 
-                let right_result = Self::evaluate_recursive(right, input, now_epoch, mode);
+                let right_result =
+                    Self::evaluate_recursive::<ANCESTOR>(right, input, now_epoch, mode);
 
                 trace!(
                     "\n[FilterExpression::evaluate_recursive] or(left: {:?} => {:?}, right: {:?} => {:?}) => {:?}",

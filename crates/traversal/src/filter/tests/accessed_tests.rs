@@ -307,3 +307,31 @@ fn time_fields_advertise_all_comparisons_and_restrict_relative_days() {
         }
     }
 }
+
+#[test]
+fn date_exclusion_needs_proof_on_one_directory() {
+    let input = FilterInput {
+        file_path: Some("20240501/20240401/x/a.txt"),
+        ..accessed_input(Some(5))
+    };
+    for (exclude, skip) in [
+        ("dir_date == 20240501 and type == dir", true),
+        ("dir_date == 20240501 and name == 20240501", true),
+        ("dir_date == 20240501 and name == 20240401", false),
+        ("dir_date == 20240501 and type == file", false),
+        ("dir_date == 20240501 and size > 0", false),
+        ("dir_date == 20240501 and accessed < 7d", false),
+        (
+            "dir_date == 20240501 and (modified < 7d or name == 20240501)",
+            true,
+        ),
+        ("dir_date == 20240501 and dir_date == 20240401", false),
+    ] {
+        let expr = FilterExpression::parse(exclude).assert_value("parse");
+        assert_eq!(
+            should_skip(None, Some(&expr), input, Some(10)).0,
+            skip,
+            "{exclude}"
+        );
+    }
+}

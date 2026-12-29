@@ -2,8 +2,8 @@
 use std::cell::Cell;
 
 use super::{
-    CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterMode, MatchAddon,
-    MatchResult, MisMatchAddon,
+    CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterInput, FilterMode,
+    MatchAddon, MatchResult, MisMatchAddon,
 };
 
 impl FilterCondition {
@@ -44,6 +44,40 @@ impl FilterCondition {
 }
 
 impl FilterExpression {
+    // A failed observation may have left a directory open without visiting its filter.
+    // Evaluate the entire expression on the same dated prefix. Neither the child's
+    // metadata nor a lazy size match proves anything about the missing parent.
+    pub(super) fn excludes_dated_ancestor(&self, path: &str, now: i64) -> bool {
+        if !self.root.has_date() {
+            return false;
+        }
+        let path = path.trim_end_matches('/');
+        let mut start = 0;
+        for (end, _) in path.match_indices('/') {
+            let name = &path[start..end];
+            start = end + 1;
+            if super::extract_date_from_dir_name(name).is_none() {
+                continue;
+            }
+            let parent = FilterInput {
+                file_name: Some(name),
+                file_path: Some(&path[..end]),
+                file_type: Some("dir"),
+                extension: Some(super::extension(name)),
+                size: None,
+                accessed_epoch: None,
+                modified_epoch: None,
+            };
+            if matches!(
+                Self::evaluate_recursive::<true>(&self.root, &parent, now, FilterMode::Exclude),
+                MatchResult::Match(MatchAddon::Path | MatchAddon::Mixed)
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Select the newest rule that can affect this pair of ordered expressions.
     /// Before v6, an entry-only decision could skip a path or date subtree constraint.
     pub(crate) fn selection_version(include: Option<&Self>, exclude: Option<&Self>) -> u8 {
@@ -68,7 +102,9 @@ impl FilterExpression {
                 }
                 // Every date condition reads directory names. Old keys can
                 // admit impossible dates or lose files under an exclusion.
-                FilterASTNode::Condition(FilterCondition::DirDate { .. }) => 10,
+                FilterASTNode::Condition(FilterCondition::DirDate { .. }) => {
+                    if mode == FilterMode::Exclude { 11 } else { 10 }
+                }
                 FilterASTNode::Condition(condition)
                     if condition.exclusion_can_flip_below_directory(mode) =>
                 {

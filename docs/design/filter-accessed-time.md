@@ -77,6 +77,9 @@ reactivating a date branch that already rejected an ancestor. For example,
 `dir_date <= 20240301 or accessed < 7d` selects only recent files beneath
 `20240501`, including beneath `20240501/20240101`. A dated file name is never
 treated as a directory. The adapter supplies the same relative path on resume.
+For exclusions the whole expression must prove pruning on one dated ancestor.
+Only its path, name, extension and directory type are known. Time and size
+cannot be borrowed from the descendant. Entry-only matches never prune.
 Direct `should_skip` callers that omit the path can only test the current entry.
 
 ## Checkpoints and directory access times
@@ -148,13 +151,18 @@ ownership attributes, traversal leaves that family pending for a point lookup.
 The lookup preserves listed timestamps. Only its final result determines the
 ownership value, observation failure or required child failure. Splitting the request
 preserves required timestamp checks. An ownership lookup failure still reports earlier
-optional timestamp failures before the child failure. Enabling I/O for timestamps alone
+optional timestamp failures before the child failure. Conversely, required timestamp
+validation preserves optional failures from the completed ownership lookup. A role
+that rejects required metadata before returning a snapshot can still supply independent
+inline failures without authorizing another lookup. Enabling I/O for timestamps alone
 does not authorize an ownership lookup.
 
-For automatic and captured copies requiring a stored mtime, a nonempty partial timestamp
-value without mtime fails plan compilation
-with a permanent protocol error. This preserves the object-store case where all timestamps are
-absent. The general planner reports dropped fields without queuing an empty timestamp mutation.
+When the destination stores mtime, an automatic or captured copy that requests
+timestamps and lacks mtime propagates any retained timestamp failure, including
+its original retry classification. This applies to BestEffort too. Without such a
+failure, RequireExact and AllowKnownLoss reject a nonempty partial value lacking
+mtime as a permanent protocol error. An all-absent object-store observation with
+no failure remains eligible. The general planner reports dropped fields without queuing an empty timestamp mutation.
 An empty or change-only observation has no writable times to lose. For a timestamp target
 marked `NotApplicable`, all three copy policies report `NotApplicable` with no loss or skip.
 
@@ -232,7 +240,8 @@ changes are accepted rather than bridged:
   empty. Rust callers constructing timestamp literals must supply `changed`,
   using `None` when unobserved. Never write the observed change time back.
 - The traversal checkpoint format stays unchanged. Its DSL selection key uses
-  `data-mover DSL traversal filter v10` whenever either expression contains
+  `data-mover DSL traversal filter v11` for date exclusions, because v10 could
+  emit descendants after an observation failure. It uses v10 if only the include contains
   `dir_date`. Older scans could lose files under an exclude or accept invalid dates.
   Otherwise it uses v7 for excludes containing a negated path
   with a suffix after `**`. Earlier versions could prune eligible descendants.

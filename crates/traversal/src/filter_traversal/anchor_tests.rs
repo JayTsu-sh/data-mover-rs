@@ -84,13 +84,13 @@ fn pruning_hints_do_not_change_the_selection_key() {
 fn selection_key_changes_only_for_affected_filter_rules() {
     for (include, exclude, version) in [
         (Some("dir_date == '0000-01-01'"), None, 10),
-        (None, Some("dir_date != '0000-02-29'"), 10),
+        (None, Some("dir_date != '0000-02-29'"), 11),
         (Some("dir_date == '0001-01-01'"), None, 10),
         (Some("dir_date <= 20240301 or accessed < 7d"), None, 10),
         (Some("size > 0 and (name == pick or path == k)"), None, 6),
         (Some("path == k or accessed < 7d"), None, 5),
         (Some("dir_date == '1969-12-31T12:00:00'"), None, 10),
-        (None, Some("dir_date != '1969-12-31T12:00:00'"), 10),
+        (None, Some("dir_date != '1969-12-31T12:00:00'"), 11),
         (Some("dir_date == 19691231"), None, 10),
         (Some("dir_date < '1969-12-31T12:00:00'"), None, 10),
         (Some("path == k and accessed < 7d"), None, 4),

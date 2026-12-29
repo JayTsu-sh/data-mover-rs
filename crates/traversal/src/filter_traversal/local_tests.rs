@@ -679,6 +679,7 @@ async fn directory_pruning_refuses_checkpoints_with_the_old_selection_key() -> i
     let anchor = now_secs();
     for (include, exclude, version) in [
         (None, Some("dir_date == 20240501"), 4),
+        (None, Some("dir_date == 20240501"), 10),
         (Some("dir_date <= 20240229 or name == pick"), None, 5),
         (Some("dir_date <= 20240229"), None, 8),
         (Some("dir_date == '0000-01-01'"), None, 9),

@@ -148,18 +148,7 @@ const fn file_type(kind: EntryKind) -> &'static str {
     }
 }
 
-/// Extension exactly as `Path::extension` reports it, which is what the NFS, Local, and S3
-/// walkers feed the DSL: text after the last `.`, but only when something precedes that dot, so
-/// a dotfile has no extension. `""` when there is none; directories are included.
-///
-/// Never `None`: an absent `extension` makes an `extension` condition return `LazyMatch`, which
-/// is a permissive keep rather than "unknown".
-fn extension(name: &str) -> &str {
-    match name.rsplit_once('.') {
-        Some((stem, extension)) if !stem.is_empty() => extension,
-        _ => "",
-    }
-}
+use crate::filter::extension;
 
 fn filter_input<'a>(candidate: &TraversalCandidate<'a>) -> FilterInput<'a> {
     let is_directory = candidate.kind == EntryKind::Directory;
