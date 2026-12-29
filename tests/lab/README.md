@@ -28,9 +28,10 @@ Before the DXN contract, Release checks that the candidate explicitly handles
 `--cleanup-only` without invoking the runner. In dedicated mode, a separate
 check verifies the controller's recovery option and report fields, then calls
 the candidate's report builder in memory with successful and failed restoration
-results and a mismatched workflow attempt. An incompatible candidate fails the
-affected check before the contract or switch starts. Independent tests and
-cleanup retain their own prerequisites.
+results and a mismatched workflow attempt. The report must preserve the original
+step outcome. An incompatible candidate fails the affected check before the
+contract or switch starts. Independent tests and cleanup retain their own
+prerequisites.
 
 Management traffic uses `10.131.9.0/20`. Test data uses `10.10.1.0/24`.
 Credentials are provisioned on the self-hosted runner and must not be committed.
@@ -438,12 +439,19 @@ the controller before it creates fixtures or changes services.
 For each dedicated HA attempt, Nightly and Release upload `hdfs-ha-<run-id>`.
 The `DM-HDFS-HA` report binds the candidate and locked HDFS dependency to the
 two validated hosts, the observed roles and the workflow attempt. It records
-observation, restoration of the original roles, fixture cleanup and the recovery
-retry separately. Both the reporter and ledger validator require one Actions
-attempt link matching the repository and the numeric run and attempt in
+the original step outcome (`step_outcome`), observation, restoration of the
+original roles, fixture cleanup and the recovery retry separately. Both the
+reporter and ledger validator require one Actions attempt link matching the repository and the numeric run and attempt in
 `nightly-<run>-<attempt>` or `release-<run>-<attempt>`. Shared maintenance uses
 `release-ha-<run>-<attempt>`. Failed restoration leaves cleanup marked as skipped. A later
 successful retry cannot change the failed gate result.
+
+For both modes the ledger rechecks each claimed pass from the recorded fields.
+It requires a successful step, observation and cleanup, a switch between distinct
+NameNodes, a gateway or cluster fingerprint, the HA fixture and locked HDFS revision,
+and no reconciliation. Dedicated runs require successful restoration. Shared runs
+require operator-managed restoration and the tunnel revision. A record missing
+the original step outcome cannot establish a pass.
 
 The position-read contract `nightly_lab_reads_positional_ranges_and_common_stream` checks
 external writes and deletes through a second client, including rejection of an outdated source
@@ -1036,7 +1044,7 @@ exit. The cluster operator owns service changes and any rollback.
 Each maintenance attempt uploads `hdfs-ha-<run-id>` with a `DM-HDFS-HA` JSON record
 for the checked-out candidate, locked hdfs-native revision, tunnel revision and actual
 gateway fingerprint. It includes the observed roles, start and finish times, the workflow
-attempt link, and separate observation, cleanup and reconciliation results. A successful
+attempt link, and separate step, observation, cleanup and reconciliation results. A successful
 cleanup retry never changes a failed observation into a pass. Missing switch or cleanup
 evidence also prevents a pass.
 

@@ -112,6 +112,44 @@ class MaintenanceEvidenceTests(unittest.TestCase):
                     bad = dict(env, GITHUB_RUN_ATTEMPT=attempt, RUN_ID=f"{prefix}-123-{attempt}")
                     self.assertEqual(gate_record(bad, "c" * 40)["outcome"], "failed")
 
+    def test_ledger_rechecks_switch_and_original_attempt_before_accepting_a_pass(self):
+        for mode, prefix in (("shared", "release-ha"), ("dedicated", "nightly")):
+            env = dict(self.env, LAB_HDFS_MODE=mode, RUN_ID=f"{prefix}-123-2",
+                       RESTORATION="success", ACTIVE_BEFORE="nn2", ACTIVE_AFTER="nn1")
+            good = gate_record(env, "c" * 40)
+            self.assertEqual(validate_record(good, "hdfs", 0, datetime.now(timezone.utc)), "passed")
+            for change in (
+                dict(STEP_OUTCOME="cancelled"), dict(ACTIVE_AFTER="nn2"), dict(OBSERVATION="failure"),
+                dict(CLEANUP="failure"), dict(RECONCILIATION="success"), dict(FINGERPRINT=""),
+                dict(RESTORATION="failure", CLEANUP="skipped", RECONCILIATION="success"),
+            ):
+                with self.subTest(mode=mode, change=change):
+                    failed = gate_record(dict(env, **change), "c" * 40)
+                    now = datetime.now(timezone.utc)
+                    self.assertEqual(validate_record(failed, "hdfs", 0, now), "failed")
+                    with self.assertRaisesRegex(ValueError, "HA"):
+                        validate_record(dict(failed, outcome="passed"), "hdfs", 0, now)
+            for field in ("step_outcome", "active_before", "active_after", "observation", "restoration",
+                          "cleanup", "reconciliation", *good["dependency_commits"]):
+                bad = dict(good, dependency_commits=good["dependency_commits"].copy())
+                if field in bad["dependency_commits"]:
+                    del bad["dependency_commits"][field]
+                else:
+                    bad.pop(field, None)
+                with self.subTest(mode=mode, field=field), self.assertRaisesRegex(ValueError, "HA"):
+                    validate_record(bad, "hdfs", 0, datetime.now(timezone.utc))
+            for change in (dict(restoration="success" if mode == "shared" else "operator-managed"),
+                           dict(active_after=["nn1"]), dict(fixture_set="unrelated"),
+                           dict(source_profile="local", destination_profile="local")):
+                with self.subTest(mode=mode, change=change), self.assertRaisesRegex(ValueError, "HA"):
+                    validate_record(dict(good, **change), change.get("source_profile", "hdfs"), 0,
+                                    datetime.now(timezone.utc))
+
+    def test_report_requires_real_fingerprint_and_locked_revision(self):
+        for fingerprint, revision in (("unavailable", "c" * 40), (" ", "c" * 40), ("gateway", "abc")):
+            with self.subTest(fingerprint=fingerprint, revision=revision):
+                self.assertEqual(gate_record(dict(self.env, FINGERPRINT=fingerprint), revision)["outcome"], "failed")
+
     def test_cleanup_failure_does_not_change_verified_observation(self):
         record = gate_record(dict(self.env, STEP_OUTCOME="failure", CLEANUP="failure",
                                   RECONCILIATION="success"), "c" * 40)

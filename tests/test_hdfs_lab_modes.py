@@ -1,4 +1,5 @@
 """Exercise the real launcher and controller with local stand-ins for all I/O."""
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import unittest
 import yaml
 
 from hdfs_memory_capacity import GATEWAYS
+from validate_current_evidence_baseline import validate_record
 
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCH = ROOT / "tests/lab/with-hdfs-lab.sh"
@@ -670,6 +672,8 @@ socket.getaddrinfo = resolve
                                check=True, timeout=5)
                 record = json.loads((self.home / f"{run}-evidence.json").read_text())
                 self.assertEqual(record["run_id"], run)
+                self.assertEqual(record["step_outcome"], values["steps.dedicated_ha.outcome"])
+                self.assertEqual(validate_record(record, "hdfs", 0, datetime.now(timezone.utc)), record["outcome"])
                 self.assertEqual(record["outcome"], "failed" if failure else "passed")
                 self.assertEqual(record["restoration"], "failure" if failure else "success")
                 self.assertEqual(record["reconciliation"], "success" if failure else "skipped")

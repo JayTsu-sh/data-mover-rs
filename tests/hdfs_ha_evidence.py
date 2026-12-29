@@ -13,6 +13,31 @@ def _matches_attempt(env, mode):
             and any(env["RUN_ID"] == f"{prefix}-{run}-{attempt}" for prefix in prefixes.get(mode, ())))
 
 
+def has_verified_switch(record):
+    """Recompute success from the original attempt's evidence, ignoring its declared outcome."""
+    mode = record["mode"]
+    if mode == "dedicated-failover":
+        restoration = "success"
+        required = ("hdfs-native",)
+    elif mode == "shared-maintenance":
+        restoration = "operator-managed"
+        required = ("hdfs-native", "deepsync-rs")
+    else:
+        return False
+    dependencies = record["dependency_commits"]
+    fingerprint = record["environment_fingerprint"].strip()
+    roles = record.get("active_before"), record.get("active_after")
+    return (
+        record["source_profile"] == record["destination_profile"] == "hdfs"
+        and record["fixture_set"] == "hdfs-ha-metadata-and-readback"
+        and record.get("step_outcome") == record.get("observation") == record.get("cleanup") == "success"
+        and record.get("restoration") == restoration and record.get("reconciliation") == "skipped"
+        and roles in (("nn1", "nn2"), ("nn2", "nn1"))
+        and fingerprint not in ("", "unavailable")
+        and all(re.fullmatch("[0-9a-f]{40}", dependencies.get(name) or "") for name in required)
+    )
+
+
 def gate_record(env, hdfs_commit):
     mode = env.get("LAB_HDFS_MODE", "shared")
     dedicated = mode == "dedicated"
@@ -25,22 +50,14 @@ def gate_record(env, hdfs_commit):
     dependencies = {"hdfs-native": hdfs_commit}
     if dedicated:
         restoration = env.get("RESTORATION") or "unknown"
-        mode_verified = restoration == "success"
     else:
         restoration = "operator-managed"
         tunnel = env.get("TUNNEL_COMMIT", "")
         if tunnel:
             dependencies["deepsync-rs"] = tunnel
-        mode_verified = re.fullmatch("[0-9a-f]{40}", tunnel)
-    verified = (
-        step == "success" and observation == "success" and cleanup == "success" and retry == "skipped"
-        and {before, after} == {"nn1", "nn2"} and fingerprint
-        and re.fullmatch("[0-9a-f]{40}", env["CANDIDATE_COMMIT"])
-        and env["STARTED_AT"] and mode_verified and _matches_attempt(env, mode)
-    )
     repository = env["GITHUB_REPOSITORY"]
     run_url = f'{env["GITHUB_SERVER_URL"]}/{repository}/actions/runs/{env["GITHUB_RUN_ID"]}'
-    return {
+    record = {
         "evidence_kind": "gate_result", "gate_id": "DM-HDFS-HA",
         "repository": repository, "exact_commit": env["CANDIDATE_COMMIT"],
         "dependency_commits": dependencies, "run_id": env["RUN_ID"],
@@ -48,12 +65,16 @@ def gate_record(env, hdfs_commit):
         "mode": "dedicated-failover" if dedicated else "shared-maintenance",
         "fixture_set": "hdfs-ha-metadata-and-readback",
         "started_at": env["STARTED_AT"], "completed_at": datetime.now(timezone.utc).isoformat(),
-        "outcome": "passed" if verified else "failed",
+        "step_outcome": step,
         "artifact_links": [f'{run_url}/attempts/{env["GITHUB_RUN_ATTEMPT"]}'],
         "environment_fingerprint": fingerprint or "unavailable",
         "active_before": before, "active_after": after,
         "observation": observation, "restoration": restoration, "cleanup": cleanup, "reconciliation": retry,
     }
+    verified = (re.fullmatch("[0-9a-f]{40}", record["exact_commit"]) and record["started_at"]
+                and _matches_attempt(env, mode) and has_verified_switch(record))
+    record["outcome"] = "passed" if verified else "failed"
+    return record
 
 
 def main():
@@ -64,7 +85,7 @@ def main():
     path.write_text(json.dumps(record, indent=2) + "\n")
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
         print(f'DM-HDFS-HA — {record["outcome"]} ({record["mode"]})\n', file=summary)
-        for field in ("observation", "restoration", "cleanup", "reconciliation"):
+        for field in ("step_outcome", "observation", "restoration", "cleanup", "reconciliation"):
             print(f'- {field} — {record[field]}', file=summary)
     if os.environ["STEP_OUTCOME"] == "success" and record["outcome"] != "passed":
         raise SystemExit("Missing or inconsistent HDFS HA observation evidence")

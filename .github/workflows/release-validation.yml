@@ -97,6 +97,8 @@ jobs:
                      GITHUB_SERVER_URL="https://example.invalid", GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1")
           for restoration, outcome in (("success", "passed"), ("failure", "failed")):
               record = gate_record(dict(env, RESTORATION=restoration), revision)
+              if record.get("step_outcome") != env["STEP_OUTCOME"]:
+                  raise SystemExit("The selected revision cannot record the original HA step outcome")
               if (record.get("mode"), record.get("restoration"), record.get("outcome")) != (
                       "dedicated-failover", restoration, outcome):
                   raise SystemExit("The selected revision cannot report dedicated HA restoration")

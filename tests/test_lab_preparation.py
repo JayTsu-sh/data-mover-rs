@@ -123,7 +123,17 @@ esac
             check("dedicated_ha_supported", False)
             report.write_text("""def gate_record(env, revision):
     status = env["RESTORATION"]
-    return dict(mode="dedicated-failover", restoration=status, outcome="passed" if status == "success" else "failed")
+    return dict(mode="dedicated-failover", restoration=status, step_outcome=env["STEP_OUTCOME"],
+                outcome="passed" if status == "success" else "failed")
+""")
+            check("dedicated_ha_supported", False)
+            current = (ROOT / "tests/hdfs_ha_evidence.py").read_text()
+            report.write_text(current + """
+build = gate_record
+def gate_record(env, revision):
+    record = build(env, revision)
+    record.pop("step_outcome")
+    return record
 """)
             check("dedicated_ha_supported", False)
             shutil.copy(ROOT / "tests/hdfs_ha_evidence.py", report)

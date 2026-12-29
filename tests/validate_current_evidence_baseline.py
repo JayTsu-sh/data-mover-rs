@@ -9,6 +9,8 @@ from urllib.parse import urlparse
 
 import yaml
 
+from hdfs_ha_evidence import has_verified_switch
+
 
 PROFILES = {"local", "nfs3", "nfs40", "nfs41", "cifs_fas2750", "s3_standard", "s3_dxn", "hdfs"}
 STATUSES = {"passed", "failed", "missing"}
@@ -115,6 +117,8 @@ def validate_record(record: dict, profile_name: str, index: int, captured_at: da
         non_empty_string(record["run_id"], f"{context}.run_id")
         if record["gate_id"] == "DM-HDFS-HA":
             _validate_ha_attempt(record, context)
+            if record["outcome"] == "passed" and not has_verified_switch(record):
+                invalid(f"{context}: incomplete or inconsistent HA switch evidence")
     else:
         if timestamp(record["recorded_at"], f"{context}.recorded_at") > captured_at:
             invalid(f"{context}.recorded_at exceeds ledger captured_at")
