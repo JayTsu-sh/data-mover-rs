@@ -17,6 +17,14 @@ uses its own export result, and the standard S3 contract needs only the source
 bucket. NFSv4.0 and DXN use their own fixtures and run even after preparation
 fails. Cleanup still covers partial runs.
 
+Release validation can select a candidate different from the workflow revision.
+Before the DXN contract, Release checks that the candidate explicitly handles
+`--cleanup-only` without invoking the runner. In dedicated mode, a separate
+check verifies the controller's recovery option and report fields, then calls
+the candidate's report builder in memory with successful and failed restoration
+results. An incompatible candidate fails the affected check before the contract
+or switch starts. Independent tests and cleanup retain their own prerequisites.
+
 Management traffic uses `10.131.9.0/20`. Test data uses `10.10.1.0/24`.
 Credentials are provisioned on the self-hosted runner and must not be committed.
 

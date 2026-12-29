@@ -1,6 +1,7 @@
 """Exercise partial preparation without accessing lab hosts or buckets."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -80,6 +81,52 @@ esac
                     expected = {key: "failure" if key in failed else "success" for key in keys}
                     self.assertEqual(dict(line.split("=") for line in output.read_text().splitlines()), expected)
 
+    def test_release_checks_candidate_interfaces_before_running_contracts(self):
+        workflow = ROOT / ".github/workflows/release-validation.yml"
+        steps = yaml.safe_load(workflow.read_text())["jobs"]["release"]["steps"]
+        by_id = {step["id"]: step for step in steps if "id" in step}
+        for guard, action in (("dxn_supported", "dxn_contract"), ("dedicated_ha_supported", "dedicated_ha")):
+            self.assertLess(steps.index(by_id[guard]), steps.index(by_id[action]))
+            self.assertIn(f"steps.{guard}.outcome == 'success'", by_id[action]["if"])
+            self.assertIn("!cancelled()", by_id[guard]["if"])
+        self.assertIn("env.LAB_HDFS_MODE == 'dedicated'", by_id["dedicated_ha_supported"]["if"])
+        self.assertNotIn("dedicated_ha_supported", by_id["dxn_contract"]["if"])
+        self.assertNotIn("dxn_supported", by_id["dedicated_ha"]["if"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            lab = root / "tests/lab"
+            lab.mkdir(parents=True)
+            dxn = lab / "run-dxn-s3-contract.sh"
+            controller = lab / "run-hdfs-ha-e2e.sh"
+            report = root / "tests/hdfs_ha_evidence.py"
+            for path in (dxn, controller, report, lab / "with-hdfs-lab.sh", lab / "hdfs-dedicated-ha.sh",
+                         root / "tests/hdfs_upstream_contract.py", root / "Cargo.lock"):
+                shutil.copy(ROOT / path.relative_to(root), path)
+
+            def check(name, supported):
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", by_id[name]["run"]], cwd=root,
+                                        env=dict(PATH=os.environ["PATH"], PYTHONDONTWRITEBYTECODE="1"),
+                                        text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode == 0, supported, result)
+                self.assertFalse((root / "executed").exists())
+
+            check("lab_supported", True)
+            check("dxn_supported", True)
+            check("dedicated_ha_supported", True)
+            # Older runners ignore extra arguments. Never probe them with a run ID.
+            dxn.write_text("#!/bin/bash\ntouch executed\n# --cleanup-only is unsupported\n")
+            check("dxn_supported", False)
+            check("dedicated_ha_supported", True)
+            report.unlink()
+            check("dedicated_ha_supported", False)
+            report.write_text("def gate_record(env, revision): return {'mode': 'shared-maintenance'}\n")
+            check("dedicated_ha_supported", False)
+            shutil.copy(ROOT / "tests/hdfs_ha_evidence.py", report)
+            controller.write_text(controller.read_text().replace("restoration=%s", "old_field=%s"))
+            check("dedicated_ha_supported", False)
+            shutil.copy(ROOT / "tests/lab/run-dxn-s3-contract.sh", dxn)
+            check("dxn_supported", True)
+
     def test_standalone_contracts_consume_only_their_own_preparation(self):
         for workflow, job in (("nightly", "storage-contracts"), ("release-validation", "release")):
             with self.subTest(workflow=workflow):
@@ -92,10 +139,12 @@ esac
                 self.assertIn("steps.lab_ready.outcome == 'success'",
                               conditions["Storage matrix E2E (protocol defaults)"])
                 base = "steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success'"
+                dxn = base
                 if job == "release":
                     base += " && steps.lab_supported.outcome == 'success'"
+                    dxn += " && steps.dxn_supported.outcome == 'success'"
                 independent = "${{ !cancelled() && " + base + " }}"
-                self.assertEqual(conditions["DM-DXN-CONTRACT"], independent)
+                self.assertEqual(conditions["DM-DXN-CONTRACT"], "${{ !cancelled() && " + dxn + " }}")
                 self.assertEqual(conditions["Cleanup"], "always() && " + base)
                 self.assertIn("steps.lab_prepare.outcome == 'success'",
                               conditions["Storage matrix E2E (protocol defaults)"])

@@ -132,11 +132,12 @@ if sys.argv[1] == 'delete-prefix':
                 path = ROOT / f".github/workflows/{workflow}.yml"
                 steps = yaml.safe_load(path.read_text())["jobs"][job]["steps"]
                 contract = next(s for s in steps if s.get("name") == "DM-DXN-CONTRACT")
-                cleanup = next(s for s in steps if "--cleanup-only" in s.get("run", "") and
-                               "run-dxn-s3-contract.sh" in s["run"])
+                cleanup = next(s for s in steps if s.get("name") == "Reconcile DXN contract fixtures")
+                self.assertIn('run-dxn-s3-contract.sh "$RUN_ID" --cleanup-only', cleanup["run"])
                 self.assertLess(steps.index(contract), steps.index(cleanup))
                 self.assertEqual(cleanup["env"], contract["env"])
-                self.assertEqual(cleanup["if"], f"always() && steps.{contract['id']}.outcome != 'skipped'")
+                support = "steps.dxn_supported.outcome == 'success' && " if job == "release" else ""
+                self.assertEqual(cleanup["if"], f"always() && {support}steps.{contract['id']}.outcome != 'skipped'")
                 command = cleanup["run"].replace("/tmp/terrasync-lab-tests.lock", '"$HOME/lab.lock"')
                 for fail in ("http://dxn", ""):
                     calls = self.home / "calls"
