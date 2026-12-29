@@ -211,6 +211,7 @@ hdfs_run_root() {
   PYTHONPATH="$(dirname "${BASH_SOURCE[0]}")/.." \
     python3 - "$LAB_HDFS_LOCATION" "$LAB_HDFS_ADMIN_USER" "$run_id" "$LAB_HDFS_CONFIG_DIR" \
     "${LAB_HDFS_BASE_PATH:-}" <<'PY'
+import os
 import sys
 import urllib.parse
 
@@ -228,7 +229,10 @@ if parsed.port is None:
     # A configured HA nameservice has no port. Preserve it so the client uses
     # its failover addresses and the cluster's Kerberos service principal.
     from hdfs_lab_config import client_settings
-    settings = client_settings(config_dir) if config_dir else {}
+    # Dedicated storage has its own preflight. Its launcher also constructs
+    # this root for fixed-IP recovery when the client configuration is broken.
+    dedicated = os.environ.get("LAB_HDFS_MODE") == "dedicated"
+    settings = client_settings(config_dir, topology_only=dedicated) if config_dir else {}
     nameservices = {name.strip() for name in settings.get("dfs.nameservices", "").split(",")}
     if parsed.hostname not in nameservices:
         raise SystemExit("port-free HDFS URL must name a configured HA nameservice")

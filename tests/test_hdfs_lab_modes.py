@@ -262,6 +262,42 @@ socket.getaddrinfo = resolve
                 self.launch("tests/lab/cleanup-run.sh", self.run_id, "--hdfs-only", success=valid, **env)
                 self.assertEqual((self.home / "deleted").exists(), valid)
 
+    def test_reverse_dns_rewrite_blocks_storage_and_switch_but_not_vm_recovery(self):
+        prop = ("<property><name>dfs.client.failover.resolve-needed.hdfs-ha</name>"
+                "<value>TrUe</value></property>")
+        env = dict(self.env, LAB_HDFS_LOCATION="hdfs://ci@hdfs-ha/")
+        for name in ("core", "hdfs", "yarn", "mapred"):
+            path = self.home / f"{name}-site.xml"
+            original = path.read_text() if path.exists() else "<configuration></configuration>"
+            (self.home / "deleted").unlink(missing_ok=True)
+            xml = original.replace("<configuration/>", "<configuration></configuration>")
+            path.write_text(xml.replace("</configuration>", prop + "</configuration>"))
+            with self.subTest(name=name):
+                result = subprocess.run(["tests/lab/cleanup-run.sh", self.run_id, "--hdfs-only"],
+                                        cwd=ROOT, env=env, capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0, result)
+                self.assertIn("resolve-needed", result.stderr)
+                self.assertFalse((self.home / "deleted").exists())
+            path.write_text(original)
+        (self.home / "yarn-site.xml").write_text(f"<configuration>{prop}</configuration>")
+        (self.home / "core-site.xml").write_text(
+            "<configuration><property><name>dfs.replication</name><value>3</value></property></configuration>")
+        for script in (HA, "tests/lab/run-hdfs-memory-e2e.sh"):
+            self.launch(script, self.run_id, success=False)
+            self.assertFalse((self.home / "stopped").exists())
+            self.assertFalse((self.home / "deleted").exists())
+        # Client-only conflicts still block storage but must not strand a stopped VM.
+        (self.home / "core-site.xml").write_text(
+            f'<configuration>{prop}{prop.replace("TrUe", "false")}</configuration>')
+        self.launch("tests/lab/cleanup-run.sh", self.run_id, "--hdfs-only", success=False)
+        self.assertFalse((self.home / "deleted").exists())
+        self.receipt.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.receipt.write_text("nn1\n")
+        self.active.write_text("nn2")
+        self.launch(HA, self.run_id, "--restore-only", NN1="", NN2="")
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(self.active.read_text().strip(), "nn1")
+
     def test_dns_drift_after_stop_allows_vm_recovery_but_not_storage_cleanup(self):
         site = self.home / "hdfs-site.xml"
         site.write_text(site.read_text().replace("10.131.9.30", "hdfs-namenode"))

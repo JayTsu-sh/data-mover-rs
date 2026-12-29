@@ -76,7 +76,7 @@ def validate_ha_config(env, location, directory, *, restore_only=False, switchin
     # LAB_HDFS_CONFIG_DIR. Only direct RPC URLs can safely use a separate directory.
     if location.hostname == "hdfs-ha" and not directory.samefile(env["LAB_HDFS_CONFIG_DIR"]):
         raise ValueError("logical HDFS endpoint requires the validated HA config directory")
-    props = client_settings(directory)
+    props = client_settings(directory, topology_only=restore_only)
     if props.get("dfs.nameservices") != "hdfs-ha":
         raise ValueError("expected isolated hdfs-ha nameservice")
     endpoints = ha_rpc_endpoints(props, "hdfs-ha")

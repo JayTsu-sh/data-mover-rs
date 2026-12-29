@@ -136,6 +136,41 @@ class HdfsMemoryBudgetTests(_TraceFixture):
                     site.write_text(invalid)
                     check_cluster(read, target, client_settings(directory))
 
+    def test_capacity_uses_effective_ha_resolver_settings(self):
+        from hdfs_lab_config import client_settings, ha_rpc_endpoints
+
+        needed = "dfs.client.failover.resolve-needed.hdfs-ha"
+        fqdn = "dfs.client.failover.resolver.useFQDN.hdfs-ha"
+        topology = [("dfs.ha.namenodes.hdfs-ha", "nn1"),
+                    ("dfs.namenode.rpc-address.hdfs-ha.nn1", "10.131.9.30:9000")]
+
+        def write(site, pairs):
+            props = "".join(f"<property><name>{k}</name><value>{v}</value></property>" for k, v in pairs)
+            Path(directory, site + "-site.xml").write_text(f'<configuration xmlns="urn:h">{props}</configuration>')
+
+        with tempfile.TemporaryDirectory() as directory:
+            write("core", topology + [("dfs.replication", "3")])
+            write("yarn", [(needed, "true")])
+            for native, explicit, allowed in (
+                ([], [], False),
+                ([(needed, "<!-- ignored -->false")], [], False),
+                ([(needed, "false"), (needed, "TRUE")], [], False),
+                ([(needed, "true"), (needed, "false")], [], True),
+                ([(fqdn, "false")], [], True),
+                ([(fqdn, "false")], [(fqdn, " TRUE ")], False),
+                ([(needed, "true")], [(needed, " false ")], True),
+                ([(needed, "false")], [(needed + "-other", "true")], True),
+            ):
+                with self.subTest(native=native, explicit=explicit):
+                    write("mapred", native)
+                    write("hdfs", explicit)
+                    settings = client_settings(directory)
+                    if allowed:
+                        self.assertEqual(ha_rpc_endpoints(settings, "hdfs-ha"), {"nn1": ("10.131.9.30", 9000)})
+                    else:
+                        with self.assertRaisesRegex(ValueError, "resolve-needed"):
+                            ha_rpc_endpoints(settings, "hdfs-ha")
+
     def test_https_capacity_skips_only_unresolvable_rpc_candidates(self):
         import socket
         from unittest.mock import patch

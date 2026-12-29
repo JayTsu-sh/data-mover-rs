@@ -6,15 +6,21 @@ from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
 
+RESOLVE_NEEDED = "dfs.client.failover.resolve-needed."
+USE_FQDN = "dfs.client.failover.resolver.useFQDN."
+
+
 def addresses(host):
     return {record[4][0] for record in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)}
 
 
-def client_settings(directory):
+def client_settings(directory, *, topology_only=False):
     # Match HdfsConfig::settings file order and whitespace normalization.
     # A later file may override an earlier file, but ambiguous definitions
     # within one file must not select a different cluster at cleanup time.
-    settings = {}
+    # Fixed-IP VM recovery and run-root construction need only the topology.
+    # Client-only settings must not prevent restarting a stopped NameNode.
+    settings = {} if topology_only else _native_defaults(directory)
     for filename in ("core-site.xml", "hdfs-site.xml"):
         path = Path(directory) / filename
         if not path.exists():
@@ -23,40 +29,54 @@ def client_settings(directory):
         # quick-xml deserializes each element by its local name.
         for prop in ElementTree.parse(path).findall("{*}property"):
             name = prop.findtext("{*}name", "").strip()
-            if name not in ("dfs.nameservices", "dfs.replication") and not name.startswith(
+            topology = name == "dfs.nameservices" or name.startswith(
                 ("dfs.ha.namenodes.", "dfs.namenode.rpc-address.")
-            ):
+            )
+            client = name == "dfs.replication" or name.startswith((RESOLVE_NEEDED, USE_FQDN))
+            if not topology and (topology_only or not client):
                 continue
             value = prop.findtext("{*}value", "").strip()
             if name in current and current[name] != value:
                 raise ValueError(f"conflicting {name} in {filename}")
             current[name] = value
         settings.update(current)
-    # ClientBuilder loads the native site files first, then reapplies the
-    # core/hdfs map above. Only an absent replica count can come from YARN
-    # or MapReduce. HA membership must still be explicit in core/hdfs.
-    if "dfs.replication" not in settings:
-        for filename in ("yarn-site.xml", "mapred-site.xml"):
-            path = Path(directory) / filename
-            if not path.exists():
+    return settings
+
+
+def _native_defaults(directory):
+    # ClientBuilder loads native defaults first, then applies core/hdfs
+    # overrides independently for each key. Topology must still be explicit.
+    settings = {}
+    for filename in ("yarn-site.xml", "mapred-site.xml"):
+        path = Path(directory) / filename
+        if not path.exists():
+            continue
+        # roxmltree reads only the first text child, preserving whitespace
+        # for booleans. Only replication() trims ASCII whitespace.
+        parser = ElementTree.XMLParser(target=ElementTree.TreeBuilder(
+            insert_comments=True, insert_pis=True,
+        ))
+        root = ElementTree.parse(path, parser=parser).getroot()
+        if root.tag.split("}")[-1] != "configuration":
+            continue
+        for prop in root.findall("{*}property"):
+            name = prop.findtext("{*}name", "")
+            value = prop.findtext("{*}value")
+            if not value:
                 continue
-            # hadoop-native uses roxmltree's first text child. Preserve the
-            # boundaries that ElementTree would otherwise merge across.
-            parser = ElementTree.XMLParser(target=ElementTree.TreeBuilder(
-                insert_comments=True, insert_pis=True,
-            ))
-            root = ElementTree.parse(path, parser=parser).getroot()
-            if root.tag.split("}")[-1] != "configuration":
-                continue
-            for prop in root.findall("{*}property"):
-                # hadoop-native looks up the exact key and skips empty text.
-                value = prop.findtext("{*}value")
-                if prop.findtext("{*}name") == "dfs.replication" and value:
-                    settings["dfs.replication"] = value.strip(" \t\n\r\f")
+            if name == "dfs.replication":
+                settings[name] = value.strip(" \t\n\r\f")
+            elif name.startswith((RESOLVE_NEEDED, USE_FQDN)):
+                settings[name] = value
     return settings
 
 
 def ha_rpc_endpoints(settings, service):
+    # With both flags enabled hdfs-native replaces each IP with its PTR name.
+    # Checking the original address cannot establish where that name connects.
+    if (settings.get(RESOLVE_NEEDED + service, "false").lower() == "true"
+            and settings.get(USE_FQDN + service, "true").lower() == "true"):
+        raise ValueError(f"cannot verify HA RPC targets with {RESOLVE_NEEDED}{service} and useFQDN enabled")
     # hdfs-native uses each comma-separated ID verbatim in the RPC property key.
     nodes = settings.get(f"dfs.ha.namenodes.{service}", "").split(",")
     if len(set(nodes)) != len(nodes) or any(not node or node.strip() != node for node in nodes):

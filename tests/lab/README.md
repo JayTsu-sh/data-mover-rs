@@ -377,6 +377,11 @@ names and values. Use `nn1,nn2` without spaces between IDs.
 Repeated IDs and conflicting definitions of the same lab setting within one file
 stop the run before any fixture or service changes.
 The runner checks each RPC short name or FQDN against the corresponding VM address.
+The storage and HTTPS capacity checks reject HA settings that replace these
+addresses with reverse DNS names (`dfs.client.failover.resolve-needed.hdfs-ha=true`
+and `dfs.client.failover.resolver.useFQDN.hdfs-ha` true or absent). Explicit
+core/hdfs settings override YARN and MapReduce defaults per key. IP-only
+resolution remains supported. Fixed-IP VM recovery does not open an HDFS client.
 A name resolving to any other address blocks the run, even when the other member
 is correct. Health checks, storage entry and cleanup each require at least
 one member to pass both RPC and canonical Kerberos name checks. The other
