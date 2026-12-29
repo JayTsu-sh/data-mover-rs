@@ -487,11 +487,14 @@ DXN's HTTPS endpoint presents a self-signed certificate: trust its CA through
 
 #### Known DXN limitations
 
-- Multipart rename uses S3 `UploadPartCopy`. DXN returns `InvalidArgument`
-  when the source object key contains characters such as spaces, `%`, `?`,
-  `#`, or non-ASCII text. Small-object rename through `CopyObject` is not
-  affected. Data-mover currently reports the operation error and preserves
-  the source object; it does not fall back to client-side streaming.
+- The current DXN lab contract verifies multipart rename of a 20 MiB regular
+  object with spaces, `%`, `?`, `#`, and Chinese text in both keys. It checks
+  the destination data and confirms the source is gone. Earlier DXN runs
+  returned `InvalidArgument` for special characters in the `UploadPartCopy`
+  source key. On that error the source is retained and there is no streaming
+  fallback. Verify the operation against your endpoint before relying on it.
+  A directory-marker destination ending in `/` is rejected locally and leaves
+  the source intact.
 - DXN does not preserve the `x-amz-tagging` value supplied to
   `CreateMultipartUpload`. A multipart rename can therefore copy object data,
   content type, and user metadata while losing object tags. Callers that
@@ -505,8 +508,7 @@ service manifest after reconnect; callers resume from that latest durable
 prefix because already-issued inflight requests may settle after an earlier
 checkpoint observation.
 
-These limitations have been reproduced against the current DXN lab endpoint.
-They do not change standard S3 or StorageGRID behavior.
+These observations apply to DXN. Standard S3 and StorageGRID behavior is unchanged.
 
 ### Integrity-check inputs
 
