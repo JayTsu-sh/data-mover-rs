@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 RUN = "nightly-test-215"
 
@@ -59,6 +61,8 @@ import os, sys, shutil
 from pathlib import Path
 assert os.environ['LAB_S3_ACCESS_KEY'] and os.environ['LAB_S3_SECRET_KEY']
 endpoint = sys.argv[sys.argv.index('--endpoint') + 1]
+if os.getenv('LAB_DXN_S3_BUCKET'):
+    assert sys.argv[sys.argv.index('--bucket') + 1] == os.environ['LAB_DXN_S3_BUCKET']
 prefix = sys.argv[sys.argv.index('--prefix') + 1]
 keys = [sys.argv[i + 1] for i, arg in enumerate(sys.argv) if arg == '--upload-key']
 expected = []
@@ -113,6 +117,40 @@ if sys.argv[1] == 'delete-prefix':
         report = json.loads((self.home / "dxn-s3-evidence.json").read_text())
         self.assertEqual(report["outcome"], "failed")
 
+    def test_workflows_retry_dxn_cleanup_without_rerunning_tests_or_rewriting_evidence(self):
+        env = dict(self.env, RUN_ID=RUN, LAB_DXN_S3_ACCESS_KEY="id", LAB_DXN_S3_SECRET_KEY="secret",
+                   LAB_DXN_S3_ENDPOINT="http://dxn", LAB_DXN_S3_BUCKET="custom-bucket")
+        result = self.run_lab("run-dxn-s3-contract.sh", FAIL_DELETE="http://dxn", **env)
+        self.assertNotEqual(result.returncode, 0)
+        evidence = self.home / "dxn-s3-evidence.json"
+        original = evidence.read_bytes()
+        self.assertEqual(json.loads(original)["outcome"], "failed")
+        self.assertTrue(list((self.home / "objects").rglob("published.bin")))
+        (self.home / "tests/run_cargo_test.py").write_text("raise SystemExit(42)")
+        for workflow, job in (("nightly", "storage-contracts"), ("release-validation", "release")):
+            with self.subTest(workflow=workflow):
+                path = ROOT / f".github/workflows/{workflow}.yml"
+                steps = yaml.safe_load(path.read_text())["jobs"][job]["steps"]
+                contract = next(s for s in steps if s.get("name") == "DM-DXN-CONTRACT")
+                cleanup = next(s for s in steps if "--cleanup-only" in s.get("run", "") and
+                               "run-dxn-s3-contract.sh" in s["run"])
+                self.assertLess(steps.index(contract), steps.index(cleanup))
+                self.assertEqual(cleanup["env"], contract["env"])
+                self.assertEqual(cleanup["if"], f"always() && steps.{contract['id']}.outcome != 'skipped'")
+                command = cleanup["run"].replace("/tmp/terrasync-lab-tests.lock", '"$HOME/lab.lock"')
+                for fail in ("http://dxn", ""):
+                    calls = self.home / "calls"
+                    calls.write_text("")
+                    result = subprocess.run(["bash", "-ec", command], cwd=self.home, timeout=5,
+                                            env=dict(env, FAIL_DELETE=fail), capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, not fail, result)
+                    self.assertEqual(calls.read_text().splitlines(), [
+                        f"http://dxn {op} ci/{RUN}/dxn-s3-architecture/"
+                        for op in ("abort-multipart-prefix", "delete-prefix")
+                    ])
+                    self.assertEqual(evidence.read_bytes(), original)
+                self.assertFalse(list((self.home / "objects").rglob("published.bin")))
+
     def test_fresh_cleanup_loads_credentials_and_attempts_both_endpoints(self):
         for failed in ("", "source"):
             with self.subTest(failed=failed):
@@ -137,7 +175,7 @@ import os
 from pathlib import Path
 class client:
     def __init__(self, service, **kwargs):
-        self.source = kwargs['endpoint_url'] == 'http://source:9000'
+        self.source = kwargs['endpoint_url'] in ('http://source:9000', 'http://dxn:8184')
     def list_objects_v2(self, **kwargs):
         return {}
     def list_multipart_uploads(self, Prefix, **kwargs):
@@ -157,6 +195,17 @@ class client:
         result = self.run_lab("cleanup-run.sh", "--non-hdfs")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(upload.exists())
+
+        # Simulate an interrupted DXN rename with no EXIT trap or evidence file.
+        rename = self.home / f"ci/{RUN}/dxn-s3-architecture/objects/published.bin.rename limit destination %?# 中文.bin"
+        rename.parent.mkdir(parents=True)
+        rename.touch()
+        result = self.run_lab("run-dxn-s3-contract.sh", "--cleanup-only",
+                              LAB_DXN_S3_ENDPOINT="http://dxn:8184", LAB_DXN_S3_ACCESS_KEY="id",
+                              LAB_DXN_S3_SECRET_KEY="secret")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(rename.exists())
+        self.assertFalse((self.home / "dxn-s3-evidence.json").exists())
 
     def test_contract_only_needs_source_credentials(self):
         result = self.run_lab("run-s3-architecture-contract.sh", FAIL_MGMT="dest")

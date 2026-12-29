@@ -12,12 +12,16 @@ prefix=""
 evidence_path="${DXN_EVIDENCE_PATH:-dxn-s3-evidence.json}"
 started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
+cleanup_dxn_prefix() {
+  export LAB_S3_ACCESS_KEY="$LAB_DXN_S3_ACCESS_KEY" LAB_S3_SECRET_KEY="$LAB_DXN_S3_SECRET_KEY"
+  cleanup_s3_with_contract_uploads "$endpoint" "$bucket" "$prefix" "" --single-delete \
+    --upload-key "$s3_contract_key.rename limit destination %?# 中文.bin"
+}
+
 cleanup() {
   local status="$1"
   if [[ -n "$prefix" ]]; then
-    export LAB_S3_ACCESS_KEY="$LAB_DXN_S3_ACCESS_KEY" LAB_S3_SECRET_KEY="$LAB_DXN_S3_SECRET_KEY"
-    cleanup_s3_with_contract_uploads "$endpoint" "$bucket" "$prefix" "" --single-delete \
-      --upload-key "$LAB_DXN_S3_ARCHITECTURE_KEY.rename limit destination %?# 中文.bin" || status=1
+    cleanup_dxn_prefix || status=1
   fi
   RUN_ID="$run_id" STARTED_AT="$started_at" EVIDENCE_PATH="$evidence_path" \
     ENDPOINT="$endpoint" python3 - "$status" <<'PY'
@@ -46,7 +50,11 @@ with open(os.environ["EVIDENCE_PATH"], "w", encoding="utf-8") as handle:
 PY
   exit "$status"
 }
-trap 'cleanup $?' EXIT
+if (( $# > 1 )); then
+  [[ $# == 2 && "$2" == --cleanup-only ]] || { echo 'Unexpected DXN option' >&2; exit 2; }
+else
+  trap 'cleanup $?' EXIT
+fi
 
 [[ "$run_id" != "missing-run-id" ]] || {
   echo "run id required (nightly-* or release-*)" >&2
@@ -56,6 +64,11 @@ validate_run_id "$run_id"
 : "${LAB_DXN_S3_ACCESS_KEY:?LAB_DXN_S3_ACCESS_KEY is required}"
 : "${LAB_DXN_S3_SECRET_KEY:?LAB_DXN_S3_SECRET_KEY is required}"
 prefix="ci/$run_id/dxn-s3-architecture"
+if (( $# == 2 )); then
+  # A workflow retry must preserve the original contract evidence.
+  cleanup_dxn_prefix
+  exit 0
+fi
 # Native copy appends /copy-target to the storage root. Keep both roots inside the run.
 export LAB_DXN_S3_ARCHITECTURE_URL="s3://${LAB_DXN_S3_ACCESS_KEY}:${LAB_DXN_S3_SECRET_KEY}@${bucket}.${endpoint#http://}/$prefix?compat=dxn"
 export LAB_DXN_S3_ARCHITECTURE_KEY="$s3_contract_key"

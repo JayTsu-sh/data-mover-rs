@@ -87,11 +87,18 @@ jobs:
         if: ${{ !cancelled() && steps.lab_prepare.outputs.s3_source == 'success' }}
         run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-s3-architecture-contract.sh "$RUN_ID"
       - name: DM-DXN-CONTRACT
+        id: dxn_contract
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' }}
         env:
           LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_S3_ACCESS_KEY }}
           LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_S3_SECRET_KEY }}
         run: flock --wait 10800 /tmp/terrasync-lab-tests.lock tests/lab/run-dxn-s3-contract.sh "$RUN_ID"
+      - name: Reconcile DXN contract fixtures
+        if: always() && steps.dxn_contract.outcome != 'skipped'
+        env:
+          LAB_DXN_S3_ACCESS_KEY: ${{ secrets.LAB_DXN_S3_ACCESS_KEY }}
+          LAB_DXN_S3_SECRET_KEY: ${{ secrets.LAB_DXN_S3_SECRET_KEY }}
+        run: flock --wait 60 /tmp/terrasync-lab-tests.lock tests/lab/run-dxn-s3-contract.sh "$RUN_ID" --cleanup-only
       - uses: actions/upload-artifact@v6
         if: always()
         with:
