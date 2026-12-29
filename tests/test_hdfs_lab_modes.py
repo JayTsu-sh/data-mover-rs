@@ -129,6 +129,22 @@ class LabModes(unittest.TestCase):
                                      LAB_HDFS_ADMIN_USER="ci@HDFS.LOCAL"),
                          "hdfs://ci%40HDFS.LOCAL@hdfs-ha/tmp/data-mover-release/release-42/hdfs/ha")
 
+    def test_invalid_recovery_arguments_never_start_observation_or_cleanup(self):
+        self.script("cargo", 'touch "$HOME/cargo-called"; exit 99')
+        for args in (("--restore_only",), ("--help",), ("",), ("--restore-only", "extra")):
+            with self.subTest(args=args):
+                self.launch(HA, self.run_id, *args, success=False)
+                self.assertFalse((self.home / "cargo-called").exists())
+                self.assertFalse(self.receipt.parent.exists())
+        env = dict(self.env, LAB_HDFS_MODE="shared", LAB_HDFS_LOCATION="hdfs://ci@hdfscluster/",
+                   LAB_HDFS_BASE_PATH="/tmp/terrasync-nightly/terrasync-lab-ci")
+        site = self.home / "hdfs-site.xml"
+        site.write_text(site.read_text().replace("hdfs-ha", "hdfscluster"))
+        result = subprocess.run([HA, self.run_id, "--restore-only"], cwd=ROOT, env=env,
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 2, result)
+        self.assertFalse((self.home / "cargo-called").exists())
+
     def test_reject_mixed_or_unapproved_targets(self):
         for key, value in dict(LAB_HDFS_MODE="other", LAB_HDFS_BASE_PATH="/shared",
                                LAB_HDFS_ALLOW_FAILOVER="false", LAB_HDFS_HA_NAMENODE2_VMID="301",

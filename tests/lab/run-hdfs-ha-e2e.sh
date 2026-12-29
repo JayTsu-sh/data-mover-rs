@@ -5,6 +5,10 @@ source "$(dirname "$0")/common.sh"
 run_id="${1:?run id required}"
 validate_run_id "$run_id"
 mode="${LAB_HDFS_MODE:-shared}"
+if [[ $# != 1 && ! ( $# == 2 && "$mode" == dedicated && "$2" == --restore-only ) ]]; then
+  echo 'Expected a run ID alone or a dedicated run ID followed by --restore-only' >&2
+  exit 2
+fi
 case "$mode" in
   shared)
     [[ -n "${LAB_HDFS_BASE_PATH:-}" && -z "${LAB_HDFS_CLIENT_FAULT_SOCKET:-}" ]] || exit 2
@@ -17,7 +21,7 @@ case "$mode" in
     mkdir -p -m 700 "$state_dir"
     [[ ! -L "$state_dir" && -O "$state_dir" && "$(stat -c %a "$state_dir")" == 700 ]] || exit 2
     restore_file="$state_dir/$run_id"
-    if [[ "${2:-}" == --restore-only ]]; then
+    if (( $# == 2 )); then
       ha_restore
       exit 0
     fi
