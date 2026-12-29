@@ -55,6 +55,34 @@ def test_cluster_recovery_is_followed_by_a_real_write_probe() -> None:
     assert RUNNER.count("wait_for_hdfs_write") >= 3
 
 
+def test_write_recovery_limits_the_last_attempt_and_rejects_late_success():
+    start = RUNNER.index("wait_for_hdfs_write() {")
+    script = RUNNER[start:RUNNER.index("\n}", start) + 2] + r"""
+set -eu
+local_root=$1 artifact=$1/artifact mutation_binary=unused hdfs_storage=unused
+# Disable the automatic Bash clock so elapsed time is deterministic.
+unset SECONDS
+SECONDS=0
+sleep() { echo sleep; ((SECONDS+=$1)); }
+redact_log() { cat "$1"; }
+timeout() {
+  echo "$SECONDS $2" >&3
+  if (( SECONDS == 0 )); then SECONDS=43; return 1; fi
+  SECONDS=$FINISH
+  return "$STATUS"
+}
+wait_for_hdfs_write 3>&1
+"""
+    with tempfile.TemporaryDirectory() as root:
+        for finish, status, expected in ((44, 0, 0), (45, 0, 1), (48, 0, 1), (45, 1, 1)):
+            result = subprocess.run(
+                ["bash", "-c", script, "_", root], env=dict(os.environ, FINISH=str(finish), STATUS=str(status)),
+                capture_output=True, text=True, timeout=3,
+            )
+            assert result.returncode == expected, result
+            assert result.stdout.splitlines() == ["0 5s", "sleep", "44 1s"], result
+
+
 def test_killed_append_explicitly_recovers_its_lease_before_exact_content_validation() -> None:
     killed = RUNNER.index("kill_mutation_at_checkpoint append append-killed.bin")
     recover = RUNNER.index("recover_killed_append append-killed.bin", killed)

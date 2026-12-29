@@ -175,18 +175,20 @@ verify_failure() {
 }
 
 wait_for_hdfs_write() {
-  local attempt=0 readiness_path deadline=$((SECONDS + 45))
+  local attempt=0 readiness_path remaining budget deadline=$((SECONDS + 45))
   local log_file="$local_root/write-recovery.log"
-  while (( SECONDS < deadline )); do
+  while (( (remaining = deadline - SECONDS) > 0 )); do
+    budget=$((remaining < 5 ? remaining : 5))
     ((attempt+=1))
     # An outage can leave the previous probe path waiting for lease recovery.
     # Use a fresh path so this checks whether new writes work after recovery.
     readiness_path="readiness-${BASHPID}-${attempt}.bin"
-    if timeout --kill-after=1s 5s "$mutation_binary" --storage "$hdfs_storage" \
+    if timeout --kill-after=1s "${budget}s" "$mutation_binary" --storage "$hdfs_storage" \
       --path "$readiness_path" --phase seed >"$log_file" 2>&1; then
-      return 0
+      (( SECONDS < deadline )) && return 0
+      break
     fi
-    sleep 1
+    if (( SECONDS < deadline )); then sleep 1; fi
   done
   redact_log "$log_file" | tee -a "$artifact" >&2
   echo "HDFS data plane did not become writable" >&2
