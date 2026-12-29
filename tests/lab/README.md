@@ -1062,8 +1062,11 @@ it also needs permission to list and delete specific versions. It deletes versio
 The helper reads the next page before deleting a pagination marker. Unknown bucket
 status, malformed listings and truncated final checks fail cleanup.
 Any bucket or prefix echoed by the service must match the request on every page,
-including empty pages. A failed listing leaves cleanup failed while independent
-upload keys are still attempted. Both individual and bulk deletion require a
+including empty pages. The helper checks both bucket fields in the original XML
+because the SDK can omit unmodeled fields. It compares the decoded prefix
+with the request. A mixed-scope page cannot authorize any deletion or abort.
+Cleanup still tries independent upload keys and reports the failed listing.
+Both individual and bulk deletion require a
 final check for objects and unfinished uploads on each endpoint.
 In addition to listing the run prefix, both contract scripts query the exact
 keys of the publish, restart, native copy and applicable
@@ -1076,6 +1079,10 @@ After every DXN contract attempt, Nightly and Release independently run
 This retries deletion and aborts uploads for all four contract keys without
 rerunning the tests or changing the original evidence. A failed cleanup
 fails the job even if the other cleanup attempt succeeds.
+
+Run `python3 tests/test_s3_lab_cleanup.py` with the PyYAML, boto3 and botocore
+versions in `.github/workflows/ci.yml`. The response tests intercept HTTP
+transport locally and use the real SDK XML parser.
 
 `run-s3-architecture-contract.sh` is the `DM-S3-CONTRACT` gate for the
 ArchitectureReady roles. It exercises multipart staging, interruption and

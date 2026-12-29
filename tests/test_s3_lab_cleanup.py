@@ -269,20 +269,63 @@ class MultipartCleanupTests(unittest.TestCase):
         return s3
 
     def run_helper(self, command, s3, *, single=True):
-        helper = ROOT / "tests/lab/s3_helper.py"
         modules = {"boto3": Mock(), "botocore.config": Mock(), "botocore.exceptions": Mock()}
         modules["botocore.parsers"] = Mock(ResponseParserError=ParserError)
         modules["boto3"].client.return_value = s3
         modules["botocore.exceptions"].ClientError = ServiceError
         modules["botocore.exceptions"].BotoCoreError = OSError
+        with patch.dict(sys.modules, modules):
+            self.invoke(command, single)
+
+    def invoke(self, command, single):
+        helper = ROOT / "tests/lab/s3_helper.py"
         argv = [str(helper), command, "--endpoint", "local", "--bucket", "test",
                 "--prefix", self.prefix]
         if single:
             argv.extend(["--upload-key", self.key, "--single-delete"])
-        with patch.dict(sys.modules, modules), patch.object(sys, "argv", argv), patch.dict(
+        with patch.object(sys, "argv", argv), patch.dict(
             os.environ, LAB_S3_ACCESS_KEY="test-id", LAB_S3_SECRET_KEY="test-secret"
         ):
             runpy.run_path(str(helper), run_name="__main__")
+
+    def test_sdk_preserves_listing_scope_checks(self):
+        import boto3
+        from botocore.awsrequest import AWSResponse
+
+        # Intercept only transport so the SDK parses the original XML and
+        # drops fields outside each operation's model, as it does in the lab.
+        roots = {"ListObjectsV2": "ListBucketResult", "ListObjectVersions": "ListVersionsResult",
+                 "ListMultipartUploads": "ListMultipartUploadsResult"}
+
+        def respond(request, event_name, **kwargs):
+            operation = event_name.split(".")[-1]
+            if operation == "GetBucketVersioning":
+                status = "<Status>Enabled</Status>" if api == "ListObjectVersions" else ""
+                body = f"<VersioningConfiguration>{status}</VersioningConfiguration>"
+            else:
+                root = roots[operation]
+                scope = echo if operation == api else ""
+                body = f'<{root} xmlns="urn:s3">{scope}<IsTruncated>false</IsTruncated></{root}>'
+            raw = Mock()
+            raw.stream.return_value = [body.encode()]
+            return AWSResponse(request.url, 200, {}, raw)
+
+        for api in roots:
+            field = "Name" if api == "ListMultipartUploads" else "Bucket"
+            valid = f"<Name>test</Name><Bucket>test</Bucket><Prefix>{self.prefix}</Prefix>"
+            for echo in (valid, f"<{field}>other</{field}>", "<Bucket>test</Bucket><Name>other</Name>",
+                         "<Bucket>test</Bucket><Bucket>test</Bucket>", "<Prefix>x</Prefix><Prefix>y</Prefix>",
+                         "<Name>test<Part>other</Part></Name>", "<Prefix/>"):
+                with self.subTest(api=api, echo=echo):
+                    s3 = boto3.client("s3", region_name="us-east-1", endpoint_url="https://lab.invalid",
+                                      aws_access_key_id="test-id", aws_secret_access_key="test-secret")
+                    s3.meta.events.register("before-send.s3", respond)
+                    with patch.object(boto3, "client", return_value=s3):
+                        if echo == valid:
+                            self.invoke("delete-prefix", False)
+                        else:
+                            with self.assertRaisesRegex(SystemExit, "scope mismatch"):
+                                self.invoke("delete-prefix", False)
 
     def test_versioning_response_must_confirm_bucket_mode_before_mutation(self):
         for body in (b"", b"<html/>", b"<VersioningConfiguration><Status>other</Status></VersioningConfiguration>"):
@@ -566,17 +609,23 @@ class MultipartCleanupTests(unittest.TestCase):
                     self.run_helper("delete-prefix", s3, single=single)
                 s3.delete_object.assert_not_called()
                 s3.delete_objects.assert_not_called()
+                self.assertEqual(s3.list_objects_v2.call_count, 2)
+                self.assertEqual(s3.list_multipart_uploads.call_count, 2 if single else 1)
 
-    def test_unrelated_upload_is_never_aborted(self):
-        s3 = self.service()
-        s3.list_multipart_uploads.return_value = {
-            "IsTruncated": False, "Uploads": [{"Key": self.prefix + "owned", "UploadId": "owned"},
-                        {"Key": f"ci/{RUN}-other/keep", "UploadId": "other"}]
-        }
-        with self.assertRaisesRegex(SystemExit, "outside the requested scope"):
-            self.run_helper("abort-multipart-prefix", s3)
-        s3.abort_multipart_upload.assert_not_called()
-        s3.list_multipart_uploads.assert_called_once()
+    def test_reject_entire_mixed_upload_page_and_continue_independent_keys(self):
+        owned = {"Key": self.prefix + "owned", "UploadId": "owned"}
+        foreign = {"Key": f"ci/{RUN}-other/keep", "UploadId": "foreign"}
+        hidden = {"Key": self.prefix + self.key, "UploadId": "hidden"}
+        for items in ([owned, foreign], [foreign, owned], [foreign, foreign]):
+            with self.subTest(items=items):
+                s3 = self.service()
+                s3.list_multipart_uploads.side_effect = [
+                    dict(self.empty, Uploads=items), dict(self.empty, Uploads=[hidden]),
+                ]
+                with self.assertRaisesRegex(SystemExit, "outside the requested scope"):
+                    self.run_helper("abort-multipart-prefix", s3)
+                s3.abort_multipart_upload.assert_called_once_with(Bucket="test", **hidden)
+                self.assertEqual(s3.list_multipart_uploads.call_args.kwargs["Prefix"], hidden["Key"])
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ import os
 import xml.etree.ElementTree as ET
 from collections import Counter
 from contextlib import contextmanager
+from functools import partial
 
 import boto3
 from botocore.config import Config
@@ -31,7 +32,7 @@ class InvalidListing(Exception):
 SERVICE_ERRORS = (ClientError, BotoCoreError, OSError, ET.ParseError, ResponseParserError)
 
 
-def check_cleanup_response(model, http_response, **kwargs):
+def check_cleanup_response(model, http_response, *, bucket, **kwargs):
     # Botocore can return only ResponseMetadata for a 200 HTML/empty body,
     # and decodes unexpected boolean text as False. An absent versioning
     # Status is meaningful only inside a real VersioningConfiguration.
@@ -53,6 +54,20 @@ def check_cleanup_response(model, http_response, **kwargs):
         if len(statuses) > 1 or any(s.text not in ("Enabled", "Suspended") for s in statuses):
             raise InvalidListing
     else:
+        # Botocore drops fields outside the operation model (e.g. Name on
+        # MPU responses). Check every bucket echo before trusting the page.
+        # Prefix may be URL-encoded, so compare its SDK-decoded value in read_listing.
+        for field in ("Bucket", "Name", "Prefix"):
+            echoes = root.findall("{*}" + field)
+            if not echoes:
+                continue
+            if len(echoes) != 1 or len(echoes[0]):
+                raise InvalidListing("response scope mismatch")
+            if field == "Prefix":
+                if field not in kwargs["parsed"]:
+                    raise InvalidListing("response scope mismatch")
+            elif echoes[0].text != bucket:
+                raise InvalidListing("response scope mismatch")
         flags = root.findall("{*}IsTruncated")
         if len(flags) != 1 or flags[0].text not in ("true", "false"):
             raise InvalidListing
@@ -95,7 +110,7 @@ def checked_items(page, prefix, fields):
             if not isinstance(item, dict) or not isinstance(item.get("Key"), str):
                 raise InvalidListing
             if not item["Key"].startswith(prefix):
-                raise SystemExit("S3 listing returned a key outside the requested scope")
+                raise InvalidListing("key outside the requested scope")
             record = {"Key": item["Key"]}
             if field != "Contents":
                 identifier = "UploadId" if field == "Uploads" else "VersionId"
@@ -166,7 +181,7 @@ def verify_empty(page, prefix, fields, label, failures):
 
 
 def cleanup_prefix(s3, args):
-    s3.meta.events.register("after-call.s3", check_cleanup_response)
+    s3.meta.events.register("after-call.s3", partial(check_cleanup_response, bucket=args.bucket))
     failures = Counter()
     prefixes = [args.prefix, *(args.prefix + key for key in args.upload_key)]
     if args.command == "abort-multipart-prefix":

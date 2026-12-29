@@ -58,7 +58,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install Python contract dependencies
-        run: python3 -m pip install PyYAML==6.0.2
+        run: python3 -m pip install PyYAML==6.0.2 boto3==1.42.97 botocore==1.42.97
 
       - name: Cache cargo registry + target
         uses: actions/cache@v4
