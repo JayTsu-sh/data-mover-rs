@@ -398,7 +398,11 @@ flock /tmp/terrasync-lab-tests.lock tests/lab/with-hdfs-lab.sh \
 ```
 
 Keep the receipt in `~/.local/state/data-mover-hdfs-ha/` until recovery succeeds.
-Only dedicated mode accepts `--restore-only`. Unknown or extra arguments stop
+Only dedicated mode accepts `--restore-only`. This command uses the VM service
+keytab and can recover without the runner's client keytab. It still validates
+the run ID, HA configuration, VM identity and explicit failover permission.
+Ordinary storage access and fixture cleanup still need the client keytab.
+Unknown or extra arguments stop
 the controller before it creates fixtures or changes services.
 
 For each dedicated HA attempt, Nightly and Release upload `hdfs-ha-<run-id>`.

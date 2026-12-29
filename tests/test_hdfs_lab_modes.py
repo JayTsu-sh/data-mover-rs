@@ -620,6 +620,27 @@ socket.getaddrinfo = resolve
                 self.assertEqual(queries.read_text().splitlines(), ["1 1", "1 2"][:slow])
                 self.assertEqual(receipt.read_text(), "nn1\n")
 
+    def test_workflow_recovery_without_client_keytab_still_checks_identity_and_consent(self):
+        self.launch(HA, self.run_id, success=False, FAIL_START="1")
+        (self.home / "keytab").unlink()
+        self.script("cargo", 'touch "$HOME/storage-access"; exit 99')
+        for args, overrides in (
+            ((HA, self.run_id), {}),
+            ((HA, self.run_id, "--restore-only", "extra"), {}),
+            ((HA, self.run_id, "--restore-only"), {"RUN_ID": "nightly-other"}),
+            ((HA, self.run_id, "--restore-only"), {"LAB_HDFS_ALLOW_FAILOVER": "false"}),
+            ((HA, self.run_id, "--restore-only"), {"LAB_HDFS_HA_NAMENODE1_VMID": "304"}),
+            (("true", self.run_id, "--restore-only"), {}),
+        ):
+            with self.subTest(args=args, overrides=overrides):
+                self.launch(*args, success=False, **overrides)
+                self.assertTrue(self.receipt.exists())
+                self.assertEqual(self.active.read_text().strip(), "nn2")
+        self.launch(str(ROOT / HA), self.run_id, "--restore-only")
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(self.active.read_text().strip(), "nn1")
+        self.assertFalse((self.home / "storage-access").exists())
+
     def test_failed_restart_requires_retry(self):
         evidence = self.home / "output"
         self.launch(HA, self.run_id, success=False, FAIL_START="1", HDFS_HA_OUTPUT=str(evidence))

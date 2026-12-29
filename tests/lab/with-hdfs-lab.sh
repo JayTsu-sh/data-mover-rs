@@ -19,7 +19,12 @@ export LAB_HDFS_KEYTAB="${LAB_HDFS_KEYTAB:-/var/lib/data-mover-lab/terrasync-run
 export LAB_HDFS_HA_CONFIG_DIR="${LAB_HDFS_HA_CONFIG_DIR:-$LAB_HDFS_CONFIG_DIR}"
 source "$(dirname "$0")/common.sh"
 validate_run_id "${RUN_ID:?RUN_ID required}"
-require_hdfs_kerberos_credentials
+# Only this exact recovery invocation uses the service keytab on the VM.
+# Keep run, target, SSH identity and explicit failover checks in the controller.
+if [[ $# != 3 || ! "$1" -ef tests/lab/run-hdfs-ha-e2e.sh ||
+      "$2" != "$RUN_ID" || "$3" != --restore-only ]]; then
+  require_hdfs_kerberos_credentials
+fi
 export LAB_HDFS_PVE_HOST="${LAB_HDFS_PVE_HOST:-10.131.9.20}"
 export LAB_HDFS_SSH_USER="${LAB_HDFS_SSH_USER:-ubuntu}"
 export LAB_HDFS_HA_NAMENODE1_ID="${LAB_HDFS_HA_NAMENODE1_ID:-nn1}"
