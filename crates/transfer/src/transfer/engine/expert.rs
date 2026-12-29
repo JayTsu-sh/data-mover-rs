@@ -217,6 +217,7 @@ impl ExpertSourceSession {
         })
     }
 
+    /// Returns the complete offer to forward unchanged to the destination for this session.
     #[must_use]
     pub fn offer(&self) -> ExpertSourceOffer {
         self.offer.clone()
@@ -452,7 +453,9 @@ impl ExpertDestinationSession {
     /// is cleaned up and the stage starts from zero.
     ///
     /// # Errors
-    /// Returns a phase-attributed preflight or destination failure.
+    /// Returns a phase-attributed preflight, source or destination failure.
+    /// A mismatched offer fails in `Describe`. A stable source without a nonempty
+    /// version fails with source `Describe/Unsupported` when discovery is enabled.
     pub async fn prepare(request: ExpertDestinationRequest) -> Result<Self, TransferFailure> {
         Self::prepare_generated(request, None).await
     }
