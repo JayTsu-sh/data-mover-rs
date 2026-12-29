@@ -1,24 +1,41 @@
 use super::{CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterMode};
 
 impl FilterExpression {
-    /// v4 could lose a branch's pruning decision inside an include OR. In either
-    /// direction it also truncated pre-epoch date literals toward zero.
-    pub(crate) fn requires_v5(include: Option<&Self>, exclude: Option<&Self>) -> bool {
-        fn visit(node: &FilterASTNode, mode: FilterMode) -> bool {
+    /// Select the newest rule that can affect this pair of ordered expressions.
+    /// Before v6, an entry-only decision could skip a path or date subtree constraint.
+    pub(crate) fn selection_version(include: Option<&Self>, exclude: Option<&Self>) -> u8 {
+        fn visit(node: &FilterASTNode, mode: FilterMode, could_skip: bool) -> u8 {
             match node {
-                FilterASTNode::Or(..) if mode == FilterMode::Include => true,
-                FilterASTNode::Or(left, right) | FilterASTNode::And(left, right) => {
-                    visit(left, mode) || visit(right, mode)
+                FilterASTNode::And(left, right) => visit(left, mode, could_skip).max(visit(
+                    right,
+                    mode,
+                    could_skip || mode == FilterMode::Include,
+                )),
+                FilterASTNode::Or(left, right) if mode == FilterMode::Exclude => {
+                    visit(left, mode, could_skip).max(visit(right, mode, true))
                 }
+                // v5 already checked both sides of AND inside include OR branches.
+                FilterASTNode::Or(left, right) => {
+                    let branch = FilterMode::IncludeOrBranch;
+                    5.max(visit(left, branch, could_skip))
+                        .max(visit(right, branch, could_skip))
+                }
+                FilterASTNode::Condition(
+                    FilterCondition::Path { .. } | FilterCondition::DirDate { .. },
+                ) if could_skip => 6,
                 FilterASTNode::Condition(FilterCondition::DirDate {
                     operator: CompareOp::Eq | CompareOp::Ne,
                     epoch,
-                }) => *epoch < 0 && epoch % 86_400 != 0,
-                FilterASTNode::Condition(_) => false,
+                }) if *epoch < 0 && epoch % 86_400 != 0 => 5,
+                FilterASTNode::Condition(_) => 4,
             }
         }
-        include.is_some_and(|expr| visit(&expr.root, FilterMode::Include))
-            || exclude.is_some_and(|expr| visit(&expr.root, FilterMode::Exclude))
+        // An exclude that only hid the directory could bypass the whole include.
+        let included = include.map_or(2, |expr| {
+            visit(&expr.root, FilterMode::Include, exclude.is_some())
+        });
+        let excluded = exclude.map_or(2, |expr| visit(&expr.root, FilterMode::Exclude, false));
+        included.max(excluded)
     }
 }
 

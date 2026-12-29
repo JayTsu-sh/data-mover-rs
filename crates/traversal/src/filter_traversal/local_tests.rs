@@ -306,6 +306,96 @@ async fn date_branch_stays_rejected_below_a_skipped_directory_even_on_resume() -
 }
 
 #[tokio::test]
+async fn directory_pruning_keeps_outer_date_constraints_on_resume() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let now = now_secs();
+    let old = FileTime::from_unix_time(now - 30 * 86_400, 0);
+    for day in ["20240101", "20240501"] {
+        let dir = root.path().join(day);
+        std::fs::create_dir(&dir)?;
+        std::fs::write(dir.join("recent.txt"), b"recent")?;
+    }
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        for include in [
+            "(path == k or accessed < 7d) and dir_date <= 20240301",
+            "dir_date <= 20240301 and (path == k or accessed < 7d)",
+            "accessed < 7d and dir_date <= 20240301",
+        ] {
+            let make = || anchored_request(order, now, include);
+            let reset = || {
+                set_file_atime(root.path().join("20240101"), old)?;
+                set_file_atime(root.path().join("20240501"), old)
+            };
+            reset()?;
+            let full = scan(root.path(), make()).await?;
+            let totals = assert_completed(&full);
+            assert_eq!(full.paths, ["20240101/recent.txt"], "{order:?}: {include}");
+            assert_eq!((totals.listed, totals.pruned_dirs), (3, 1));
+            assert!(full.saved.iter().any(|(seen, _)| seen.is_empty()));
+            for (mut delivered, checkpoint) in full.saved {
+                reset()?;
+                let resumed = scan(root.path(), make().resume_from(checkpoint)).await?;
+                assert_completed(&resumed);
+                // Unordered may replay entries from an unfinished directory.
+                delivered.extend(resumed.paths);
+                delivered.sort();
+                delivered.dedup();
+                assert_eq!(delivered, full.paths, "{order:?}: {include}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn directory_pruning_survives_an_entry_only_exclude() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("20240501");
+    std::fs::create_dir(&dir)?;
+    std::fs::write(dir.join("recent.txt"), b"recent")?;
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        let req = request(order, "dir_date <= 20240301", Some("name == 20240501"));
+        let result = scan(root.path(), req).await?;
+        let totals = assert_completed(&result);
+        assert!(result.paths.is_empty(), "{order:?}: {:?}", result.paths);
+        assert_eq!((totals.listed, totals.pruned_dirs), (1, 1));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn directory_pruning_combines_both_exclude_alternatives() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let now = now_secs();
+    let old = FileTime::from_unix_time(now - 60 * 86_400, 0);
+    let recent = FileTime::from_unix_time(now - 86_400, 0);
+    let logs = root.path().join("logs");
+    let dir = logs.join("2024");
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join("old.txt");
+    std::fs::write(&file, b"old")?;
+    set_file_atime(&file, old)?;
+    set_file_mtime(&file, old)?;
+    set_file_mtime(&logs, old)?;
+    set_file_mtime(&dir, recent)?;
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        for exclude in [
+            "accessed < 7d or (path == 'logs/**' and modified < 30d)",
+            "(path == 'logs/**' and modified < 30d) or accessed < 7d",
+        ] {
+            set_file_atime(&logs, old)?;
+            set_file_atime(&dir, recent)?;
+            let req = anchored_filters(order, now, None, Some(exclude));
+            let result = scan(root.path(), req).await?;
+            let totals = assert_completed(&result);
+            assert_eq!(result.paths, ["logs"], "{order:?}: {exclude}");
+            assert_eq!((totals.listed, totals.pruned_dirs), (2, 1));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn mixed_path_or_time_descends_into_old_directories_in_both_orders() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     for dir in ["x", "k"] {
@@ -434,10 +524,19 @@ async fn accessed_conditions_select_real_files_by_access_time() -> io::Result<()
 }
 
 fn anchored_request(order: TraversalOrder, epoch: i64, expression: &str) -> TraversalRequest {
+    anchored_filters(order, epoch, Some(expression), None)
+}
+
+fn anchored_filters(
+    order: TraversalOrder,
+    epoch: i64,
+    include: Option<&str>,
+    exclude: Option<&str>,
+) -> TraversalRequest {
     TraversalRequest::new(StoragePath::root())
         .order(order)
         .filter(Arc::new(
-            DslTraversalFilter::parse(Some(expression), None)
+            DslTraversalFilter::parse(include, exclude)
                 .assert_value("filter")
                 .with_time_anchor(epoch),
         ))
@@ -483,6 +582,46 @@ async fn fixed_windows_select_real_files_and_refuse_checkpoints_from_another_win
                     anchored_request(order, 18 * 86_400, expression).resume_from(checkpoint),
                 )
                 .await?;
+                assert_eq!(resumed.paths, [] as [String; 0]);
+                assert_eq!(
+                    resumed.outcome,
+                    Err(TraversalTerminalFailure::Resume(ResumeRefusal::Mismatch))
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn directory_pruning_refuses_checkpoints_with_the_old_selection_key() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::create_dir(root.path().join("k"))?;
+    let anchor = now_secs();
+    for (include, exclude, version) in [
+        (
+            Some("(path == k or accessed < 7d) and dir_date <= 20240301"),
+            None,
+            5,
+        ),
+        (
+            None,
+            Some("accessed < 7d or (path == 'logs/**' and modified < 30d)"),
+            4,
+        ),
+    ] {
+        for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+            // Keep the anchor, dependencies and expression identical. Only the key changes.
+            let make = || anchored_filters(order, anchor, include, exclude);
+            let mut previous = DslTraversalFilter::parse(include, exclude)
+                .assert_value("filter")
+                .with_time_anchor(anchor);
+            previous.selection_key = super::anchor_tests::key_at_version(include, exclude, version);
+            let old = scan(root.path(), make().filter(Arc::new(previous))).await?;
+            assert_completed(&old);
+            assert_ne!(old.saved, [] as [(Vec<String>, Checkpoint); 0]);
+            for (_, checkpoint) in old.saved {
+                let resumed = scan(root.path(), make().resume_from(checkpoint)).await?;
                 assert_eq!(resumed.paths, [] as [String; 0]);
                 assert_eq!(
                     resumed.outcome,

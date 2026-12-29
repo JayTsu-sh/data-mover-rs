@@ -262,3 +262,27 @@ fn test_accessed_combined_with_modified_and_path() {
         MatchResult::MisMatch(MisMatchAddon::Other)
     );
 }
+
+#[test]
+fn directory_pruning_requires_the_excluded_paths_own_time_evidence() {
+    let now = 1_800_000_000;
+    for text in [
+        "accessed < 7d or (path == 'logs/**' and modified < 30d)",
+        "(path == 'logs/**' and modified < 30d) or accessed < 7d",
+    ] {
+        let exclude = FilterExpression::parse(text).assert_value("parse");
+        let decide = |modified_epoch| {
+            let input = FilterInput {
+                file_name: Some("2024"),
+                file_path: Some("logs/2024"),
+                file_type: Some("dir"),
+                accessed_epoch: Some(now - 86_400),
+                modified_epoch,
+                ..FilterInput::default()
+            };
+            should_skip(None, Some(&exclude), input, Some(now))
+        };
+        assert_eq!(decide(None), (true, true, true), "{text}");
+        assert_eq!(decide(Some(now)), (true, false, false), "{text}");
+    }
+}

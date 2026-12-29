@@ -1062,10 +1062,10 @@ impl FilterExpression {
             FilterASTNode::And(left, right) => {
                 let left_result = Self::evaluate_recursive(left, input, now_epoch, mode);
 
-                // In an include OR, the right conjunct may still rule out all descendants
-                // even when the left only rejects the current directory.
+                // Rejecting the directory alone does not settle whether to descend.
+                // A later path or date constraint may still prune its entire subtree.
                 if let MatchResult::MisMatch(reason) = &left_result
-                    && (mode != FilterMode::IncludeOrBranch
+                    && (mode == FilterMode::Exclude
                         || input.file_type != Some("dir")
                         || *reason == MisMatchAddon::FullPathNotMatch)
                 {
@@ -1098,8 +1098,12 @@ impl FilterExpression {
                 };
                 let left_result = Self::evaluate_recursive(left, input, now_epoch, mode);
 
-                // 短路求值：左侧 Match 时直接返回
-                if let MatchResult::Match(_) = &left_result {
+                // An ordinary exclusion hides the directory but another branch may prune it.
+                if let MatchResult::Match(kind) = &left_result
+                    && (mode != FilterMode::Exclude
+                        || input.file_type != Some("dir")
+                        || *kind != MatchAddon::NonPath)
+                {
                     trace!(
                         "\n[FilterExpression::evaluate_recursive] or short-circuit: left={:?} => {:?}",
                         left, left_result
@@ -1367,7 +1371,7 @@ enum MatchAddon {
 /// 不匹配附加信息枚举，用于标识不匹配的原因
 #[derive(Debug, Clone, PartialEq)]
 enum MisMatchAddon {
-    /// 文件路径深度超过条件中指定的深度
+    /// 路径或目录日期条件已排除整棵子树。
     FullPathNotMatch,
     /// 固定前缀不符。单独使用时保留原有下钻行为，OR 中不会抵消另一分支的剪枝。
     DisjointPrefix,

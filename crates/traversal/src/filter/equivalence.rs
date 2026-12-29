@@ -465,7 +465,7 @@ mod tests {
     }
 
     #[test]
-    fn boolean_equivalence_preserves_existing_order_sensitive_traversal() {
+    fn equivalent_conjunctions_prune_the_same_disjoint_directory() {
         let path_first =
             parse_filter_expression("path == src/child and name == keep").assert_value("parse");
         let name_first =
@@ -487,7 +487,7 @@ mod tests {
         );
         assert_eq!(
             should_skip(Some(&name_first), None, input, None),
-            (true, true, true)
+            (true, false, false)
         );
     }
 

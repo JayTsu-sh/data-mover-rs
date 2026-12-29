@@ -32,16 +32,26 @@ pub(super) fn decide(
     now_epoch: i64,
 ) -> (bool, bool, bool) {
     let is_dir = input.file_type == Some("dir");
-    if let Some(decision) = exclude(exclude_expressions, &input, now_epoch, is_dir) {
+    let excluded = exclude(exclude_expressions, &input, now_epoch, is_dir);
+    if let Some(decision @ (_, descend, _)) = excluded
+        && (!is_dir || !descend)
+    {
         return decision;
     }
-    if let Some(decision) = include(
+    // An excluded directory stays hidden. The include can still forbid descent.
+    let included = include(
         match_expressions,
         exclude_expressions,
         &input,
         now_epoch,
         is_dir,
-    ) {
+    );
+    if let Some(hidden) = excluded {
+        return included
+            .filter(|(_, descend, _)| !descend)
+            .unwrap_or(hidden);
+    }
+    if let Some(decision) = included {
         return decision;
     }
     trace!(

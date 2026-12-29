@@ -51,29 +51,51 @@ fn selection_keys_normalize_spacing_but_preserve_traversal_expression_order() {
     assert_ne!(first.selection_key(), reordered.selection_key());
 }
 
+pub(super) fn key_at_version(
+    include: Option<&str>,
+    exclude: Option<&str>,
+    version: u8,
+) -> [u8; 32] {
+    let parse = |text| parse_filter_expression(text).assert_value("filter");
+    let mut expected =
+        blake3::Hasher::new_derive_key(&format!("data-mover DSL traversal filter v{version}"));
+    expected.update(format!("{:?}", include.map(parse)).as_bytes());
+    expected.update(&[0]);
+    expected.update(format!("{:?}", exclude.map(parse)).as_bytes());
+    *expected.finalize().as_bytes()
+}
+
 #[test]
 fn selection_key_changes_only_for_affected_filter_rules() {
     for (include, exclude, version) in [
         (Some("dir_date <= 20240301 or accessed < 7d"), None, 5),
-        (Some("size > 0 and (name == pick or path == k)"), None, 5),
+        (Some("size > 0 and (name == pick or path == k)"), None, 6),
         (Some("path == k or accessed < 7d"), None, 5),
         (Some("dir_date == '1969-12-31T12:00:00'"), None, 5),
         (None, Some("dir_date != '1969-12-31T12:00:00'"), 5),
         (Some("dir_date == 19691231"), None, 4),
         (Some("dir_date < '1969-12-31T12:00:00'"), None, 4),
         (Some("path == k and accessed < 7d"), None, 4),
-        (None, Some("name == pick or path == k"), 4),
+        (
+            Some("(path == k or accessed < 7d) and dir_date <= 20240301"),
+            None,
+            6,
+        ),
+        (Some("accessed < 7d and dir_date <= 20240301"), None, 6),
+        (Some("dir_date <= 20240301"), Some("name == hidden"), 6),
+        (None, Some("name == pick or path == k"), 6),
+        (
+            None,
+            Some("accessed < 7d or (path == 'logs/**' and modified < 30d)"),
+            6,
+        ),
+        (None, Some("name == pick or accessed < 7d"), 4),
+        (Some("path == k or (accessed < 7d and path == j)"), None, 5),
     ] {
         let filter = DslTraversalFilter::parse(include, exclude).assert_value("filter");
-        let parse = |text| parse_filter_expression(text).assert_value("filter");
-        let mut expected =
-            blake3::Hasher::new_derive_key(&format!("data-mover DSL traversal filter v{version}"));
-        expected.update(format!("{:?}", include.map(parse)).as_bytes());
-        expected.update(&[0]);
-        expected.update(format!("{:?}", exclude.map(parse)).as_bytes());
         assert_eq!(
             filter.selection_key(),
-            expected.finalize().as_bytes(),
+            &key_at_version(include, exclude, version),
             "{include:?} {exclude:?}"
         );
     }

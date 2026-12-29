@@ -52,21 +52,13 @@ pub struct DslTraversalFilter {
 ///
 /// 此指纹不包含时钟；固定时钟模式的 checkpoint 在此基础上另绑定本轮时间。
 /// 实时模式继续在每次决策时读取时钟。
-///
-/// Version 5 covers include-OR pruning and corrected pre-epoch directory date comparisons.
-/// Keep existing keys for unrelated expressions (v4) and unfiltered traversals (v2).
 fn selection_key(
     match_expressions: Option<&FilterExpression>,
     exclude_expressions: Option<&FilterExpression>,
 ) -> [u8; 32] {
-    let version = if match_expressions.is_none() && exclude_expressions.is_none() {
-        "data-mover DSL traversal filter v2"
-    } else if FilterExpression::requires_v5(match_expressions, exclude_expressions) {
-        "data-mover DSL traversal filter v5"
-    } else {
-        "data-mover DSL traversal filter v4"
-    };
-    let mut hasher = blake3::Hasher::new_derive_key(version);
+    let version = FilterExpression::selection_version(match_expressions, exclude_expressions);
+    let mut hasher =
+        blake3::Hasher::new_derive_key(&format!("data-mover DSL traversal filter v{version}"));
     hasher.update(format!("{match_expressions:?}").as_bytes());
     hasher.update(&[0]);
     hasher.update(format!("{exclude_expressions:?}").as_bytes());
