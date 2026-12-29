@@ -471,6 +471,29 @@ class MultipartCleanupTests(unittest.TestCase):
                     self.sdk_cleanup("ListObjectVersions", [header + valid], calls)
                 self.assertNotIn("DeleteObject", calls)
 
+    def test_sdk_listing_capacity_must_support_the_requested_empty_check(self):
+        end = "<IsTruncated>false</IsTruncated>"
+        for api in ("ListObjectsV2", "ListObjectVersions"):
+            for limit in (0, -1, 2, 1):
+                with self.subTest(api=api, limit=limit):
+                    pages = [end + "<MaxKeys>1000</MaxKeys>", end + f"<MaxKeys>{limit}</MaxKeys>"]
+                    calls = []
+                    if limit == 1:
+                        self.sdk_cleanup(api, pages, calls)
+                    else:
+                        with self.assertRaisesRegex(SystemExit, "verify"):
+                            self.sdk_cleanup(api, pages, calls)
+                    self.assertIn("ListMultipartUploads", calls)
+            with self.assertRaisesRegex(SystemExit, "verify"):
+                self.sdk_cleanup(api, [end, end + "<MaxKeys>1</MaxKeys><MaxKeys>0</MaxKeys>"], [])
+        for limit in (0, 2, True):
+            with self.subTest(uploads=limit):
+                s3 = self.service()
+                s3.list_multipart_uploads.side_effect = [dict(self.empty, MaxUploads=limit), self.empty]
+                with self.assertRaisesRegex(SystemExit, "verify uploads"):
+                    self.run_helper("delete-prefix", s3)
+                self.assertEqual(s3.list_multipart_uploads.call_count, 2)
+
     def test_sdk_checks_pagination_before_mutation_and_on_empty_verification(self):
         end = "<IsTruncated>false</IsTruncated>"
         more = "<IsTruncated>true</IsTruncated>"
@@ -800,6 +823,37 @@ class MultipartCleanupTests(unittest.TestCase):
                          [obj["Key"] for obj in objects])
         self.assertEqual([call.kwargs["Prefix"] for call in s3.list_multipart_uploads.call_args_list],
                          [self.prefix, self.prefix + self.key])
+
+    def test_listing_page_budget_is_per_prefix_and_never_claims_partial_success(self):
+        for pages in (1024, 1025):
+            with self.subTest(pages=pages):
+                s3 = self.service()
+                hidden = {"Key": self.prefix + self.key, "UploadId": "hidden"}
+                last = {"Key": self.prefix + "last", "UploadId": "last"}
+                count = 0
+
+                def listing(**request):
+                    nonlocal count
+                    if request["Prefix"] == hidden["Key"]:
+                        return dict(self.empty, Uploads=[hidden])
+                    count += 1
+                    if count == pages:
+                        return self.empty
+                    return dict(IsTruncated=True, NextKeyMarker=self.prefix + str(count),
+                                Uploads=[last] if count == 1024 else [])
+
+                s3.list_multipart_uploads.side_effect = listing
+                if pages == 1024:
+                    self.run_helper("abort-multipart-prefix", s3)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "page limit"):
+                        self.run_helper("abort-multipart-prefix", s3)
+                self.assertEqual(count, 1024)
+                s3.abort_multipart_upload.assert_called_once_with(Bucket="test", **hidden)
+                if pages > count:
+                    s3.list_multipart_uploads.side_effect = [dict(self.empty, Uploads=[last]), self.empty]
+                    self.run_helper("abort-multipart-prefix", s3)
+                    s3.abort_multipart_upload.assert_called_with(Bucket="test", **last)
 
     def test_stuck_pagination_fails_without_blocking_the_next_prefix(self):
         s3 = self.service()

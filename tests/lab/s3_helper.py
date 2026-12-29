@@ -54,6 +54,8 @@ def check_key(raw, actual, encoding):
         raise InvalidListing("key decoding mismatch")
 
 
+# Bound cycle detection per lab prefix, even when every page has a new opaque token.
+MAX_LISTING_PAGES = 1024
 LISTING_MARKERS = {
     ("Contents",): ("ContinuationToken",),
     ("Versions", "DeleteMarkers"): ("KeyMarker", "VersionIdMarker"),
@@ -95,6 +97,10 @@ def check_listing_xml(root, parsed, bucket):
     if scalar(root, "IsTruncated", required=True) not in ("true", "false"):
         raise InvalidListing
     scalar(root, "KeyCount")
+    for name in ("MaxKeys", "MaxUploads"):
+        value = scalar(root, name)
+        if value is not None and (not re.fullmatch("[0-9]+", value) or int(value) != parsed.get(name)):
+            raise InvalidListing("invalid listing capacity")
     for tag, field, identifier in (
         ("Contents", "Contents", None), ("Version", "Versions", "VersionId"),
         ("DeleteMarker", "DeleteMarkers", "VersionId"), ("Upload", "Uploads", "UploadId"),
@@ -159,6 +165,12 @@ def read_listing(listing, bucket, prefix, **options):
         raise InvalidListing("response scope mismatch")
     if any(name in page and page[name] != options.get(name, "") for name in CURSOR_FIELDS):
         raise InvalidListing("pagination marker echo mismatch")
+    # A zero-capacity page cannot establish absence, even if it is not truncated.
+    for name in ("MaxKeys", "MaxUploads"):
+        if name in page:
+            limit = page[name]
+            if type(limit) is not int or limit < 1 or (name in options and limit != options[name]):
+                raise InvalidListing("listing capacity mismatch")
     return page
 
 
@@ -207,9 +219,13 @@ def cleanup_pages(listing, bucket, prefix, fields):
         if not markers:
             yield items
             return
-        cursor = tuple(markers.items())
+        # Marker order is fixed by LISTING_MARKERS. Keep fixed-size fingerprints
+        # so large service-provided tokens cannot accumulate across pages.
+        cursor = hashlib.sha256(repr(tuple(markers.items())).encode()).digest()
         if cursor in seen:
             raise InvalidListing("listing did not advance")
+        if len(seen) + 1 >= MAX_LISTING_PAGES:
+            raise InvalidListing("listing page limit exceeded")
         seen.add(cursor)
         # A version or upload marker may stop resolving once it is deleted.
         # Fetch one page ahead, keeping the confirmed page on partial failure.
