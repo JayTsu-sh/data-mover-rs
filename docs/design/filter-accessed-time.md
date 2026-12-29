@@ -112,6 +112,9 @@ Missing mtime yields a permanent protocol failure even when atime or ctime is av
 This prevents an inventory from treating an unknown mtime as Unix epoch zero. With mtime
 present, the adapter preserves atime and ctime independently. A missing atime follows the
 filter rules above. Omitting the timestamp family still yields `NotRequested`.
+An NFS listing missing requested ownership attributes reports the same permanent
+protocol failure as GETATTR under `InlineOnly`. Available timestamps survive that
+failure. The failure prevents source purge even for an empty directory.
 
 For automatic and captured copies requiring a stored mtime, a nonempty partial timestamp
 value without mtime fails plan compilation

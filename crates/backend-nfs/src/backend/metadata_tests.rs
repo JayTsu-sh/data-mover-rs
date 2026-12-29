@@ -2,9 +2,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::super::acl;
+use super::super::namespace::{NfsNamespaceObservation, descriptor, purge};
 use super::super::source::role_failure;
 use super::*;
-use crate::model::{FailureClass, TimestampField, TimestampFields, Transience};
+use crate::model::{
+    BackendIdentity, BackendKind, EntryKind, FailureClass, ObservedEntry, TimestampField,
+    TimestampFields, Transience,
+};
 
 #[path = "metadata_cancel_tests.rs"]
 mod metadata_cancel_tests;
@@ -686,10 +690,77 @@ async fn listed_and_bound_timestamps_require_mtime_and_preserve_optional_fields(
                 plan.with_ownership_mode(ObservationMode::InlineOnly),
             )
             .ok_or("missing owner bypassed NFS timestamp validation")??;
-        assert_eq!(no_owner.ownership_mode(), &MetadataObservation::Unsupported);
+        assert_eq!(
+            no_owner.ownership_mode(),
+            missing_facts(ObservationMode::InlineOnly).ownership_mode()
+        );
         for facts in [&inline, &bound.observations, &no_owner] {
             assert_eq!(facts.timestamps(), &expected, "missing {missing_times:?}");
         }
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn missing_mode_blocks_purge_for_both_listed_and_stat_observations()
+-> Result<(), Box<dyn std::error::Error>> {
+    let protocol = Arc::new(CancellingProtocol::default());
+    let id = BackendIdentity::new(BackendKind::Nfs, "missing-mode")?;
+    let adapter = NfsMetadataAdapter::new(protocol.clone(), id.clone());
+    let path = StoragePath::new("dir")?;
+    let mut attrs = protocol.stat(&path).await.map_err(|_| "fixture stat")?;
+    attrs.mode = None;
+    attrs.ownership_available = false;
+    let current = directory_without_mode(&path, &attrs);
+    let listed = descriptor(&id, path.clone(), &current)?;
+    let plan = ObservationPlan::default()
+        .with_ownership_mode(ObservationMode::InlineOnly)
+        .with_timestamps(ObservationMode::InlineOnly);
+    let inline = adapter
+        .observe_listed(&listed, plan)
+        .ok_or("unexpected I/O")??;
+    let stat = adapter.observe_entry(&path, plan, attrs).await?;
+    assert_eq!(inline.ownership_mode(), stat.ownership_mode());
+    assert_eq!(inline.timestamps(), stat.timestamps());
+    let entry = ObservedEntry::new(
+        path,
+        EntryKind::Directory,
+        None,
+        current.timestamps.and_then(|t| t.modified),
+        listed.source_identity.clone(),
+    )?
+    .with_permissions(listed.permissions.clone())?;
+    for facts in [inline, stat] {
+        assert_eq!(facts.failures().count(), 1);
+        let result = purge::verify_current(&entry.clone().with_metadata(facts), &current);
+        assert!(matches!(result, Err(err) if err.class == FailureClass::Unsupported));
+    }
+    assert!(
+        adapter
+            .observe_listed(&listed, plan.with_ownership_mode(ObservationMode::Required))
+            .is_none()
+    );
+    Ok(())
+}
+
+fn directory_without_mode(
+    path: &StoragePath,
+    attrs: &NfsMetadataInline,
+) -> NfsNamespaceObservation {
+    NfsNamespaceObservation {
+        path: path.clone(),
+        kind: EntryKind::Directory,
+        size: None,
+        file_handle: attrs.file_handle.clone(),
+        mode: None,
+        uid: attrs.uid,
+        gid: attrs.gid,
+        ownership: None,
+        timestamps: Some(TimestampMetadata {
+            accessed: attrs.atime.and_then(timestamp),
+            modified: attrs.mtime.and_then(timestamp),
+            changed: attrs.ctime.and_then(timestamp),
+            created: None,
+        }),
+    }
 }

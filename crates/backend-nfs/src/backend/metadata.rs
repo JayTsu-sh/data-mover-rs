@@ -231,9 +231,7 @@ impl NfsMetadataAdapter {
             .then_some(entry.mode)
             .flatten()
             .map(|mode| inline_ownership(entry.uid, entry.gid, mode));
-        if let Some(owner) = owner {
-            refuse_unmapped(path, plan, owner)?;
-        }
+        refuse_unmapped(path, plan, owner)?;
         let (acl, xattrs) = self
             .observe_optional_families(path, plan, entry.symlink)
             .await?;
@@ -318,9 +316,11 @@ impl NfsMetadataAdapter {
 fn refuse_unmapped(
     path: &StoragePath,
     plan: ObservationPlan,
-    owner: InlineOwnership,
+    owner: Option<InlineOwnership>,
 ) -> Result<(), StorageRoleFailure> {
-    if plan.ownership_mode() == ObservationMode::Required && owner == InlineOwnership::Unmapped {
+    if plan.ownership_mode() == ObservationMode::Required
+        && owner == Some(InlineOwnership::Unmapped)
+    {
         return Err(unsupported(path));
     }
     Ok(())
@@ -504,20 +504,15 @@ impl Metadata for NfsMetadataAdapter {
         let acl = listed_optional(plan.acl(), symlink, self.protocol.supports_acl())?;
         let xattrs = listed_optional(plan.xattrs(), symlink, self.protocol.supports_xattrs())?;
         let timestamps = descriptor.inline_timestamps?;
-        let Some(owner) = descriptor.inline_ownership else {
-            // Keep the generic fallback for missing ownership, but apply the NFS
-            // timestamp contract even when the server omitted owner attributes.
-            if plan.permits_io() {
-                return None;
-            }
-            let mut facts = descriptor.inline_observations(plan, self.observation_capabilities());
-            facts.set_timestamps(observed_timestamps(plan.timestamps(), timestamps));
-            return Some(Ok(facts));
-        };
+        let owner = descriptor.inline_ownership;
+        if owner.is_none() && plan.permits_io() {
+            return None;
+        }
+        // Preserve missing attributes as protocol failures, just like GETATTR.
         let path = &descriptor.path;
         Some(
             refuse_unmapped(path, plan, owner)
-                .and_then(|()| observations(path, plan, Some(owner), timestamps, (acl, xattrs))),
+                .and_then(|()| observations(path, plan, owner, timestamps, (acl, xattrs))),
         )
     }
 
