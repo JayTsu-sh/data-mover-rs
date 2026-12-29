@@ -820,8 +820,10 @@ with enough space. The short run is a size and absolute-budget control. The long
 run supplies its own steady-state reference.
 
 Before writing fixtures, the gate checks active NameNode metrics and uses the
-client's `dfs.replication` for new files. If the client leaves it unset, the gate
-uses the NameNode default. On `hdfscluster` both the effective replica count and
+client's `dfs.replication` for new files. Explicit settings from `core-site.xml`
+and then `hdfs-site.xml` override the native loader's defaults from `yarn-site.xml`
+and then `mapred-site.xml`. If none sets the value, the gate uses the NameNode
+default. On `hdfscluster` both the effective replica count and
 the server default must be three. The budget includes all retained HDFS source
 and destination copies and keeps an 8 GiB margin per replica. The 24 GiB gate
 at replication three requires about 221.25 GiB of raw space and about 73.75 GiB

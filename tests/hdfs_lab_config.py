@@ -26,6 +26,22 @@ def client_settings(directory):
                 raise ValueError(f"conflicting {name} in {filename}")
             current[name] = value
         settings.update(current)
+    # ClientBuilder loads the native site files first, then reapplies the
+    # core/hdfs map above. Only an absent replica count can come from YARN
+    # or MapReduce. HA membership must still be explicit in core/hdfs.
+    if "dfs.replication" not in settings:
+        for filename in ("yarn-site.xml", "mapred-site.xml"):
+            path = Path(directory) / filename
+            if not path.exists():
+                continue
+            root = ElementTree.parse(path).getroot()
+            if root.tag.split("}")[-1] != "configuration":
+                continue
+            for prop in root.findall("{*}property"):
+                # hadoop-native looks up the exact key and skips empty text.
+                value = prop.findtext("{*}value")
+                if prop.findtext("{*}name") == "dfs.replication" and value:
+                    settings["dfs.replication"] = value.strip(" \t\n\r\f")
     return settings
 
 

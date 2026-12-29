@@ -274,8 +274,8 @@ else:
         gib = 1024**3
         target = urlsplit("hdfs://ci@10.131.9.30:9000/tmp/run")
 
-        def replication_xml(value):
-            return ("<configuration><property><name> dfs.replication </name>"
+        def replication_xml(value, name=" dfs.replication "):
+            return (f"<configuration><property><name>{name}</name>"
                     f"<value>{value}</value></property></configuration>")
 
         def read(path):
@@ -291,6 +291,17 @@ else:
 
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, LAB_HDFS_CONFIG_DIR=directory):
             self.assertEqual(read_capacity(read, target)[0], 1)
+            # The native loader also reads the YARN and MapReduce site files.
+            # Only core/hdfs settings are then reapplied as explicit overrides.
+            yarn = Path(directory, "yarn-site.xml")
+            mapred = Path(directory, "mapred-site.xml")
+            yarn.write_text(replication_xml(3, "dfs.replication"))
+            self.assertEqual(read_capacity(read, target)[0], 3)
+            mapred.write_text(replication_xml(2, "dfs.replication"))
+            with self.assertRaisesRegex(ValueError, "need 2 live replicas"):
+                require_capacity(24, *read_capacity(read, target))
+            mapred.write_text(replication_xml(1))
+            self.assertEqual(read_capacity(read, target)[0], 3)
             Path(directory, "core-site.xml").write_text(replication_xml(2))
             with self.assertRaisesRegex(ValueError, "need 2 live replicas"):
                 require_capacity(24, *read_capacity(read, target))
