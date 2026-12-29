@@ -306,10 +306,13 @@ fn validate_fixture_metadata(
 ) -> ContractResult {
     if kind == EntryKind::Symlink {
         // NFS never follows a link to observe the target's optional metadata.
-        use MetadataObservation::{NotApplicable, Unsupported};
-        if matches!(acl, NotApplicable | Unsupported)
-            && matches!(xattrs, NotApplicable | Unsupported)
-        {
+        if matches!(
+            acl,
+            MetadataObservation::NotApplicable | MetadataObservation::Unsupported
+        ) && matches!(
+            xattrs,
+            MetadataObservation::NotApplicable | MetadataObservation::Unsupported
+        ) {
             return Ok(());
         }
         return Err(format!("unexpected NFS symlink metadata: {acl:?}, {xattrs:?}").into());
