@@ -1090,8 +1090,11 @@ and must never be committed, printed, or written to artifacts.
 Both S3 contract scripts put the run prefix in the storage URL. The source key
 `objects/published.bin` and the native destination `copy-target/objects/published.bin`
 therefore share the same cleanup scope. Cleanup attempts both multipart abort and object
-deletion. Cleanup requires `GetBucketVersioning`. For enabled or suspended buckets,
-it also needs permission to list and delete specific versions. It deletes versions
+deletion. Cleanup requires `GetBucketVersioning`. Only an empty
+`VersioningConfiguration` confirms that a bucket has never been versioned.
+Otherwise the XML must contain a single direct `Status` matching the SDK
+result. For enabled or suspended buckets, cleanup also needs permission
+to list and delete specific versions. It deletes versions
 (including the null version) and delete markers by ID, then checks the history again.
 The helper reads the next page before deleting a pagination marker. Unknown bucket
 status, malformed listings and truncated final checks fail cleanup.
@@ -1107,6 +1110,8 @@ supply a continuation token for ordinary objects or an in-prefix key marker
 for versions and uploads. Tokens and IDs remain opaque. These checks apply
 to empty verification pages too. If supplied, `MaxKeys` and `MaxUploads` must
 be positive and match the explicit request limit (one for empty checks).
+Each page must fit its reported limit. Versions and delete markers count
+together toward `MaxKeys`.
 Each listing keeps fixed-size cursor fingerprints for at most 1,024 pages.
 If the last permitted page is truncated, cleanup fails that listing before
 mutating that page, continues independent checks and allows a fresh retry.

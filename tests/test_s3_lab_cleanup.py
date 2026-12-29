@@ -366,7 +366,7 @@ class MultipartCleanupTests(unittest.TestCase):
                             with self.assertRaisesRegex(SystemExit, "scope mismatch"):
                                 self.invoke("delete-prefix", False)
 
-    def sdk_cleanup(self, api, pages, calls, *, single=True):
+    def sdk_cleanup(self, api, pages, calls, *, single=True, versioning=None):
         """Exercise botocore decoding and pagination, replacing only HTTP transport."""
         import boto3
         from botocore.awsrequest import AWSResponse
@@ -380,7 +380,7 @@ class MultipartCleanupTests(unittest.TestCase):
             calls.append(operation)
             if operation == "GetBucketVersioning":
                 status = "<Status>Enabled</Status>" if api == "ListObjectVersions" else ""
-                body = f"<VersioningConfiguration>{status}</VersioningConfiguration>"
+                body = versioning if versioning is not None else f"<VersioningConfiguration>{status}</VersioningConfiguration>"
             elif operation in roots:
                 empty = "<IsTruncated>false</IsTruncated>"
                 fields = next(remaining, empty) if operation == api else empty
@@ -494,6 +494,39 @@ class MultipartCleanupTests(unittest.TestCase):
                     self.run_helper("delete-prefix", s3)
                 self.assertEqual(s3.list_multipart_uploads.call_count, 2)
 
+    def test_sdk_listing_capacity_bounds_the_whole_page_before_mutation(self):
+        for api, tags, mutation in (
+            ("ListObjectsV2", ("Contents", "Contents"), "DeleteObjects"),
+            ("ListObjectVersions", ("Version", "Version"), "DeleteObject"),
+            ("ListObjectVersions", ("Version", "DeleteMarker"), "DeleteObject"),
+            ("ListObjectVersions", ("DeleteMarker", "Version"), "DeleteObjects"),
+            ("ListMultipartUploads", ("Upload", "Upload"), "AbortMultipartUpload"),
+        ):
+            def entry(tag, key):
+                identifier = {"Contents": "", "Upload": "<UploadId>u</UploadId>"}.get(tag, "<VersionId>v</VersionId>")
+                return f"<{tag}><Key>{self.prefix}{key}</Key>{identifier}</{tag}>"
+
+            limit = "MaxUploads" if api == "ListMultipartUploads" else "MaxKeys"
+            cursor = "NextContinuationToken" if api == "ListObjectsV2" else "NextKeyMarker"
+            first = (f"<IsTruncated>true</IsTruncated><{cursor}>{self.prefix}a</{cursor}>"
+                     + entry(tags[0], "a"))
+            entries = entry(tags[0], "b") + entry(tags[1], "c")
+            single = mutation != "DeleteObjects"
+            for previous in ([], [first]):
+                with self.subTest(api=api, tags=tags, previous=bool(previous)):
+                    calls = []
+                    bad = f"<IsTruncated>false</IsTruncated><{limit}>1</{limit}>" + entries
+                    with self.assertRaisesRegex(SystemExit, "capacity"):
+                        self.sdk_cleanup(api, [*previous, bad], calls, single=single)
+                    self.assertEqual(calls.count(mutation), len(previous))
+                    self.assertEqual(calls.count(api), len(previous) + 2)
+                    self.assertIn("ListMultipartUploads", calls)
+
+            calls = []
+            full = f"<IsTruncated>false</IsTruncated><{limit}>2</{limit}>" + entries
+            self.sdk_cleanup(api, [full], calls, single=single)
+            self.assertEqual(calls.count(mutation), 2 if single else 1)
+
     def test_sdk_checks_pagination_before_mutation_and_on_empty_verification(self):
         end = "<IsTruncated>false</IsTruncated>"
         more = "<IsTruncated>true</IsTruncated>"
@@ -576,24 +609,28 @@ class MultipartCleanupTests(unittest.TestCase):
                     self.assertEqual(calls[-3:], ["ListObjectsV2", "ListMultipartUploads", "ListMultipartUploads"])
 
     def test_versioning_response_must_confirm_bucket_mode_before_mutation(self):
-        for body in (b"", b"<html/>", b"<VersioningConfiguration><Status>other</Status></VersioningConfiguration>"):
+        end = "<IsTruncated>false</IsTruncated>"
+        page = end + f"<Contents><Key>{self.prefix}key</Key></Contents>"
+        enabled = "<Status>Enabled</Status>"
+        malformed = ("Enabled", f"<VersioningConfiguration>{enabled}</VersioningConfiguration>",
+                     "<Status>other</Status>", "<Status/>", "<MfaDelete>Disabled</MfaDelete>",
+                     enabled * 2, "text" + enabled, enabled + "text")
+        bodies = ["", "<html/>", '<VersioningConfiguration Status="Enabled"/>']
+        bodies.extend(f"<VersioningConfiguration>{inner}</VersioningConfiguration>" for inner in malformed)
+        for body in bodies:
             with self.subTest(body=body):
-                s3 = self.service()
-                s3.list_objects_v2.return_value = dict(self.empty, Contents=[{"Key": self.prefix + self.key}])
-
-                def versioning(**kwargs):
-                    event, validate = s3.meta.events.register.call_args.args
-                    self.assertEqual(event, "after-call.s3")
-                    model = Mock()
-                    model.name = "GetBucketVersioning"
-                    validate(model, Mock(status_code=200, content=body))
-                    return {}
-
-                s3.get_bucket_versioning.side_effect = versioning
+                calls = []
                 with self.assertRaisesRegex(SystemExit, "list objects"):
-                    self.run_helper("delete-prefix", s3)
-                s3.delete_object.assert_not_called()
-                self.assertEqual(s3.list_multipart_uploads.call_count, 2)
+                    self.sdk_cleanup("ListObjectsV2", [page], calls, versioning=body)
+                self.assertEqual(calls, ["GetBucketVersioning", "ListObjectsV2",
+                                         "ListMultipartUploads", "ListMultipartUploads"])
+
+        for inner in (" ", enabled, "<MfaDelete>Disabled</MfaDelete><Status>Suspended</Status>"):
+            with self.subTest(valid=inner):
+                body = f'<VersioningConfiguration xmlns="urn:s3">{inner}</VersioningConfiguration>'
+                calls = []
+                self.sdk_cleanup("ListObjectsV2", [], calls, versioning=body)
+                self.assertEqual(calls.count("ListObjectVersions"), 2 if inner.strip() else 0)
 
     def test_cleanup_rejects_wrong_scope_on_initial_and_verification_pages(self):
         for api, bucket_field in (("list_objects_v2", "Name"), ("list_object_versions", "Name"),

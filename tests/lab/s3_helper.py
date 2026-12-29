@@ -134,7 +134,12 @@ def check_cleanup_response(model, http_response, *, bucket, **kwargs):
     if root.tag.split("}")[-1] != root_name:
         raise InvalidListing
     if model.name == "GetBucketVersioning":
-        if scalar(root, "Status") not in (None, "Enabled", "Suspended"):
+        # Only an empty configuration confirms a never-versioned bucket.
+        # The SDK silently drops unrecognized and nested status fields.
+        if root.attrib or (root.text or "").strip() or any((child.tail or "").strip() for child in root):
+            raise InvalidListing
+        status = scalar(root, "Status", required=len(root) > 0)
+        if status not in (None, "Enabled", "Suspended") or status != kwargs["parsed"].get("Status"):
             raise InvalidListing
     else:
         check_listing_xml(root, kwargs["parsed"], bucket)
@@ -177,11 +182,15 @@ def read_listing(listing, bucket, prefix, **options):
 def checked_page(page, prefix, fields):
     if type(page.get("IsTruncated")) is not bool or page.get("CommonPrefixes"):
         raise InvalidListing
+    # Versions and delete markers share one MaxKeys budget.
+    limit = page.get("MaxUploads" if fields == ("Uploads",) else "MaxKeys")
     items = []
     for field in fields:
         entries = page.get(field, [])
         if not isinstance(entries, list):
             raise InvalidListing
+        if limit is not None and len(items) + len(entries) > limit:
+            raise InvalidListing("listing capacity exceeded")
         for item in entries:
             if not isinstance(item, dict) or not isinstance(item.get("Key"), str):
                 raise InvalidListing
