@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use clap::{Parser, ValueEnum};
 use data_mover::model::{
-    AclEncoding, FailureClass, MetadataFamily, MetadataObservation, ObservationMode,
+    AclEncoding, EntryKind, FailureClass, MetadataFamily, MetadataObservation, ObservationMode,
     ObservationPlan, ObservationSupport, OwnershipMode, StoragePath, Transience,
 };
 use data_mover::storage::{
@@ -297,11 +297,22 @@ async fn connect_destination(url: &str) -> ContractResult<Storage> {
 }
 
 fn validate_fixture_metadata(
+    kind: EntryKind,
     expected_acl: Option<AclEncoding>,
     xattr_support: ObservationSupport,
     acl: &MetadataObservation<data_mover::model::AclMetadata>,
     xattrs: &MetadataObservation<Vec<data_mover::model::ExtendedAttribute>>,
 ) -> ContractResult {
+    if kind == EntryKind::Symlink {
+        // NFS never follows a link to observe the target's optional metadata.
+        use MetadataObservation::{NotApplicable, Unsupported};
+        if matches!(acl, NotApplicable | Unsupported)
+            && matches!(xattrs, NotApplicable | Unsupported)
+        {
+            return Ok(());
+        }
+        return Err(format!("unexpected NFS symlink metadata: {acl:?}, {xattrs:?}").into());
+    }
     let acl_matches = match (expected_acl, acl) {
         (None, MetadataObservation::Unsupported) => true,
         (Some(expected), MetadataObservation::Value { value, .. }) => value.encoding() == expected,
@@ -363,14 +374,14 @@ async fn validate_traversal(source: &Storage, dialect: ContractDialect) -> Contr
         };
         saw_fixture |= entry.path().as_str() == "fixture.bin";
         saw_link |= entry.path().as_str() == "fixture.link" && entry.symlink_target().is_some();
-        if entry.path().as_str() == "fixture.bin" {
-            validate_fixture_metadata(
-                expected_acl,
-                xattr_support,
-                entry.metadata().acl(),
-                entry.metadata().xattrs(),
-            )?;
-        }
+        validate_fixture_metadata(
+            entry.kind(),
+            expected_acl,
+            xattr_support,
+            entry.metadata().acl(),
+            entry.metadata().xattrs(),
+        )
+        .map_err(|error| format!("{}: {error}", entry.path().as_str()))?;
     }
     assert!(matches!(
         session.finish().await?,
@@ -677,7 +688,7 @@ async fn cleanup_nfs40(mount: &str, run: &str) -> ContractResult {
     match namespace.stat(&root, false).await {
         Err(StorageRoleFailure::Entry(e)) if e.class() == FailureClass::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
-        Ok(entry) if entry.kind == data_mover::model::EntryKind::Directory => {}
+        Ok(entry) if entry.kind == EntryKind::Directory => {}
         Ok(_) => return Err("NFSv4.0 cleanup incomplete".into()),
     }
     let limit = NonZeroUsize::new(4).ok_or("invalid NFSv4.0 cleanup scope")?;
@@ -853,13 +864,71 @@ mod acl_contract_tests {
         };
         let supported = ObservationSupport::Supported;
         let unsupported = ObservationSupport::Unsupported;
-        validate_fixture_metadata(None, unsupported, &Unsupported, &Unsupported)?;
-        validate_fixture_metadata(Some(AclEncoding::Posix), supported, &posix, &empty)?;
+        validate_fixture_metadata(
+            EntryKind::File,
+            None,
+            unsupported,
+            &Unsupported,
+            &Unsupported,
+        )?;
+        validate_fixture_metadata(
+            EntryKind::File,
+            Some(AclEncoding::Posix),
+            supported,
+            &posix,
+            &empty,
+        )?;
         assert!(
-            validate_fixture_metadata(Some(AclEncoding::NfsV4), supported, &posix, &empty).is_err()
+            validate_fixture_metadata(
+                EntryKind::File,
+                Some(AclEncoding::NfsV4),
+                supported,
+                &posix,
+                &empty
+            )
+            .is_err()
         );
-        assert!(validate_fixture_metadata(None, supported, &Unsupported, &Unsupported).is_err());
-        assert!(validate_fixture_metadata(None, unsupported, &Unsupported, &failed).is_err());
+        assert!(
+            validate_fixture_metadata(EntryKind::File, None, supported, &Unsupported, &Unsupported)
+                .is_err()
+        );
+        assert!(
+            validate_fixture_metadata(EntryKind::File, None, unsupported, &Unsupported, &failed)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn traversal_rejects_failed_metadata_on_every_entry_kind() -> ContractResult {
+        use MetadataObservation::{Failed, NotApplicable, Unsupported};
+
+        let unsupported = ObservationSupport::Unsupported;
+        validate_fixture_metadata(
+            EntryKind::Symlink,
+            None,
+            unsupported,
+            &NotApplicable,
+            &NotApplicable,
+        )?;
+        for kind in [EntryKind::File, EntryKind::Directory, EntryKind::Symlink] {
+            let failed_acl = Failed {
+                class: FailureClass::PermissionDenied,
+                transience: Transience::Permanent,
+            };
+            let failed_xattrs = Failed {
+                class: FailureClass::Timeout,
+                transience: Transience::Transient,
+            };
+            assert!(
+                validate_fixture_metadata(kind, None, unsupported, &failed_acl, &Unsupported)
+                    .is_err()
+            );
+            assert!(
+                validate_fixture_metadata(kind, None, unsupported, &Unsupported, &failed_xattrs)
+                    .is_err()
+            );
+        }
         Ok(())
     }
 

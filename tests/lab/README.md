@@ -443,8 +443,9 @@ the legacy storage enum and validates the public NFS role handle, protocol-neutr
 POSIX ACL observation when the mount supports it, streaming overwrite publication, and
 recovery of a remotely re-observed durable prefix after a fresh mount. Across all three
 NFS versions, traversal requests extended attributes. An advertised family must return a
-value (possibly an empty list for xattrs), and an unadvertised family must return typed
-`Unsupported`. Failed observations fail the gate.
+value (possibly an empty list for xattrs) on every file and directory, and an unadvertised
+family must return typed `Unsupported`. Links are never followed for optional metadata and
+may report `NotApplicable` or `Unsupported`. A failed observation on any entry fails the gate.
 
 `run-nfs40-contract.sh <run-id>` is the independent `DM-NFS40-CONTRACT` gate against the
 DXN `10.128.135.141:/labenv-nfs` fixture using the exact `version=4.0` selector. The runner must be
