@@ -63,9 +63,9 @@ ha_service() {
   local n="$1" action="$2" host
   [[ "$n" == 1 || "$n" == 2 ]] || return 2
   [[ "$action" == start || "$action" == stop ]] || return 2
-  local -a gate_args=("$run_id")
-  if [[ "$action" == start ]]; then gate_args+=(--restore-only); fi
-  timeout --kill-after=2s 30s python3 tests/hdfs_dedicated_gate.py "${gate_args[@]}" || return 2
+  local gate_mode=--switch
+  if [[ "$action" == start ]]; then gate_mode=--restore-only; fi
+  timeout --kill-after=2s 30s python3 tests/hdfs_dedicated_gate.py "$run_id" "$gate_mode" || return 2
   ha_check_node "$n" || return 1
   host="$(ha_node "$n" HOST)"
   ha_ssh 30 "$LAB_HDFS_SSH_USER@$host" "sudo -n systemctl $action hadoop-namenode.service" || return 1

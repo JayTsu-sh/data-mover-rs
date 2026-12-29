@@ -1,4 +1,5 @@
 """Validate dedicated storage targets and separately authorize VM operations."""
+import argparse
 import os
 import re
 import socket
@@ -16,7 +17,7 @@ NODES = (
 
 
 def validate_rpc_hosts(endpoints, *, restore_only):
-    confirmed = False
+    confirmed = set()
     for member, ip, _, name in NODES:
         host, _ = endpoints[member]
         if host not in (ip, name, name + ".hdfs.local"):
@@ -31,18 +32,32 @@ def validate_rpc_hosts(endpoints, *, restore_only):
             continue
         if resolved != {ip}:
             raise ValueError(f"HA RPC host for {member} must resolve only to {ip}")
-        confirmed = True
+        confirmed.add(member)
     if not restore_only and not confirmed:
         raise ValueError("no dedicated HA RPC host could be resolved")
+    return confirmed
 
 
-def dedicated_location(env, run):
+def check_canonical_names(rpc_members, *, switching=False):
+    usable = set()
+    for member, ip, _, name in NODES:
+        try:
+            resolved = addresses(name + ".hdfs.local")
+        except socket.gaierror:
+            continue
+        if resolved != {ip}:
+            raise ValueError(f"canonical Kerberos name for {member} must resolve only to {ip}")
+        if member in rpc_members:
+            usable.add(member)
+    if not usable or (switching and len(usable) != len(NODES)):
+        raise ValueError("insufficient verified NameNodes for the requested HDFS operation")
+
+
+def dedicated_location(env):
     if env.get("LAB_HDFS_MODE") != "dedicated" or any(env.get(key) for key in (
         "LAB_HDFS_BASE_PATH", "LAB_HDFS_TUNNEL_GATEWAY", "LAB_HDFS_CLIENT_FAULT_SOCKET",
     )):
         raise ValueError("dedicated HA requires a direct isolated lab")
-    if not re.fullmatch(r"(nightly|release)-[A-Za-z0-9._-]{1,80}", run) or ".." in run:
-        raise ValueError("invalid run ID")
     location = urlsplit(env["LAB_HDFS_LOCATION"])
     if (location.scheme != "hdfs" or location.password is not None or location.query or location.fragment
             or location.path not in ("", "/") or (location.hostname, location.port) not in (
@@ -67,17 +82,21 @@ def validate_ha_config(env, location, directory, *, restore_only=False):
     endpoints = ha_rpc_endpoints(props, "hdfs-ha")
     if set(endpoints) != {"nn1", "nn2"}:
         raise ValueError("unexpected dedicated HA node list")
-    validate_rpc_hosts(endpoints, restore_only=restore_only)
+    return validate_rpc_hosts(endpoints, restore_only=restore_only)
 
 
-def validate_storage(env, run):
-    location = dedicated_location(env, run)
+def validate_storage(env, *, health=False):
+    location = dedicated_location(env)
+    members = {"nn1"}  # A direct RPC connection cannot fail over to nn2.
     if location.hostname == "hdfs-ha":
-        validate_ha_config(env, location, env.get("LAB_HDFS_HA_CONFIG_DIR") or env["LAB_HDFS_CONFIG_DIR"])
+        directory = env.get("LAB_HDFS_HA_CONFIG_DIR") or env["LAB_HDFS_CONFIG_DIR"]
+        members = validate_ha_config(env, location, directory)
+    if health:
+        check_canonical_names(members)
 
 
-def validate(env, run, *, restore_only=False):
-    location = dedicated_location(env, run)
+def validate(env, run, *, restore_only=False, switching=False):
+    location = dedicated_location(env)
     if env.get("LAB_HDFS_ALLOW_FAILOVER") != "true":
         raise ValueError("dedicated failover must be explicitly enabled")
     if not re.fullmatch(r"[a-z_][a-z0-9_-]*", env["LAB_HDFS_SSH_USER"]):
@@ -95,16 +114,32 @@ def validate(env, run, *, restore_only=False):
         if tuple(env[prefix + k] for k in ("ID", "HOST", "VMID", "NAME", "SERVICE")) != (
                 *node, "hadoop-namenode.service"):
             raise ValueError(f"unexpected dedicated NameNode {number}")
-    validate_ha_config(env, location, env["LAB_HDFS_HA_CONFIG_DIR"], restore_only=restore_only)
+    members = validate_ha_config(env, location, env["LAB_HDFS_HA_CONFIG_DIR"], restore_only=restore_only)
+    if switching:
+        check_canonical_names(members, switching=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("run", nargs="?")
+    modes = parser.add_mutually_exclusive_group()
+    for option in ("storage-only", "health", "switch", "restore-only"):
+        modes.add_argument("--" + option, action="store_true")
+    args = parser.parse_args()
+    if args.health:
+        validate_storage(os.environ, health=True)
+        return
+    run = args.run or ""
+    if not re.fullmatch(r"(nightly|release)-[A-Za-z0-9._-]{1,80}", run) or ".." in run:
+        raise ValueError("invalid run ID")
+    if args.storage_only:
+        validate_storage(os.environ)
+    else:
+        validate(os.environ, run, restore_only=args.restore_only, switching=args.switch)
 
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) < 2 or sys.argv[2:] not in ([], ["--storage-only"], ["--restore-only"]):
-            raise ValueError("expected a run ID and an optional storage or recovery mode")
-        if sys.argv[2:] == ["--storage-only"]:
-            validate_storage(os.environ, sys.argv[1])
-        else:
-            validate(os.environ, sys.argv[1], restore_only=sys.argv[2:] == ["--restore-only"])
+        main()
     except (ValueError, OSError, KeyError, ElementTree.ParseError) as exc:
         sys.exit(f"Dedicated HA preflight failed: {exc}")

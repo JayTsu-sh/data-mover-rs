@@ -370,7 +370,10 @@ Repeated IDs and conflicting definitions of the same lab setting within one file
 stop the run before any fixture or service changes.
 The runner checks each RPC short name or FQDN against the corresponding VM address.
 A name resolving to any other address blocks the run, even when the other member
-is correct. One unresolved member is tolerated if the peer is verified.
+is correct. For ordinary HA access, one unresolved member is tolerated if
+the same peer passes both RPC and canonical Kerberos name checks. A direct RPC
+connection requires the first NameNode. Both DataNode names remain mandatory.
+Before a controlled switch the controller requires both NameNodes to pass.
 The controller can still restart and restore the verified VMs by fixed IP if DNS
 changes after a stop. Cleanup rechecks RPC resolution before deleting the run root.
 The memory gate derives its root from its positional run ID and rejects a mismatched

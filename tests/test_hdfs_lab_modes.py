@@ -31,6 +31,17 @@ class LabModes(unittest.TestCase):
                         RUN_ID=self.run_id, LAB_HDFS_MODE="dedicated",
                         LAB_HDFS_CONFIG_DIR=tmp.name, LAB_HDFS_ALLOW_FAILOVER="true",
                         LAB_HDFS_KEYTAB=str(self.home / "keytab"))
+        self.env["PYTHONPATH"] = tmp.name
+        (self.home / "sitecustomize.py").write_text("""
+import os, socket
+def resolve(host, *args, **kwargs):
+    ips = {"hdfs-namenode.hdfs.local": os.getenv("NN1", "10.131.9.30"),
+           "hdfs-namenode2.hdfs.local": os.getenv("NN2", "10.131.9.33")}
+    if not ips.get(host):
+        raise socket.gaierror("unavailable")
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ips[host], 0))]
+socket.getaddrinfo = resolve
+""")
         (self.home / "keytab").touch()
         (self.home / "core-site.xml").write_text("<configuration/>")
         props = {"dfs.nameservices": "hdfs-ha",
@@ -161,6 +172,37 @@ class LabModes(unittest.TestCase):
         self.launch(HA, self.run_id, success=False)
         self.assertFalse((self.home / "stopped").exists())
 
+    def test_dedicated_readiness_requires_one_usable_member_but_stop_requires_both(self):
+        self.script("getent", """
+        case "$2" in
+          hdfs-datanode1.hdfs.local) echo 10.10.1.31 ;;
+          hdfs-datanode2.hdfs.local) echo 10.10.1.32 ;;
+          *) exit 2 ;;
+        esac""")
+        self.script("ssh", 'if [[ ${!#} == *nfs-status* ]]; then echo "+3 +4.1"; fi')
+        self.script("curl", "echo 200")
+        output = self.home / "outputs"
+        for host, first, second, valid in (
+            ("hdfs-ha", "10.131.9.30", "", True),
+            ("hdfs-ha", "", "10.131.9.33", True),
+            ("hdfs-ha", "", "", False),
+            ("hdfs-ha", "10.131.9.30", "192.0.2.33", False),
+            ("10.131.9.30:9000", "10.131.9.30", "", True),
+            ("10.131.9.30:9000", "", "10.131.9.33", False),
+        ):
+            with self.subTest(host=host, first=first, second=second):
+                output.write_text("")
+                self.launch("tests/lab/health-check.sh", GITHUB_OUTPUT=str(output), success=valid,
+                            LAB_HDFS_LOCATION=f"hdfs://ci@{host}/", NN1=first, NN2=second)
+                self.assertEqual(output.read_text().strip(), "hdfs=success" if valid else "")
+        self.launch(HA, self.run_id, NN2="", success=False)
+        self.assertFalse(self.receipt.parent.exists())
+        # nn1 has no RPC address and nn2 has no canonical name. Neither is usable.
+        site = self.home / "hdfs-site.xml"
+        site.write_text(site.read_text().replace("10.131.9.30", "hdfs-namenode"))
+        self.launch("tests/lab/health-check.sh", LAB_HDFS_LOCATION="hdfs://ci@hdfs-ha/",
+                    NN2="", success=False)
+
     def test_dedicated_gate_checks_each_rpc_alias_before_cleanup(self):
         # Override the resolver in the Python preflight without consulting lab DNS.
         (self.home / "sitecustomize.py").write_text("""
@@ -195,7 +237,10 @@ socket.getaddrinfo = resolve
         (self.home / "sitecustomize.py").write_text("""
 import os, socket
 def resolve(host, *args, **kwargs):
-    ip = "192.0.2.30" if os.path.exists(os.environ["HOME"] + "/stopped") else "10.131.9.30"
+    if host == "hdfs-namenode2.hdfs.local":
+        ip = "10.131.9.33"
+    else:
+        ip = "192.0.2.30" if os.path.exists(os.environ["HOME"] + "/stopped") else "10.131.9.30"
     return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0))]
 socket.getaddrinfo = resolve
 """)

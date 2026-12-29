@@ -16,12 +16,16 @@ require_host_address() {
 # The shared HDFS tunnel verifies the NameNode, DataNode and KDC routes before
 # entering this script. Check canonical Kerberos names for a direct lab run.
 if [[ -z "${LAB_HDFS_BASE_PATH:-}" ]]; then
-  require_host_address hdfs-namenode.hdfs.local "$LAB_HDFS_NAMENODE_HOST"
+  if [[ "${LAB_HDFS_MODE:-shared}" == dedicated ]]; then
+    python3 tests/hdfs_dedicated_gate.py --health
+  else
+    require_host_address hdfs-namenode.hdfs.local "$LAB_HDFS_NAMENODE_HOST"
+    if [[ -n "${LAB_HDFS_HA_NAMENODE2_HOST:-}" ]]; then
+      require_host_address hdfs-namenode2.hdfs.local "$LAB_HDFS_HA_NAMENODE2_HOST"
+    fi
+  fi
   require_host_address hdfs-datanode1.hdfs.local "$LAB_HDFS_DATANODE1_DATA"
   require_host_address hdfs-datanode2.hdfs.local "$LAB_HDFS_DATANODE2_DATA"
-  if [[ -n "${LAB_HDFS_HA_NAMENODE2_HOST:-}" ]]; then
-    require_host_address hdfs-namenode2.hdfs.local "$LAB_HDFS_HA_NAMENODE2_HOST"
-  fi
 fi
 
 # A later matrix-only failure must not suppress the HDFS-specific gates.
