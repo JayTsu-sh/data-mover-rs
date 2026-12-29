@@ -15,6 +15,7 @@ use crate::{Result, error::StorageError};
 mod equivalence;
 mod pruning;
 mod relative_time;
+mod resume;
 mod selection;
 
 /// glob 匹配选项：`require_literal_separator = true` 确保 `*` 不匹配路径分隔符 `/`，
@@ -34,6 +35,16 @@ enum CompareOp {
     Gt, // ">"
     Le, // "<="
     Ge, // ">="
+}
+
+impl CompareOp {
+    fn matches_type(self, actual: &str, expected: &str) -> bool {
+        match self {
+            Self::Eq => actual == expected,
+            Self::Ne => actual != expected,
+            _ => false,
+        }
+    }
 }
 
 /// 时间条件（`modified` / `accessed`）的值类型
@@ -1244,15 +1255,10 @@ impl FilterExpression {
                     _ => MatchResult::MisMatch(MisMatchAddon::Other),
                 }
             }),
-            FilterCondition::Type { operator, value } => {
-                file_type.map_or(MatchResult::LazyMatch, |file_type| {
-                    MatchResult::from_bool(match operator {
-                        CompareOp::Eq => file_type == value,
-                        CompareOp::Ne => file_type != value,
-                        _ => false,
-                    })
-                })
-            }
+            FilterCondition::Type { operator, value } => file_type
+                .map_or(MatchResult::LazyMatch, |file_type| {
+                    MatchResult::from_bool(operator.matches_type(file_type, value))
+                }),
             FilterCondition::Modified { operator, value } => {
                 Self::evaluate_time_condition(*operator, value, modified_epoch, now_epoch)
             }

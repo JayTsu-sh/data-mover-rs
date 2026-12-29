@@ -789,3 +789,44 @@ async fn current_dsl_checkpoints_resume_without_losing_entries_or_bypassing_excl
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn atime_pruning_refuses_checkpoints_but_preserves_ordinary_scans() -> io::Result<()> {
+    let now = now_secs();
+    let old = FileTime::from_unix_time(now - 30 * 86_400, 0);
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("b");
+        std::fs::create_dir(&dir)?;
+        std::fs::write(dir.join("old"), b"x")?;
+        set_file_atime(dir.join("old"), old)?;
+        set_file_atime(&dir, old)?;
+        let make = || anchored_filters(order, now, None, Some("path == b and accessed < 7d"));
+        for request in [
+            make(),
+            make()
+                .resumable(Resumable::Off)
+                .resume_from(Checkpoint::from_bytes(bytes::Bytes::new())),
+        ] {
+            let refused = scan(root.path(), request).await?;
+            assert_eq!(
+                refused.outcome,
+                Err(TraversalTerminalFailure::Resume(
+                    ResumeRefusal::FilterNotResumable
+                ))
+            );
+            assert!(refused.paths.is_empty() && refused.saved.is_empty());
+        }
+        // No listing should have refreshed b before this ordinary scan.
+        let plain = || make().resumable(Resumable::Off);
+        let before = scan(root.path(), plain()).await?;
+        assert_eq!(assert_completed(&before).pruned_dirs, 0);
+        assert_eq!(before.paths, ["b", "b/old"]);
+        // Simulate a listing refresh even on a noatime mount.
+        set_file_atime(&dir, FileTime::from_unix_time(now, 0))?;
+        let after = scan(root.path(), plain()).await?;
+        assert_eq!(assert_completed(&after).pruned_dirs, 1);
+        assert_eq!(after.paths, [] as [String; 0]);
+    }
+    Ok(())
+}

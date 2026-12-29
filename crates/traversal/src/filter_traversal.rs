@@ -35,6 +35,11 @@ mod anchor_tests;
 mod local_tests;
 
 /// `match` / `exclude` filter expressions applied during a role-based traversal.
+///
+/// Ordinary traversal accepts all valid expressions. A checkpoint cannot safely
+/// replay an exclusion that uses directory access time to prune a subtree, since
+/// listing the directory can refresh that time. Such filters return no resume key,
+/// even with a fixed clock. Entry-only access-time tests remain resumable.
 #[derive(Debug)]
 pub struct DslTraversalFilter {
     match_expressions: Option<FilterExpression>,
@@ -196,6 +201,14 @@ impl TraversalFilter for DslTraversalFilter {
     }
 
     fn resume_key(&self) -> Option<Vec<u8>> {
+        if self.timestamp_fields.contains(TimestampField::Accessed)
+            && self
+                .exclude_expressions
+                .as_ref()
+                .is_some_and(FilterExpression::exclusion_pruning_depends_on_atime)
+        {
+            return None;
+        }
         let Some(epoch) = self.time_anchor else {
             return Some(self.selection_key.to_vec());
         };

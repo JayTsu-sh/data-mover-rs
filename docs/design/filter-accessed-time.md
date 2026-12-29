@@ -77,6 +77,29 @@ reactivating a date branch that already rejected an ancestor. For example,
 treated as a directory. The adapter supplies the same relative path on resume.
 Direct `should_skip` callers that omit the path can only test the current entry.
 
+## Checkpoints and directory access times
+
+Listing a directory can refresh its atime. A fixed clock freezes the comparison
+basis only. Blocks re-lists ancestors to rediscover pending siblings. Unordered
+can discard a frontier entry when its ancestor will be listed again. Neither
+checkpoint stores the old directory atime.
+
+For example, with the exclusion `path == b and accessed < 7d`, listing an old
+directory `b` can turn a later visit into a prune, losing the pending `b/old`.
+An ordinary traversal keeps its normal selection and pruning behavior. If an
+exclusion can use atime to prune, the DSL returns no resume key. Both enabling
+checkpoints and supplying a saved checkpoint fail before listing with
+`ResumeRefusal::FilterNotResumable`, even with a fixed anchor. This includes
+automatic recovery in checkpoint mode. Use an ordinary scan without a checkpoint
+for these rules. Restarting a scan evaluates current metadata.
+
+Admission checks full directory matches separately from subtree exclusions.
+An OR carries either independent prune. An AND requires a prune on one side
+and a full match on the other. Type guards are evaluated for directories.
+Globs and ranges are treated conservatively, without proving mutual exclusion.
+Includes, entry-only access-time filters and `accessed < 7d or path == b` remain
+resumable. Replayed entries use their current timestamps.
+
 ## Missing values
 
 An observation may end without an `accessed` value even on a backend that has atime: the plan may be
@@ -350,9 +373,9 @@ before claiming performance parity.
 
 ## Not covered
 
-- No test runs against a mount configured `noatime` / `relatime`, where the kernel stops updating
-  atime. The DSL would then compare a stale value; it cannot detect this, and a traversal test on one
-  host would not generalize to another mount.
+- A Local test simulates a listing refreshing atime so it works under different
+  mount policies. Neither a fixed anchor nor the DSL guarantees fresh atime on
+  `noatime` or `relatime` mounts.
 - No real NFS or S3 walk asserts that their observation reports atime; the Local walker is the one
   covered end to end, and S3 by construction reports none.
 
@@ -362,7 +385,9 @@ deepsync consumes this filter through a pinned `rev`, so its side lands after th
 a `path` dependency cannot be checked out by CI, which makes the path-based manifest a local
 integration setup only. The follow-up deepsync change restores the pinned revision, regenerates
 `Cargo.lock`, and forwards `required_timestamp_fields()` in `PackageFilter` so the mandatory
-startup capability check covers packaged walks too. This is a consumer requirement. Test an
+startup capability check covers packaged walks too. Wrappers must propagate a missing
+resume key. Consumers requesting checkpoints must check the effective filter's
+`resume_key()` before resetting scan state or creating a generation. This is a consumer requirement. Test an
 S3 source with an `accessed` filter and reset enabled, with and without packaging. Assert zero
 resets, generation starts, listings and writes. Exercise a supported `modified` filter as the
 positive control.

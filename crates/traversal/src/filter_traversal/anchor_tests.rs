@@ -150,3 +150,39 @@ fn extreme_explicit_clocks_do_not_overflow_relative_time_comparison() {
     assert!(!should_skip(Some(&expression), None, input(i64::MIN), Some(i64::MAX)).0);
     assert!(should_skip(Some(&expression), None, input(i64::MAX), Some(i64::MIN)).0);
 }
+
+#[test]
+fn only_directory_pruning_that_depends_on_atime_refuses_resume() {
+    for text in [
+        "path == b and accessed < 7d",
+        "accessed == 20240501 and path != other",
+        "dir_date <= 20240301 and (modified < 1d or accessed > 7d)",
+        "type == dir or (path == b and accessed < 7d)",
+        "(name == logs or path == b) and (accessed < 7d or type == file)",
+        "(path == b and accessed < 7d) or path == c",
+    ] {
+        let exclude = DslTraversalFilter::parse(None, Some(text)).assert_value("exclude");
+        assert!(exclude.resume_key().is_none(), "{text}");
+        assert!(
+            exclude.with_time_anchor(10).resume_key().is_none(),
+            "{text}"
+        );
+        let include = DslTraversalFilter::parse(Some(text), None).assert_value("include");
+        assert!(include.resume_key().is_some(), "{text}");
+    }
+    for text in [
+        "accessed < 7d",
+        "name == b and accessed < 7d",
+        "path == b and modified < 7d",
+        "path == b or accessed < 7d",
+        "accessed < 7d or (path == b and modified < 7d)",
+        "type == file and path == b and accessed < 7d",
+        "(path == b and accessed < 7d) and type != dir",
+        "path == b and (type == dir or accessed < 7d)",
+        "(type == file and accessed < 7d) or path == b",
+    ] {
+        let filter =
+            DslTraversalFilter::parse(Some("accessed > 2d"), Some(text)).assert_value("filter");
+        assert!(filter.resume_key().is_some(), "{text}");
+    }
+}
