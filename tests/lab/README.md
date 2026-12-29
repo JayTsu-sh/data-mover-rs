@@ -331,6 +331,11 @@ provide client-scoped configuration for that backend. The keytab must be mounted
 into the process running the test and is never embedded in the URL. Stateful HDFS
 cases run with one test thread to limit contention for the shared DataNodes
 while creating, appending, deleting blocks and recovering leases.
+When running smoke or S3 metadata tests directly in dedicated mode, use the
+pinned RPC endpoint (`10.131.9.30:9000`) or the validated `hdfs-ha` configuration.
+Both entry and cleanup check the storage target without requiring VM credentials
+or permission to stop services. The dedicated workflow launcher still requires
+the full lab configuration and explicit failover approval.
 Root lifecycle cases use the selected lab's `LAB_HDFS_ADMIN_USER` within the
 isolated run root. Read-only smoke coverage uses the user in `LAB_HDFS_LOCATION`.
 

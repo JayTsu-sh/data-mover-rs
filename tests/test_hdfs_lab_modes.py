@@ -445,6 +445,42 @@ socket.getaddrinfo = resolve
                                       active_after="nn2", observation="failure" if fail_query else "success",
                                       cleanup=result))
 
+    def test_standalone_storage_checks_target_before_writes_and_again_on_exit(self):
+        self.script("cargo", """
+        echo "$4" >> "$HOME/tests"
+        if [[ -n ${DRIFT:-} ]]; then
+          sed -i 's/10.131.9.33/192.0.2.33/' "$HOME/hdfs-site.xml"
+        fi
+        """)
+        self.script("python3", """
+        if [[ $1 == */s3_helper.py ]]; then exit 0; fi
+        exec /usr/bin/python3 "$@"
+        """)
+        env = dict(self.env, LAB_S3_ACCESS_KEY="id", LAB_S3_SECRET_KEY="secret")
+        env.pop("LAB_HDFS_ALLOW_FAILOVER")
+        calls = self.home / "tests"
+        for runner in ("run-hdfs-smoke.sh", "run-hdfs-s3-metadata.sh"):
+            for host, valid in (("10.131.9.30:9000", True), ("hdfs-ha", True), ("192.0.2.30:9000", False)):
+                with self.subTest(runner=runner, host=host):
+                    calls.write_text("")
+                    result = subprocess.run(
+                        ["tests/lab/" + runner, self.run_id], cwd=ROOT, timeout=5,
+                        env=dict(env, LAB_HDFS_LOCATION=f"hdfs://ci@{host}/"), text=True, capture_output=True,
+                    )
+                    self.assertEqual(result.returncode == 0, valid, result)
+                    invoked = calls.read_text().splitlines()
+                    self.assertEqual(len(invoked), 2 if valid else 0)
+                    if valid:
+                        self.assertEqual(invoked[-1], "nightly_lab_cleanup_confined_run_root")
+        calls.write_text("")
+        result = subprocess.run(
+            ["tests/lab/run-hdfs-smoke.sh", self.run_id], cwd=ROOT, timeout=5,
+            env=dict(env, LAB_HDFS_LOCATION="hdfs://ci@hdfs-ha/", DRIFT="1"), text=True, capture_output=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls.read_text().splitlines(), ["nightly_lab_"])
+        self.assertIn("unexpected HA RPC address", result.stderr)
+
     def test_pending_restore_blocks_smoke_and_memory_before_any_io(self):
         self.receipt.parent.mkdir(parents=True, mode=0o700)
         self.receipt.write_text("nn1\n")

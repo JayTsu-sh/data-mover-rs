@@ -1,4 +1,4 @@
-"""Bind dedicated failover to the original two lab VMs before any service action."""
+"""Validate dedicated storage targets and separately authorize VM operations."""
 import os
 import re
 import socket
@@ -36,31 +36,23 @@ def validate_rpc_hosts(endpoints, *, restore_only):
         raise ValueError("no dedicated HA RPC host could be resolved")
 
 
-def validate(env, run, *, restore_only=False):
+def dedicated_location(env, run):
     if env.get("LAB_HDFS_MODE") != "dedicated" or any(env.get(key) for key in (
         "LAB_HDFS_BASE_PATH", "LAB_HDFS_TUNNEL_GATEWAY", "LAB_HDFS_CLIENT_FAULT_SOCKET",
     )):
         raise ValueError("dedicated HA requires a direct isolated lab")
     if not re.fullmatch(r"(nightly|release)-[A-Za-z0-9._-]{1,80}", run) or ".." in run:
         raise ValueError("invalid run ID")
-    if env.get("LAB_HDFS_ALLOW_FAILOVER") != "true":
-        raise ValueError("dedicated failover must be explicitly enabled")
-    if not re.fullmatch(r"[a-z_][a-z0-9_-]*", env["LAB_HDFS_SSH_USER"]):
-        raise ValueError("invalid dedicated SSH user")
-    if env["LAB_HDFS_PVE_HOST"] != "10.131.9.20":
-        raise ValueError("unexpected lab hypervisor")
     location = urlsplit(env["LAB_HDFS_LOCATION"])
     if (location.scheme != "hdfs" or location.password is not None or location.query or location.fragment
             or location.path not in ("", "/") or (location.hostname, location.port) not in (
                 ("10.131.9.30", 9000), ("hdfs-ha", None))):
         raise ValueError("unexpected dedicated HDFS endpoint")
-    kind = run.split("-", 1)[0]
-    ha = urlsplit(env["LAB_HDFS_HA_LOCATION"])
-    if (ha.scheme != "hdfs" or not ha.username or ha.password is not None or ha.hostname != "hdfs-ha"
-            or ha.port is not None or ha.query or ha.fragment
-            or ha.path != f"/tmp/data-mover-{kind}/{run}/hdfs/ha"):
-        raise ValueError("unexpected HA target")
-    directory = Path(env["LAB_HDFS_HA_CONFIG_DIR"])
+    return location
+
+
+def validate_ha_config(env, location, directory, *, restore_only=False):
+    directory = Path(directory)
     if not directory.is_absolute() or not all(
         (directory / name).is_file() for name in ("core-site.xml", "hdfs-site.xml")
     ):
@@ -75,16 +67,44 @@ def validate(env, run, *, restore_only=False):
     endpoints = ha_rpc_endpoints(props, "hdfs-ha")
     if set(endpoints) != {"nn1", "nn2"}:
         raise ValueError("unexpected dedicated HA node list")
+    validate_rpc_hosts(endpoints, restore_only=restore_only)
+
+
+def validate_storage(env, run):
+    location = dedicated_location(env, run)
+    if location.hostname == "hdfs-ha":
+        validate_ha_config(env, location, env.get("LAB_HDFS_HA_CONFIG_DIR") or env["LAB_HDFS_CONFIG_DIR"])
+
+
+def validate(env, run, *, restore_only=False):
+    location = dedicated_location(env, run)
+    if env.get("LAB_HDFS_ALLOW_FAILOVER") != "true":
+        raise ValueError("dedicated failover must be explicitly enabled")
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]*", env["LAB_HDFS_SSH_USER"]):
+        raise ValueError("invalid dedicated SSH user")
+    if env["LAB_HDFS_PVE_HOST"] != "10.131.9.20":
+        raise ValueError("unexpected lab hypervisor")
+    kind = run.split("-", 1)[0]
+    ha = urlsplit(env["LAB_HDFS_HA_LOCATION"])
+    if (ha.scheme != "hdfs" or not ha.username or ha.password is not None or ha.hostname != "hdfs-ha"
+            or ha.port is not None or ha.query or ha.fragment
+            or ha.path != f"/tmp/data-mover-{kind}/{run}/hdfs/ha"):
+        raise ValueError("unexpected HA target")
     for number, node in enumerate(NODES, 1):
         prefix = f"LAB_HDFS_HA_NAMENODE{number}_"
         if tuple(env[prefix + k] for k in ("ID", "HOST", "VMID", "NAME", "SERVICE")) != (
                 *node, "hadoop-namenode.service"):
             raise ValueError(f"unexpected dedicated NameNode {number}")
-    validate_rpc_hosts(endpoints, restore_only=restore_only)
+    validate_ha_config(env, location, env["LAB_HDFS_HA_CONFIG_DIR"], restore_only=restore_only)
 
 
 if __name__ == "__main__":
     try:
-        validate(os.environ, sys.argv[1], restore_only=sys.argv[2:] == ["--restore-only"])
+        if len(sys.argv) < 2 or sys.argv[2:] not in ([], ["--storage-only"], ["--restore-only"]):
+            raise ValueError("expected a run ID and an optional storage or recovery mode")
+        if sys.argv[2:] == ["--storage-only"]:
+            validate_storage(os.environ, sys.argv[1])
+        else:
+            validate(os.environ, sys.argv[1], restore_only=sys.argv[2:] == ["--restore-only"])
     except (ValueError, OSError, KeyError, ElementTree.ParseError) as exc:
         sys.exit(f"Dedicated HA preflight failed: {exc}")

@@ -129,21 +129,25 @@ require_hdfs_run_available() {
   fi
 }
 
-cleanup_hdfs_run_root() {
+require_hdfs_storage_target() {
   require_hdfs_run_available "$1" || return 1
   if [[ "${LAB_HDFS_MODE:-shared}" == dedicated ]]; then
-    python3 tests/hdfs_dedicated_gate.py "$1" || return 1
+    python3 tests/hdfs_dedicated_gate.py "$1" --storage-only || return 1
   fi
+}
+
+cleanup_hdfs_run_root() {
+  require_hdfs_storage_target "$1" || return 1
   cargo test --test hdfs_native_contract nightly_lab_cleanup_confined_run_root -- \
     --ignored --exact --test-threads=1
 }
 
 prepare_hdfs_kerberos() {
   local run_id="$1"
-  require_hdfs_run_available "$run_id"
+  export LAB_HDFS_LOCATION LAB_HDFS_ADMIN_USER LAB_HDFS_CONFIG_DIR LAB_HDFS_KEYTAB
+  require_hdfs_storage_target "$run_id" || return 1
   require_hdfs_kerberos_credentials
   isolate_hdfs_process_cache "$run_id"
-  export LAB_HDFS_LOCATION LAB_HDFS_ADMIN_USER LAB_HDFS_CONFIG_DIR LAB_HDFS_KEYTAB KRB5CCNAME
 }
 
 ssh_lab() {
