@@ -1,12 +1,13 @@
 """Bind dedicated failover to the original two lab VMs before any service action."""
 import os
 import re
+import socket
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
-from hdfs_lab_config import client_settings, ha_rpc_endpoints
+from hdfs_lab_config import addresses, client_settings, ha_rpc_endpoints
 
 NODES = (
     ("nn1", "10.131.9.30", "301", "hdfs-namenode"),
@@ -14,7 +15,28 @@ NODES = (
 )
 
 
-def validate(env, run):
+def validate_rpc_hosts(endpoints, *, restore_only):
+    confirmed = False
+    for member, ip, _, name in NODES:
+        host, _ = endpoints[member]
+        if host not in (ip, name, name + ".hdfs.local"):
+            raise ValueError(f"unexpected HA RPC address for {member}")
+        if restore_only:
+            # Service recovery connects to the pinned VM IPs and never opens a storage client.
+            continue
+        try:
+            resolved = {ip} if host == ip else addresses(host)
+        except socket.gaierror:
+            # An unavailable standby must not mask a usable peer.
+            continue
+        if resolved != {ip}:
+            raise ValueError(f"HA RPC host for {member} must resolve only to {ip}")
+        confirmed = True
+    if not restore_only and not confirmed:
+        raise ValueError("no dedicated HA RPC host could be resolved")
+
+
+def validate(env, run, *, restore_only=False):
     if env.get("LAB_HDFS_MODE") != "dedicated" or any(env.get(key) for key in (
         "LAB_HDFS_BASE_PATH", "LAB_HDFS_TUNNEL_GATEWAY", "LAB_HDFS_CLIENT_FAULT_SOCKET",
     )):
@@ -58,13 +80,11 @@ def validate(env, run):
         if tuple(env[prefix + k] for k in ("ID", "HOST", "VMID", "NAME", "SERVICE")) != (
                 *node, "hadoop-namenode.service"):
             raise ValueError(f"unexpected dedicated NameNode {number}")
-        host, _ = endpoints[node[0]]
-        if host not in (node[1], node[3], node[3] + ".hdfs.local"):
-            raise ValueError(f"unexpected HA RPC address for {node[0]}")
+    validate_rpc_hosts(endpoints, restore_only=restore_only)
 
 
 if __name__ == "__main__":
     try:
-        validate(os.environ, sys.argv[1])
+        validate(os.environ, sys.argv[1], restore_only=sys.argv[2:] == ["--restore-only"])
     except (ValueError, OSError, KeyError, ElementTree.ParseError) as exc:
         sys.exit(f"Dedicated HA preflight failed: {exc}")

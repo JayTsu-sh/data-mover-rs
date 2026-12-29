@@ -1,8 +1,13 @@
 """Read the HDFS client settings used to scope lab operations."""
 import re
+import socket
 from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
+
+
+def addresses(host):
+    return {record[4][0] for record in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)}
 
 
 def client_settings(directory):

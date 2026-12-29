@@ -37,5 +37,9 @@ export LAB_HDFS_HA_LOCATION="${LAB_HDFS_HA_LOCATION:-$ha_root/ha}"
 export LAB_HDFS_MEMORY_LOCATION="${LAB_HDFS_MEMORY_LOCATION:-$ha_root}"
 [[ "$LAB_HDFS_HA_LOCATION" == "$ha_root/ha" && "$LAB_HDFS_MEMORY_LOCATION" == "$ha_root" ]] ||
   { echo 'Dedicated HA and memory locations must use the confined run root' >&2; exit 2; }
-python3 tests/hdfs_dedicated_gate.py "$RUN_ID"
+# The HA controller validates its own arguments and distinguishes VM recovery
+# from storage access. Ordinary commands always require the full RPC check.
+if [[ ! "${1:-}" -ef tests/lab/run-hdfs-ha-e2e.sh ]]; then
+  python3 tests/hdfs_dedicated_gate.py "$RUN_ID"
+fi
 exec "$@"

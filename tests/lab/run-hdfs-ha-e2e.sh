@@ -14,7 +14,7 @@ case "$mode" in
     [[ -n "${LAB_HDFS_BASE_PATH:-}" && -z "${LAB_HDFS_CLIENT_FAULT_SOCKET:-}" ]] || exit 2
     ;;
   dedicated)
-    python3 tests/hdfs_dedicated_gate.py "$run_id"
+    python3 tests/hdfs_dedicated_gate.py "$@"
     export LAB_HDFS_LOCATION=hdfs://hdfs-ha/ LAB_HDFS_CONFIG_DIR="$LAB_HDFS_HA_CONFIG_DIR"
     source "$(dirname "$0")/hdfs-dedicated-ha.sh"
     state_dir="$HOME/.local/state/data-mover-hdfs-ha"

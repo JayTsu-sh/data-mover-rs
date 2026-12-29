@@ -363,6 +363,11 @@ it matches XML elements by local name regardless of namespace and trims property
 names and values. Use `nn1,nn2` without spaces between IDs.
 Repeated IDs and conflicting definitions of the same lab setting within one file
 stop the run before any fixture or service changes.
+The runner checks each RPC short name or FQDN against the corresponding VM address.
+A name resolving to any other address blocks the run, even when the other member
+is correct. One unresolved member is tolerated if the peer is verified.
+The controller can still restart and restore the verified VMs by fixed IP if DNS
+changes after a stop. Cleanup rechecks RPC resolution before deleting the run root.
 The memory gate derives its root from its positional run ID and rejects a mismatched
 launcher root before checking capacity, writing fixtures or installing cleanup. Preconfigure
 trusted SSH host keys for

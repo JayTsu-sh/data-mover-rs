@@ -127,6 +127,9 @@ require_hdfs_run_available() {
 
 cleanup_hdfs_run_root() {
   require_hdfs_run_available "$1" || return 1
+  if [[ "${LAB_HDFS_MODE:-shared}" == dedicated ]]; then
+    python3 tests/hdfs_dedicated_gate.py "$1" || return 1
+  fi
   cargo test --test hdfs_native_contract nightly_lab_cleanup_confined_run_root -- \
     --ignored --exact --test-threads=1
 }

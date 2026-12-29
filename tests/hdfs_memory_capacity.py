@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
-from hdfs_lab_config import client_settings, ha_rpc_endpoints
+from hdfs_lab_config import addresses, client_settings, ha_rpc_endpoints
 from hdfs_memory_budget import (
     BASELINE_LARGE_BYTES,
     BASELINE_SETTINGS,
@@ -92,10 +92,6 @@ def jmx(read, name):
 def conf(read, name):
     root = ElementTree.fromstring(read(f"/conf?name={name}"))
     return next((p.findtext("value", "") for p in root.findall("property") if p.findtext("name") == name), "")
-
-
-def addresses(host):
-    return {record[4][0] for record in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)}
 
 
 def configured_rpc_endpoints(target, settings):

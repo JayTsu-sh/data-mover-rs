@@ -161,6 +161,59 @@ class LabModes(unittest.TestCase):
         self.launch(HA, self.run_id, success=False)
         self.assertFalse((self.home / "stopped").exists())
 
+    def test_dedicated_gate_checks_each_rpc_alias_before_cleanup(self):
+        # Override the resolver in the Python preflight without consulting lab DNS.
+        (self.home / "sitecustomize.py").write_text("""
+import os, socket
+def resolve(host, *args, **kwargs):
+    ips = os.environ[host].split(",")
+    if ips == ["unavailable"]:
+        raise socket.gaierror("unavailable")
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0)) for ip in ips]
+socket.getaddrinfo = resolve
+""")
+        site = self.home / "hdfs-site.xml"
+        site.write_text(site.read_text().replace("10.131.9.30", "hdfs-namenode")
+                        .replace("10.131.9.33", "hdfs-namenode2.hdfs.local"))
+        env = dict(PYTHONPATH=str(self.home), LAB_HDFS_LOCATION="hdfs://ci@hdfs-ha/")
+        for first, second, valid in (
+            ("192.0.2.30", "10.131.9.33", False),
+            ("10.131.9.30", "10.131.9.33,192.0.2.33", False),
+            ("unavailable", "unavailable", False),
+            ("unavailable", "10.131.9.33", True),
+            ("10.131.9.30", "10.131.9.33", True),
+        ):
+            with self.subTest(first=first, second=second):
+                (self.home / "deleted").unlink(missing_ok=True)
+                env.update({"hdfs-namenode": first, "hdfs-namenode2.hdfs.local": second})
+                self.launch("tests/lab/cleanup-run.sh", self.run_id, "--hdfs-only", success=valid, **env)
+                self.assertEqual((self.home / "deleted").exists(), valid)
+
+    def test_dns_drift_after_stop_allows_vm_recovery_but_not_storage_cleanup(self):
+        site = self.home / "hdfs-site.xml"
+        site.write_text(site.read_text().replace("10.131.9.30", "hdfs-namenode"))
+        (self.home / "sitecustomize.py").write_text("""
+import os, socket
+def resolve(host, *args, **kwargs):
+    ip = "192.0.2.30" if os.path.exists(os.environ["HOME"] + "/stopped") else "10.131.9.30"
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0))]
+socket.getaddrinfo = resolve
+""")
+        env = dict(PYTHONPATH=str(self.home))
+        output = self.home / "output"
+        self.launch(HA, self.run_id, success=False, HDFS_HA_OUTPUT=str(output), **env)
+        fields = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        self.assertEqual(fields["restoration"], "success")
+        self.assertEqual(fields["cleanup"], "failure")
+        self.assertFalse((self.home / "deleted").exists())
+        self.assertEqual(self.active.read_text().strip(), "nn1")
+        self.receipt.write_text("nn1\n")
+        self.active.write_text("nn2")
+        self.launch(str(ROOT / HA), self.run_id, "--restore-only", **env)
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(self.active.read_text().strip(), "nn1")
+        self.assertFalse((self.home / "deleted").exists())
+
     def test_ambiguous_ha_configuration_blocks_launch_before_cleanup(self):
         site = self.home / "hdfs-site.xml"
         valid = site.read_text()
