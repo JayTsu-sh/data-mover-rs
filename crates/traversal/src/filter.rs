@@ -183,7 +183,7 @@ fn ops_from(defs: &[(&'static str, &'static str)]) -> Vec<FilterOperatorDef> {
         .collect()
 }
 
-/// 返回所有支持的过滤字段定义，与 `FilterCondition` 枚举保持同步。
+/// 返回各字段支持的操作符。`duration_or_date` 的 `==` 和 `!=` 仅用于绝对日期。
 #[must_use]
 pub fn get_filter_field_definitions() -> Vec<FilterFieldDef> {
     vec![
@@ -205,14 +205,14 @@ pub fn get_filter_field_definitions() -> Vec<FilterFieldDef> {
             name: "modified",
             label: "修改时间",
             value_type: "duration_or_date",
-            operators: ops_from(CMP_OPS),
+            operators: ops_from(ALL_OPS),
             enum_values: None,
         },
         FilterFieldDef {
             name: "accessed",
             label: "访问时间",
             value_type: "duration_or_date",
-            operators: ops_from(CMP_OPS),
+            operators: ops_from(ALL_OPS),
             enum_values: None,
         },
         FilterFieldDef {
@@ -759,108 +759,49 @@ fn parse_compact_date_to_epoch(s: &str) -> Result<i64> {
     Ok(date.and_time(NaiveTime::MIN).and_utc().timestamp())
 }
 
-/// 将年月日时分秒转换为 Unix epoch seconds（UTC）
-/// 使用简化的日期算法（基于 Civil 日期到 Unix 天数的转换）
-const fn date_to_epoch(
-    year: i64,
-    month: i64,
-    day: i64,
-    hour: i64,
-    minute: i64,
-    second: i64,
-) -> i64 {
-    // 调整月份：将 1-2 月视为前一年的 13-14 月，简化闰年计算
-    let (y, m) = if month <= 2 {
-        (year - 1, month + 9)
-    } else {
-        (year, month - 3)
-    };
-
-    // 从公元0年到给定日期的天数（Rata Die 算法变体）
-    // January and February of year zero use y = -1. The Gregorian leap-day
-    // count needs floor division to agree with chrono's UTC date literals.
-    let leap_days = y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400);
-    let days = 365 * y + leap_days + (m * 306 + 5) / 10 + (day - 1) - 719_468;
-
-    days * 86400 + hour * 3600 + minute * 60 + second
+#[cfg(test)]
+fn date_to_epoch(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {
+    NaiveDate::from_ymd_opt(year, month, day)
+        .and_then(|date| date.and_hms_opt(hour, minute, second))
+        .unwrap_or_else(|| panic!("invalid fixture date"))
+        .and_utc()
+        .timestamp()
 }
 
-/// 验证月份和日期是否有效
-fn is_valid_date(month: i64, day: i64) -> bool {
-    (1..=12).contains(&month) && (1..=31).contains(&day)
+fn directory_day(year: i32, month: &str, day: &str) -> Option<i64> {
+    let date = NaiveDate::from_ymd_opt(year, month.parse().ok()?, day.parse().ok()?)?;
+    Some(date.and_time(NaiveTime::MIN).and_utc().timestamp())
 }
 
-/// 从目录名中提取日期，按 YYYY-MM-DD → YYYYMMDD → YYMMDD 优先级扫描
-///
-/// 支持日期出现在目录名的开头、中间或末尾，例如：
-/// - "20240301" / "240301" / "2024-03-01"
-/// - `"backup_240301"` / `"20240301_logs"` / "project_2024-03-01_final"
-///
-/// 返回提取到的日期对应的 UTC 午夜 epoch seconds，未找到有效日期则返回 None
+/// Prefer a real YYYY-MM-DD anywhere in the name, then the first valid
+/// compact run. Never reinterpret a rejected eight-digit run as YYMMDD.
 fn extract_date_from_dir_name(name: &str) -> Option<i64> {
-    let bytes = name.as_bytes();
-    let len = bytes.len();
-
-    // 1. 搜索 YYYY-MM-DD 模式（10 字符：4位数字-2位数字-2位数字）
-    if len >= 10 {
-        for i in 0..=len - 10 {
-            if bytes[i + 4] == b'-' && bytes[i + 7] == b'-' {
-                let all_digits = bytes[i..i + 4].iter().all(u8::is_ascii_digit)
-                    && bytes[i + 5..i + 7].iter().all(u8::is_ascii_digit)
-                    && bytes[i + 8..i + 10].iter().all(u8::is_ascii_digit);
-                if all_digits {
-                    let year = name[i..i + 4].parse::<i64>().ok()?;
-                    let month = name[i + 5..i + 7].parse::<i64>().ok()?;
-                    let day = name[i + 8..i + 10].parse::<i64>().ok()?;
-                    if is_valid_date(month, day) {
-                        return Some(date_to_epoch(year, month, day, 0, 0, 0));
-                    }
-                }
-            }
+    for (start, bytes) in name.as_bytes().windows(10).enumerate() {
+        if bytes[4] == b'-'
+            && bytes[7] == b'-'
+            && let Some(raw) = name.get(start..start + 10)
+            && matches_date_shape(raw, b"dddd-dd-dd")
+            && let Some(date) = directory_day(raw[..4].parse().ok()?, &raw[5..7], &raw[8..])
+        {
+            return Some(date);
         }
     }
-
-    // 2/3. 搜索连续数字串，按长度判定 YYYYMMDD 或 YYMMDD
-    let mut i = 0;
-    while i < len {
-        if bytes[i].is_ascii_digit() {
-            let start = i;
-            while i < len && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            let digit_len = i - start;
-            let digit_str = &name[start..i];
-
-            // ≥8 位：取前 8 位尝试 YYYYMMDD
-            if digit_len >= 8 {
-                let year = digit_str[..4].parse::<i64>().ok();
-                let month = digit_str[4..6].parse::<i64>().ok();
-                let day = digit_str[6..8].parse::<i64>().ok();
-                if let (Some(y), Some(m), Some(d)) = (year, month, day)
-                    && y >= 1900
-                    && is_valid_date(m, d)
-                {
-                    return Some(date_to_epoch(y, m, d, 0, 0, 0));
+    name.split(|c: char| !c.is_ascii_digit())
+        .find_map(|digits| match digits.len() {
+            6 => directory_day(
+                2000 + digits[..2].parse::<i32>().ok()?,
+                &digits[2..4],
+                &digits[4..],
+            ),
+            8.. => {
+                let year = digits[..4].parse().ok()?;
+                if year < 1900 {
+                    return None;
                 }
+                directory_day(year, &digits[4..6], &digits[6..8])
             }
-
-            // 恰好 6 位：尝试 YYMMDD
-            if digit_len == 6 {
-                let yy = digit_str[..2].parse::<i64>().ok();
-                let month = digit_str[2..4].parse::<i64>().ok();
-                let day = digit_str[4..6].parse::<i64>().ok();
-                if let (Some(y), Some(m), Some(d)) = (yy, month, day)
-                    && is_valid_date(m, d)
-                {
-                    return Some(date_to_epoch(2000 + y, m, d, 0, 0, 0));
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-
-    None
+            _ => None,
+        })
 }
 
 /// 解析 `dir_date` 条件值为 epoch seconds
@@ -1363,11 +1304,13 @@ impl FilterExpression {
         {
             return MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch);
         }
-        if input.file_type != Some("dir") {
-            return MatchResult::Match(MatchAddon::NonPath);
-        }
-        match input.file_name.and_then(extract_date_from_dir_name) {
-            None => MatchResult::Match(MatchAddon::NonPath),
+        let day = input
+            .file_name
+            .filter(|_| input.file_type == Some("dir"))
+            .and_then(extract_date_from_dir_name);
+        match day {
+            // An undated entry passes an include but cannot prove exclusion.
+            None => MatchResult::from_bool(mode != FilterMode::Exclude),
             Some(day) if matches(day) => MatchResult::Match(MatchAddon::Path),
             Some(_) => MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch),
         }
@@ -4941,12 +4884,10 @@ mod tests {
         for year in [0, 1, 4, 100, 400, 1600, 1900, 1969, 1970, 2000, 2100, 9999] {
             for month in 1..=12 {
                 for day in 1..=31 {
-                    let Some(date) = NaiveDate::from_ymd_opt(year, month, day) else {
-                        continue;
-                    };
-                    let expected = date.and_time(NaiveTime::MIN).and_utc().timestamp();
-                    let name = format!("backup_{date}_final");
-                    assert_eq!(extract_date_from_dir_name(&name), Some(expected), "{name}");
+                    let expected = NaiveDate::from_ymd_opt(year, month, day)
+                        .map(|date| date.and_time(NaiveTime::MIN).and_utc().timestamp());
+                    let name = format!("backup_{year:04}-{month:02}-{day:02}_final");
+                    assert_eq!(extract_date_from_dir_name(&name), expected, "{name}");
                 }
             }
         }
@@ -5441,6 +5382,7 @@ mod tests {
                 let test_value = match def.value_type {
                     "glob" => "\"*.txt\"",
                     "bytes" => "1024",
+                    "duration_or_date" if matches!(op.value, "==" | "!=") => "20240229",
                     "duration_or_date" => "3d",
                     "enum" => def
                         .enum_values

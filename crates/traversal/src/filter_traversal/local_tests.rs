@@ -678,6 +678,10 @@ async fn directory_pruning_refuses_checkpoints_with_the_old_selection_key() -> i
     std::fs::create_dir(root.path().join("k"))?;
     let anchor = now_secs();
     for (include, exclude, version) in [
+        (None, Some("dir_date == 20240501"), 4),
+        (Some("dir_date <= 20240229 or name == pick"), None, 5),
+        (Some("dir_date <= 20240229"), None, 8),
+        (Some("dir_date == '0000-01-01'"), None, 9),
         (Some("dir_date == '0000-01-01'"), None, 8),
         (Some("name == pick or dir_date <= '0000-02-29'"), None, 5),
         (None, Some("dir_date != '0000-03-01'"), 4),
@@ -861,3 +865,5 @@ async fn atime_pruning_refuses_checkpoints_but_preserves_ordinary_scans() -> io:
     }
     Ok(())
 }
+
+mod directory_dates;

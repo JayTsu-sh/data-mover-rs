@@ -30,7 +30,7 @@ Value forms, in precedence order:
 
 `==` / `!=` only make sense for an absolute day, where they compare the UTC day bucket (Euclidean
 division, so pre-1970 dates land in the right day). Relative days with `==` / `!=` are rejected at
-parse time. `get_filter_field_definitions()` therefore exposes only `>` / `<` / `>=` / `<=` for
+parse time. `get_filter_field_definitions()` exposes all six comparisons for
 `modified` and `accessed`; the web field list is generated from it.
 
 Relative conditions keep the same clock discipline as before: `should_skip` reads the clock once per
@@ -40,8 +40,10 @@ subexpressions of a round.
 For `dir_date` literals, YYMMDD (20YY), YYYYMMDD and dashed calendar dates must represent
 real days. The dashed form still permits unpadded months and days such as `2024-1-1`.
 The existing timestamp form also compares equality and inequality by UTC day.
-For example, `1969-12-31T12:00:00` belongs to December 31. Directory name extraction
-is unchanged.
+For example, `1969-12-31T12:00:00` belongs to December 31. Directory names and ancestor components skip invalid calendar candidates
+and keep looking for the next valid date. An undated directory or file passes the
+include date test when its ancestors pass. It never matches an exclude date test.
+A matching excluded directory prunes its subtree.
 
 An include OR can prune a subtree only if **both** branches rule out all descendants.
 With `path == k or accessed < 7d`, an old directory x is skipped but x/recent can still
@@ -227,26 +229,23 @@ changes are accepted rather than bridged:
   empty. Rust callers constructing timestamp literals must supply `changed`,
   using `None` when unobserved. Never write the observed change time back.
 - The traversal checkpoint format stays unchanged. Its DSL selection key uses
-  `data-mover DSL traversal filter v9` for a year-zero `dir_date` literal in either
-  expression. Earlier versions dated January and February directories in that
-  year one day late. Other filters use v8 for include dates outside any OR,
-  which now check ancestors even if the parent observation failed.
+  `data-mover DSL traversal filter v10` whenever either expression contains
+  `dir_date`. Older scans could lose files under an exclude or accept invalid dates.
   Otherwise it uses v7 for excludes containing a negated path
   with a suffix after `**`. Earlier versions could prune eligible descendants.
   Otherwise it uses v6 when a previous short circuit could skip a
-  `path` or `dir_date` predicate. This covers the right subtree of an include AND
+  `path` predicate. This covers the right subtree of an include AND
   outside any OR, the right subtree of an exclude OR and the entire include when
   an exclude is present. The test is structural and independent of the data.
-  Otherwise include OR and pre-epoch, non-midnight `dir_date` equality or inequality
-  in either direction retain v5. Other nonempty filters retain v4. Unfiltered
+  Otherwise include OR retains v5. Other nonempty filters retain v4. Unfiltered
   traversal retains v2. A fingerprint mismatch returns `ResumeRefusal::Mismatch`
   and requires a fresh scan.
 - A nonempty field dependency adds a four-byte mask in `TimestampField::ALL` order to the
   traversal checkpoint fingerprint. Older family-only checkpoints for these filters must be
   rescanned. In particular, a partial NFS observation may now change an exclusion decision.
   Without timestamp dependencies this mask is omitted. The DSL version rule still applies.
-- The field list advertises the four comparisons shared by relative days and
-  absolute dates. An editor using only this list cannot offer date equality.
+- The field list advertises six comparisons. Editors must restrict equality and
+  inequality to absolute dates.
 - A reference to `accessed` on a backend without atime is now a hard failure for new jobs and scans
   instead of a silently ineffective condition.
 - Time values are parsed strictly. Previously a trailing unit was truncated away (`12h` meant 12 days,
@@ -277,8 +276,8 @@ See the [transfer recovery requirements](../architecture/storage-transfer-archit
   absolute dates, leading zeros, `==`/`!=` on relative days), absolute-day comparison, relative
   evaluation with a fixed anchor, and the whitelist/blacklist missing-value matrix including `AND`
   absorption and independent `OR` branches.
-- `crates/traversal/src/filter.rs`: field-definition test now generates only comparison operators for
-  `duration_or_date`, and each generated expression must parse.
+- `crates/traversal/src/filter.rs`: field-definition tests use absolute dates for equality
+  and verify that relative days reject both equality operators.
 - `crates/model/src/metadata_requirements.rs`: undeclared field inherits the family support; a
   per-field declaration overrides only that field; `validate_timestamp_fields` returns the first
   unsupported field.
@@ -341,7 +340,7 @@ See the [transfer recovery requirements](../architecture/storage-transfer-archit
   Date cases resume from each saved checkpoint and check the selected files under
   rejected and nested dated directories. Negated paths with a globstar suffix
   cover both OR orders, nested AND and resume. Only Unordered permits replay of
-  entries across a checkpoint. Both orders reject affected v4, v5, v6 and v7
+  entries across a checkpoint. Both orders reject affected v4 through v9
   selection keys even with the same expressions, dependencies and clock anchor.
   Each session checks its own emitted count and balanced totals, including any replay.
   Both orders also exercise pre-epoch directory timestamps with `==` and `!=`.
@@ -401,14 +400,8 @@ positive control.
 
 ### Field definition acceptance for issue #214
 
-The [issue draft](https://github.com/JayTsu-sh/data-mover-rs/issues/214) asks for
-six advertised operators. This implementation proposes the following narrower
-acceptance criteria for the current single-list API.
-
-- In deepsync's `get_filter_fields` response, verify that `modified` and `accessed`
-  both use `duration_or_date` and list exactly `>`, `<`, `>=` and `<=`.
-- In the DSL, verify all six comparisons for absolute dates. Preserve valid saved
-  expressions such as `accessed == 20240301` even though the generic dropdown
-  cannot generate them. Reject `accessed == 7d` and `modified != 7d`.
-- A future editor offering equality must restrict it to absolute dates. The
-  current field definition cannot describe separate operator lists by value form.
+[Issue #214](https://github.com/JayTsu-sh/data-mover-rs/issues/214) requires six
+advertised operators. In deepsync's `get_filter_fields`, both `modified` and `accessed`
+must expose `duration_or_date` with `==`, `!=`, `>`, `<`, `>=` and `<=`. The editor
+must disable `==` and `!=` for relative days. Preserve saved absolute dates such as
+`accessed == 20240301`. Reject `accessed == 7d` and `modified != 7d`.

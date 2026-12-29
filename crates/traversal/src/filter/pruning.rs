@@ -48,7 +48,6 @@ impl FilterExpression {
     /// Before v6, an entry-only decision could skip a path or date subtree constraint.
     pub(crate) fn selection_version(include: Option<&Self>, exclude: Option<&Self>) -> u8 {
         fn visit(node: &FilterASTNode, mode: FilterMode, could_skip: bool) -> u8 {
-            const YEAR_ONE: i64 = super::date_to_epoch(1, 1, 1, 0, 0, 0);
             match node {
                 FilterASTNode::And(pair) => visit(&pair.left, mode, could_skip).max(visit(
                     &pair.right,
@@ -67,29 +66,15 @@ impl FilterExpression {
                         could_skip,
                     ))
                 }
-                // An old comparison could prune a year-zero directory one day early.
-                FilterASTNode::Condition(FilterCondition::DirDate { epoch, .. })
-                    if *epoch < YEAR_ONE =>
-                {
-                    9
-                }
-                // v5 checked ancestors only inside an include OR. A failed parent
-                // observation can also bypass a date constraint outside an OR.
-                FilterASTNode::Condition(FilterCondition::DirDate { .. })
-                    if mode == FilterMode::Include =>
-                {
-                    8
-                }
+                // Every date condition reads directory names. Old keys can
+                // admit impossible dates or lose files under an exclusion.
+                FilterASTNode::Condition(FilterCondition::DirDate { .. }) => 10,
                 FilterASTNode::Condition(condition)
                     if condition.exclusion_can_flip_below_directory(mode) =>
                 {
                     7
                 }
                 FilterASTNode::Condition(_) if could_skip && node.can_prune() => 6,
-                FilterASTNode::Condition(FilterCondition::DirDate {
-                    operator: CompareOp::Eq | CompareOp::Ne,
-                    epoch,
-                }) if *epoch < 0 && epoch % 86_400 != 0 => 5,
                 FilterASTNode::Condition(_) => 4,
             }
         }

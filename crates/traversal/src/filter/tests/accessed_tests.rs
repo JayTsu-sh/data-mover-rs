@@ -288,7 +288,7 @@ fn directory_pruning_requires_the_excluded_paths_own_time_evidence() {
 }
 
 #[test]
-fn time_fields_advertise_only_operators_valid_for_both_value_forms() {
+fn time_fields_advertise_all_comparisons_and_restrict_relative_days() {
     let fields = get_filter_field_definitions();
     for name in ["accessed", "modified"] {
         let field = fields
@@ -297,10 +297,13 @@ fn time_fields_advertise_only_operators_valid_for_both_value_forms() {
             .assert_value("time field");
         assert_eq!(field.value_type, "duration_or_date");
         let operators: Vec<_> = field.operators.iter().map(|op| op.value).collect();
-        assert_eq!(operators, [">", "<", ">=", "<="]);
-        for op in ["==", "!="] {
+        assert_eq!(operators, ["==", "!=", ">", "<", ">=", "<="]);
+        for op in operators {
             assert!(FilterExpression::parse(&format!("{name} {op} 20240301")).is_ok());
-            assert!(FilterExpression::parse(&format!("{name} {op} 7d")).is_err());
+            assert_eq!(
+                FilterExpression::parse(&format!("{name} {op} 7d")).is_ok(),
+                !matches!(op, "==" | "!=")
+            );
         }
     }
 }
