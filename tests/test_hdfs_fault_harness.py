@@ -234,13 +234,14 @@ expected=digest
 fault() {
   case "$1" in
     down) [[ "$2" == datanodes ]] ;;
-    state) echo "$STATE" ;;
+    state) if [[ -e "$root/started" ]]; then echo "$STATE"; else echo '{"rejected":{}}'; fi ;;
     clear) touch "$root/clear" ;;
   esac
 }
 wait_for_hdfs_write() { test -e "$root/clear"; touch "$root/write"; }
 wait_for_inspect() { test -e "$root/write" && echo "$digest"; }
 start_fault disconnect down datanodes
+touch "$root/started"
 finish_fault check-write
 '''
     for state, digest, success in (
@@ -269,6 +270,32 @@ finish_fault check-write
             else:
                 assert "outcome=unconfirmed" in log
                 assert not (Path(root) / "clear").exists()
+
+
+def test_only_replica_drop_can_count_a_connection_open_before_injection():
+    functions = RUNNER[RUNNER.index("monotonic_ms() {"):RUNNER.index("cleanup_fault_run() {")]
+    script = functions + r'''
+artifact=/dev/null
+fault() {
+  if [[ $1 == state ]]; then
+    printf '{"rejected":{"dn1":%d,"nn1":5}}\n' "$count"
+  fi
+}
+count=1
+start_fault "$1" stall datanodes
+if require_fault_hit 2>/dev/null; then exit 42; fi
+count=2
+require_fault_hit
+fault_hits
+start_fault replica-read down dn1
+require_fault_hit
+fault_hits
+'''
+    for phase in ("token-cancel", "sigterm", "silent-timeout", "datanodes-disconnect"):
+        result = subprocess.run(["bash", "-euo", "pipefail", "-c", script, "_", phase],
+                                capture_output=True, text=True, timeout=5)
+        assert result.returncode == 0, (phase, result)
+        assert result.stdout.splitlines() == ["hits=1 dn1=1 dn2=0 dn3=0", "hits=2 dn1=2"]
 
 
 def test_mutation_checkpoint_does_not_claim_a_network_hit():

@@ -30,22 +30,32 @@ start_fault() {
   fault_phase="$1"
   fault_target="$3"
   echo "phase=$fault_phase injection=$2 target=$fault_target" >>"$artifact"
+  fault_baseline='{"rejected":{}}'
   fault "$2" "$fault_target" >/dev/null
+  # The proxy counts connections already open at injection. Only replica-read
+  # deliberately interrupts an existing client. All other probes start later.
+  if [[ "$fault_phase" != replica-read ]]; then
+    fault_baseline="$(fault state)"
+  fi
 }
 
-# The proxy resets its counters on each injection. Count only the requested nodes.
+# Report the per-node increment for this probe, excluding unrelated roles.
 fault_hits() {
   fault state | python3 -c '
 import json, sys
 target = sys.argv[1]
 nodes = {"namenodes": ["nn1", "nn2"], "datanodes": ["dn1", "dn2", "dn3"]}.get(target, [target])
+baseline = json.loads(sys.argv[2])["rejected"]
 counts = json.load(sys.stdin)["rejected"]
-hits = {node: counts.get(node, 0) for node in nodes}
-if any(type(n) is not int or n < 0 for n in hits.values()):
-    sys.exit("Invalid proxy hit counters")
+hits = {}
+for node in nodes:
+    before, current = baseline.get(node, 0), counts.get(node, 0)
+    if type(before) is not int or type(current) is not int or not 0 <= before <= current:
+        sys.exit("Invalid proxy hit counters")
+    hits[node] = current - before
 print("hits=" + str(sum(hits.values())), *(f"{node}={count}" for node, count in hits.items()))
 sys.exit(0 if any(hits.values()) else 1)
-' "$fault_target"
+' "$fault_target" "$fault_baseline"
 }
 
 require_fault_hit() {

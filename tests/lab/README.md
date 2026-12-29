@@ -908,7 +908,9 @@ watchdog that reaps a stuck inspector before proxy recovery. Each recovery uses 
 For each network injection, `hdfs-fault.log` records the target, per-node and total connection
 hits, milliseconds from injection to observed client exit, and milliseconds from clearing
 the proxy to verified readback (including the write probe for role outages). Only hits on
-the selected nodes count. A missing hit or a failed check fails the run. Token cancellation
+the selected nodes count. For each new inspector, the harness records the counters
+after injection and before launch, then requires an increase. Only the replica
+interruption test counts existing connections. A missing hit or a failed check fails the run. Token cancellation
 latency and final cleanup status are recorded separately. All remote fixtures stay inside
 the confined run root. A fresh tunnel can remove that root after interruption.
 The client still uses its normal Kerberos identity. The fault proxy leaves the
