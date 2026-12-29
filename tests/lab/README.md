@@ -887,7 +887,8 @@ and cancels a read whose DataNode connections accept requests without answering.
 The inspector must return exit code 1 and the expected typed scope, operation,
 class and transience. After the proxy confirms a stalled connection, the inspector
 cancels its read token and waits up to two seconds for that read to return Cancelled.
-SIGTERM tests process termination separately. Each recovery uses an independent content check.
+SIGTERM tests process termination separately. Both cases have a 12-second process
+watchdog that reaps a stuck inspector before proxy recovery. Each recovery uses an independent content check.
 For each network injection, `hdfs-fault.log` records the target, per-node and total connection
 hits, milliseconds from injection to observed client exit, and milliseconds from clearing
 the proxy to verified readback (including the write probe for role outages). Only hits on

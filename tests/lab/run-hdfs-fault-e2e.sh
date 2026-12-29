@@ -342,6 +342,15 @@ run_expect_failure 'silent DataNode connections' 25 "$local_root/stalled.log" 'S
 finish_fault
 echo "silent DataNode connections: bounded failure and readback verified" >>"$artifact"
 
+# Keep the watchdog outside the inspector's process tree. On timeout the EXIT
+# trap still owns child_pid and reaps it before clearing the proxy.
+wait_for_inspector_exit() {
+  timeout --kill-after=1s 12s tail --pid="$child_pid" -s 0.05 -f /dev/null
+  status=0
+  wait "$child_pid" || status=$?
+  child_pid=
+}
+
 start_fault token-cancel stall datanodes
 cancel_file="$(mktemp -d "$local_root/cancel.XXXXXXXX")/trigger"
 # Track the inspector itself so the EXIT trap can kill and reap it before proxy recovery.
@@ -355,11 +364,7 @@ for _ in {1..100}; do
 done
 require_fault_hit
 : >"$cancel_file"
-# Keep the watchdog outside the inspector's process tree.
-timeout --kill-after=1s 12s tail --pid="$child_pid" -s 0.05 -f /dev/null
-status=0
-wait "$child_pid" || status=$?
-child_pid=
+wait_for_inspector_exit
 verify_failure 'cancel stalled read' 12 "$local_root/token-read.log" 'Entry Read Cancelled Transient' "$status"
 grep -Eq '^cancel_elapsed_ms=[0-9]+$' "$local_root/token-read.log"
 finish_fault
@@ -376,9 +381,7 @@ for _ in {1..40}; do
 done
 require_fault_hit
 kill -TERM "$child_pid"
-status=0
-wait "$child_pid" || status=$?
-child_pid=
+wait_for_inspector_exit
 [[ "$status" == 143 ]] || { echo "stalled DataNode read cancellation returned status $status" >&2; exit 1; }
 finish_fault
 echo "silent DataNode connection: SIGTERM and readback verified" >>"$artifact"

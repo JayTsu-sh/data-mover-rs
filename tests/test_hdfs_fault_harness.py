@@ -183,6 +183,47 @@ cleanup_fault_run 0
         assert "cleanup_status=0" in log
 
 
+def test_sigterm_watchdog_reaps_an_unresponsive_inspector_before_recovery():
+    functions = []
+    for name in ("cleanup_fault_run", "wait_for_inspector_exit"):
+        start = RUNNER.index(f"{name}() {{")
+        functions.append(RUNNER[start:RUNNER.index("\n}", start) + 2])
+    start = RUNNER.index('start_fault sigterm stall datanodes')
+    script = "\n".join(functions) + r'''
+set -eu
+local_root=$1
+artifact=$1/artifact
+inspect_binary=$1/inspect
+hdfs_storage=unused
+fault_phase=
+start_fault() { fault_phase=$1; fault_started=0; }
+require_fault_hit() { test -s "$local_root/pid"; }
+fault_hits() { echo hits=1; }
+monotonic_ms() { echo 100; }
+timeout() {
+  [[ $1 == --kill-after=1s && $2 == 12s ]]
+  shift 2
+  command timeout 0.2s "$@"
+}
+fault() { ! kill -0 "$(<"$local_root/pid")" 2>/dev/null && touch "$local_root/reaped"; }
+cargo() { :; }
+trap 'cleanup_fault_run $?' EXIT
+''' + RUNNER[start:RUNNER.index('finish_fault', start)]
+    with tempfile.TemporaryDirectory() as root:
+        probe = Path(root) / "inspect"
+        probe.write_text('''#!/bin/bash
+trap '' TERM
+echo "$$" >"$(dirname "$0")/pid"
+exec sleep 3
+''')
+        probe.chmod(0o700)
+        result = subprocess.run(["bash", "-c", script, "_", root], timeout=5,
+                                capture_output=True, text=True)
+        assert result.returncode == 124, result
+        assert (Path(root) / "reaped").exists()
+        assert "run_status=124 cleanup_status=0" in (Path(root) / "artifact").read_text()
+
+
 def test_fault_evidence_requires_target_hits_and_independent_readback():
     functions = RUNNER[RUNNER.index("monotonic_ms() {"):RUNNER.index("cleanup_fault_run() {")]
     script = functions + r'''
