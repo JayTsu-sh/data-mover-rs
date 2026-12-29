@@ -443,6 +443,15 @@ fn checkpoint_distinguishes_timestamp_fields_with_the_same_filter_key() {
     let previous = print(&request(family, TimestampFields::NONE));
     let accessed = print(&request(family, TimestampFields::ACCESSED));
     let modified = print(&request(family, TimestampFields::MODIFIED));
+    // Fingerprints before partial timestamp observations became usable.
+    assert_ne!(
+        hex(&accessed),
+        "0daca7a54aa87eaa6554c704aa25e9c12ca3ab68ee53e9c8cdaaecf7b503d5e9"
+    );
+    assert_eq!(
+        hex(&modified),
+        "1ccba7aed4215a72aad6606eeeaf21c49466ec6219b7bb77edb71ca517f537f9"
+    );
     assert_ne!(previous, accessed);
     assert_ne!(accessed, modified);
     let fields_only = request(MetadataRequirements::NONE, TimestampFields::MODIFIED);

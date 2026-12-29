@@ -214,7 +214,23 @@ pub(crate) fn fingerprint(
             // Keep the existing fingerprint when no time field affects selection. The
             // four-byte field mask is distinct from every two-byte family/mode record.
             if fields != TimestampFields::NONE {
-                field(&TimestampField::ALL.map(|time| u8::from(fields.contains(time))));
+                // Optional observations can now retain atime and ctime alongside
+                // a missing-mtime failure. Version only affected dependencies.
+                let partial = matches!(
+                    request.observation_plan.timestamps(),
+                    ObservationMode::InlineOnly | ObservationMode::BestEffort
+                );
+                field(&TimestampField::ALL.map(|time| {
+                    if !fields.contains(time) {
+                        0
+                    } else if partial
+                        && matches!(time, TimestampField::Accessed | TimestampField::Changed)
+                    {
+                        2
+                    } else {
+                        1
+                    }
+                }));
             }
             for family in requirements.iter() {
                 let mode = match request.observation_plan.mode(family) {

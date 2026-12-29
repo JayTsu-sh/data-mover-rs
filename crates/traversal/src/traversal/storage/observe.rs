@@ -709,12 +709,21 @@ async fn observe_metadata(
     } else {
         let inline = metadata::inline(metadata_role, descriptor, plan)?;
         let requested = metadata::io_plan(plan, &inline, metadata_role.observation_capabilities());
+        // A second lookup can fail outright or leave a required family
+        // unsatisfied. Keep earlier optional failures even if no entry follows.
+        // Required failures are reported through the child failure itself.
+        let mut observations =
+            super::output::metadata_failures(&descriptor.path, descriptor.version(), &inline);
+        observations.retain(|f| plan.mode(f.family) != ObservationMode::Required);
+        let with_inline = |failure| ObservationError {
+            failure,
+            observations,
+        };
         let observed = match metadata_role
             .observe(&descriptor.path, requested)
             .await
             .map_err(scoped)
         {
-            Ok(observed) => observed,
             Err(StorageRoleFailure::Entry(failure))
                 if failure.class() == FailureClass::PermissionDenied
                     && consumer.is_some_and(|dependencies| {
@@ -735,15 +744,19 @@ async fn observe_metadata(
                     &descriptor.path,
                     failure.class(),
                     failure.transience(),
-                )?
+                )
             }
-            Err(failure) => return Err(failure.into()),
+            result => result,
         };
-        metadata::validate(
-            descriptor,
-            plan,
-            metadata::merge(inline, observed, requested),
-        )?
+        observed
+            .and_then(|observed| {
+                metadata::validate(
+                    descriptor,
+                    plan,
+                    metadata::merge(inline, observed, requested),
+                )
+            })
+            .map_err(with_inline)?
     };
     Ok(metadata)
 }

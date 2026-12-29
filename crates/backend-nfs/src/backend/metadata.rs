@@ -347,12 +347,16 @@ fn observations(
         Some(InlineOwnership::Unmapped) => unmapped(plan.ownership_mode()),
         None => absent(plan.ownership_mode()),
     };
-    MetadataObservations::new(
+    let mut facts = MetadataObservations::new(
         acl,
         xattrs,
         optional_not_applicable(plan.tags()),
         ownership,
-        observed_timestamps(plan.timestamps(), timestamps),
+        if timestamps.modified.is_some() {
+            inline(plan.timestamps(), timestamps)
+        } else {
+            absent(plan.timestamps())
+        },
     )
     .map_err(|_| {
         super::source::entry_failure(
@@ -361,20 +365,19 @@ fn observations(
             crate::model::FailureClass::Protocol,
             crate::model::Transience::Permanent,
         )
-    })
-}
-
-// Scans and transfer inventories compare files by mtime. Neither atime nor
-// ctime can substitute for missing modification evidence.
-fn observed_timestamps(
-    mode: ObservationMode,
-    timestamps: TimestampMetadata,
-) -> MetadataObservation<TimestampMetadata> {
-    if timestamps.modified.is_none() {
-        absent(mode)
-    } else {
-        inline(mode, timestamps)
+    })?;
+    // Keep the protocol failure visible to inventories and purge checks.
+    // Optional filters can still use the actual atime or change evidence.
+    if matches!(
+        plan.timestamps(),
+        ObservationMode::InlineOnly | ObservationMode::BestEffort
+    ) && timestamps.modified.is_none()
+        && (timestamps.accessed.is_some() || timestamps.changed.is_some())
+    {
+        facts.retain_failure(F::Timestamps);
+        facts.set_timestamps(inline(plan.timestamps(), timestamps));
     }
+    Ok(facts)
 }
 
 /// ACL or xattrs of a listed child when answering takes no call: what

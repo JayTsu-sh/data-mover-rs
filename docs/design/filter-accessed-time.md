@@ -136,17 +136,20 @@ keeps the original binding, so a replacement is refused even if all mutations we
 
 NFS listing and GETATTR require mtime whenever the observation plan requests timestamps.
 Missing mtime yields a permanent protocol failure even when atime or ctime is available.
-This prevents an inventory from treating an unknown mtime as Unix epoch zero. With mtime
-present, the adapter preserves atime and ctime independently. A missing atime follows the
-filter rules above. Omitting the timestamp family still yields `NotRequested`.
+Under `InlineOnly` and `BestEffort`, the adapter also preserves any available atime
+and ctime for filtering. Traversal reports the missing mtime even for filtered files.
+Inventory and purge must honor that failure. Under `Required`, missing mtime fails the
+family. Omitting the timestamp family still yields `NotRequested`.
 An NFS listing missing requested ownership attributes reports the same permanent
 protocol failure as GETATTR under `InlineOnly`. Available timestamps survive that
 failure. The failure prevents source purge even for an empty directory.
 When ownership itself is `BestEffort` or `Required` and the listing has no
 ownership attributes, traversal leaves that family pending for a point lookup.
 The lookup preserves listed timestamps. Only its final result determines the
-ownership value, observation failure or required child failure. Enabling I/O
-for timestamps alone does not authorize an ownership lookup.
+ownership value, observation failure or required child failure. Splitting the request
+preserves required timestamp checks. An ownership lookup failure still reports earlier
+optional timestamp failures before the child failure. Enabling I/O for timestamps alone
+does not authorize an ownership lookup.
 
 For automatic and captured copies requiring a stored mtime, a nonempty partial timestamp
 value without mtime fails plan compilation
@@ -165,7 +168,7 @@ An mtime-only NFS observation permits copying that timestamp. Checkpoint discove
 requires a nonempty content version for a stable file handle. A fresh bound stat that disagrees
 with the descriptor on mtime or ctime causes a source conflict even if atime is absent.
 Metadata observation and planning errors take precedence. Without ctime, a successfully planned
-ordinary copy returns a permanent source `Unsupported` before preparing the destination, preserving
+ordinary or expert copy with discovery enabled returns a permanent source `Unsupported` before preparing the destination, preserving
 existing progress and the final file. Explicit `AtomicReplace` copies from zero. See the
 [recovery binding rules](../architecture/storage-transfer-architecture.md).
 
@@ -242,7 +245,10 @@ changes are accepted rather than bridged:
   and requires a fresh scan.
 - A nonempty field dependency adds a four-byte mask in `TimestampField::ALL` order to the
   traversal checkpoint fingerprint. Older family-only checkpoints for these filters must be
-  rescanned. In particular, a partial NFS observation may now change an exclusion decision.
+  rescanned. The mask uses 0 for absent fields and 1 for dependencies, except that
+  `InlineOnly` and `BestEffort` use 2 for accessed and changed dependencies. This
+  invalidates earlier optional-field scans on all backends because partial NFS timestamps
+  can now change selection. Modified-only scans keep their existing fingerprints.
   Without timestamp dependencies this mask is omitted. The DSL version rule still applies.
 - The field list advertises six comparisons. Editors must restrict equality and
   inequality to absolute dates.
@@ -301,8 +307,8 @@ See the [transfer recovery requirements](../architecture/storage-transfer-archit
   `tests/cifs_namespace_contract.rs::real_share_namespace_verbs_roundtrip` sets a distinct
   creation time and compares the SMB listing with fresh bound observation and stat identity.
   An assertion failure triggers fixture cleanup and client close before the panic resumes.
-- NFS `listed_and_bound_timestamps_require_mtime_and_preserve_optional_fields` checks all
-  eight combinations of atime, mtime and ctime on listing and bound GETATTR.
+- NFS `partial_timestamps_keep_filter_facts_and_report_missing_mtime` checks all
+  eight combinations of atime, mtime and ctime across all four observation modes on listing and bound GETATTR.
   `readonly_times_are_refused_before_direct_or_bound_writes` checks refusal before
   SETATTR. Local and NFS check that a valid mode preceding the invalid timestamp in a bound
   batch stays untouched and the refusal points at the timestamp. Local covers each unsupported
@@ -324,6 +330,10 @@ See the [transfer recovery requirements](../architecture/storage-transfer-archit
   Separate cases supply a nonempty version and advance only mtime or only ctime on the bound
   stat. Both cases preserve the old checkpoint and final file before any payload read or write.
   Equal timestamps cannot distinguish writes within the same filesystem clock tick.
+- `crates/transfer/src/transfer/observation_tests/expert_recovery.rs` interrupts a Local
+  source upload to an in-memory S3 protocol after two 8 MiB parts. It checks offer mismatches,
+  missing versions, unchanged resume, and complete replacement bytes after an equal-length
+  rewrite and a fresh scan. Expert always requires verification.
 - `crates/traversal/src/traversal/storage/tests/metadata.rs` checks both traversal orders
   reject unknown field support before listing or observation. Checkpoint tests distinguish
   different field sets under the same filter key and bind the observation mode.
@@ -397,6 +407,12 @@ resume key. Consumers requesting checkpoints must check the effective filter's
 S3 source with an `accessed` filter and reset enabled, with and without packaging. Assert zero
 resets, generation starts, listings and writes. Exercise a supported `modified` filter as the
 positive control.
+
+The remote transfer protocol must forward the current `ExpertSourceOffer` (including
+the opaque optional content version) from source to destination. Pass it directly as the
+second argument to `ExpertDestinationRequest::new`. Upgrade both peers together and test
+interrupted multipart transfers across fresh scans before switching the pinned revision.
+A chunk limit by itself cannot establish which content produced an existing prefix.
 
 ### Field definition acceptance for issue #214
 

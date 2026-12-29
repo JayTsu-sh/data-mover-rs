@@ -102,6 +102,10 @@ pub(super) fn inline(
             .fold(ObservationPlan::default(), |p, family| {
                 if plan.mode(family) == M::Omit || (family == F::OwnershipMode && defer_owner) {
                     p
+                } else if family == F::Timestamps && plan.timestamps() == M::Required {
+                    // observe_listed is always I/O-free. A role may expose partial
+                    // time fields for optional filters but reject them when required.
+                    p.with_timestamps(M::Required)
                 } else {
                     p.with(family, M::InlineOnly)
                 }

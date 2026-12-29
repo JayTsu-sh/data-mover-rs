@@ -309,13 +309,14 @@ LDAP/NIS 的 SVM 会让普通用户都走名字形式，拷过去就全是 nobod
     RMDIR，由 ONTAP 拒绝（之前因子项失败不发）。RMDIR 不递归，不会删掉什么。
 - READDIR 与 GETATTR 在请求时间元数据时要求 mtime。缺失时即使有 atime 或 ctime，
   也返回永久 `Protocol` 观测失败，防止清单比较将未知 mtime 当成真实的 Unix 纪元零值。
-  mtime 存在时按实际返回值保留 atime 和 ctime，缺失的 atime 按过滤规则处理。
+  `InlineOnly` 和 `BestEffort` 同时保留现有的 atime 和 ctime 供过滤使用，遍历仍报告
+  缺 mtime 的失败。`Required` 缺 mtime 时整族失败。缺失的 atime 按过滤规则处理。
   未请求时间时仍返回 `NotRequested`。
   ctime 只提供变更证据。直接写和绑定批次均在写入前拒绝 `changed` 或 `created`。
   绑定批次预检返回首项非法时间的索引且已写条数为零。删源改写测试只恢复 mtime，
   保留原观察的 ctime，核对等长改写后旧观察触发冲突且源文件仍在。
   拷贝计划、持久化和删源各自校验必需的时间字段。
-  普通传输可发现目标进度时，`Checkpointed` 要求文件句柄之外的内容版本。
+  普通传输或 Expert 可发现目标进度时，`Checkpointed` 要求文件句柄之外的内容版本。
   NFS 仅在 mtime 和 ctime 齐备时提供该版本。只有 mtime 时仍能过滤和显式
   `AtomicReplace`。自动元数据观察失败时保留该错误。观察成功但稳定句柄的两次 mtime
   或 ctime 相互矛盾时返回 `Conflict`，缺少恢复版本时在目标准备前返回源端永久

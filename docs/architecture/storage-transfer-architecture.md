@@ -325,7 +325,7 @@ the snapshot unchanged when reconstruction is required. Reconstruction never re-
 backend, but it needs the endpoint the scan ran on: `ObservedEntry::decode_snapshot(bytes,
 &identity)` takes it from `Storage::identity()` or `storage::endpoint_identity(&config)` offline.
 `SnapshotDecodeError::BackendMismatch` for a whole generation means the endpoint moved or is
-spelled differently; treat it as no previous generation. The only entry format is **DMES v10**,
+spelled differently; treat it as no previous generation. The only entry format is **DMES v12**,
 including entries without history. Other versions return `UnsupportedVersion` and require a fresh
 scan. Every format change increments the version byte and updates golden-byte fixtures. Under the
 first-version policy in [AGENTS.md](../../AGENTS.md), historical codecs and fixtures are discarded;
@@ -361,10 +361,13 @@ A traversal may also carry an admission policy (`TraversalFilter`) and a depth b
 decides, per enumerated child, whether the entry is emitted, whether the directory is listed, and
 whether the policy still applies below it; a directory that is not emitted may still be listed, and
 a subtree admitted unconditionally is never consulted again. The policy is expressed as a trait, so
-traversal stays independent of any expression language. When a policy needs the modification time,
-the traversal observes the entry before deciding and, if the plan omitted timestamps, raises them to
-`InlineOnly` for that traversal; it never evaluates a policy against an absent timestamp. A listing
-that already returns timestamps satisfies a timestamps-only plan without a second call.
+traversal stays independent of any expression language. When a policy reads timestamp fields, traversal
+rejects an omitted dependency with `OmittedFilterMetadata` before checking backend support.
+The caller selects an observation mode such as `InlineOnly`. Traversal completes the requested
+observation before deciding. Available fields can coexist with an observation failure.
+The [DSL](../design/filter-accessed-time.md#missing-values) permits missing time values on
+include and treats them as insufficient evidence for exclusion. A missing mtime on NFS still
+produces a failure event even when an optional filter can evaluate the reported atime.
 All states, provenance, empty values, and failures are retained in the opaque entry snapshot.
 
 ### Object history
@@ -428,9 +431,10 @@ and `all_versions_bytes` counts all stored versions (or the file's size without 
 
 `Resumable::On` emits checkpoints around its configured interval and on early termination;
 `resume_from` restarts from a checkpoint only when its fingerprint matches the backend, root,
-filter, observation plan, depth, order and connected history capability. Checkpoint format v2
-rejects old versions. The fingerprint uses the caller's filter digest; it is not inferred from a
-trait object. The checkpoint is deliberately conservative: replay is allowed, omission is not.
+filter, observation plan, depth, order and connected history capability. The DMTC v1 decoder
+rejects unknown versions. The fingerprint binds the caller's filter digest, declared field
+dependencies and observation modes. Changed selection semantics invalidate affected fingerprints
+even if the checkpoint layout stays the same. The checkpoint is deliberately conservative: replay is allowed, omission is not.
 Blocks advances only beyond delivered blocks; Unordered records queued and active directories.
 An oversized frontier disables checkpoint emission rather than recording incomplete progress.
 
@@ -754,6 +758,8 @@ Local captures mtime and ctime from the same stat as its descriptor (mtime and c
 non-Unix platforms). NFS needs both server mtime and ctime to supply a version. CIFS takes
 LastWriteTime and ChangeTime from the same CREATE response as the file ID and content version.
 A stable file ID can survive an in-place edit. Atime is excluded from version comparisons.
+A metadata version cannot distinguish same-size edits within one filesystem timestamp tick
+when all sampled timestamps remain identical.
 For an ordinary or expert `Checkpointed` transfer that can discover progress, a `StableWithinBackend`
 identity requires a nonempty `content_version`. In ordinary transfers automatic metadata observation and planning
 run first. Their errors, including a timeout or a missing required mtime, retain their own
