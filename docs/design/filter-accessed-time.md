@@ -183,8 +183,10 @@ establish what a later execution's source supports.
 Both repositories state that the first release carries no historical compatibility, so the following
 changes are accepted rather than bridged:
 
-- Observation snapshot format rises to v12 (`TimestampMetadata.changed` is encoded). Older
-  snapshots are refused by the decoder.
+- Observation snapshots use v12 to encode `TimestampMetadata.changed`. Rebuild v11
+  snapshots from the source. NFS ctime now populates `changed` and leaves `created`
+  empty. Rust callers constructing timestamp literals must supply `changed`,
+  using `None` when unobserved. Never write the observed change time back.
 - The traversal checkpoint format stays unchanged. Its DSL selection key uses
   `data-mover DSL traversal filter v6` when a previous short circuit could skip a
   `path` or `dir_date` predicate. This covers the right subtree of an include AND
@@ -198,8 +200,8 @@ changes are accepted rather than bridged:
   traversal checkpoint fingerprint. Older family-only checkpoints for these filters must be
   rescanned. In particular, a partial NFS observation may now change an exclusion decision.
   Without timestamp dependencies this mask is omitted. The DSL version rule still applies.
-- `modified` / `accessed` do not advertise `==` / `!=`; a client that built a relative-day equality
-  from the field list would have produced a filter that could never match.
+- The field list advertises the four comparisons shared by relative days and
+  absolute dates. An editor using only this list cannot offer date equality.
 - A reference to `accessed` on a backend without atime is now a hard failure for new jobs and scans
   instead of a silently ineffective condition.
 - Time values are parsed strictly. Previously a trailing unit was truncated away (`12h` meant 12 days,
@@ -214,6 +216,15 @@ changes are accepted rather than bridged:
   (including deepsync’s `PackageFilter`). `TimestampField` gains `Changed`,
   shifting the `Created` discriminant; the enum is only an in-memory index into
   `MetadataCapabilities`, never serialized.
+
+### Rollback
+
+Deploy matching library and consumer builds together. After a rollback, rebuild
+snapshots with the target decoder's version and restart scans with mismatched
+fingerprints. Review saved expressions that use `accessed` before running an
+older parser. Keep transfer progress separate from scan state. A stable source
+identity alone cannot authorize progress discovery without a content version.
+See the [transfer recovery requirements](../architecture/storage-transfer-architecture.md).
 
 ## Tests
 
@@ -332,4 +343,18 @@ integration setup only. The follow-up deepsync change restores the pinned revisi
 startup capability check covers packaged walks too. This is a consumer requirement. Test an
 S3 source with an `accessed` filter and reset enabled, with and without packaging. Assert zero
 resets, generation starts, listings and writes. Exercise a supported `modified` filter as the
-positive control and verify the exposed time operators in the consumer.
+positive control.
+
+### Field definition acceptance for issue #214
+
+The [issue draft](https://github.com/JayTsu-sh/data-mover-rs/issues/214) asks for
+six advertised operators. This implementation proposes the following narrower
+acceptance criteria for the current single-list API.
+
+- In deepsync's `get_filter_fields` response, verify that `modified` and `accessed`
+  both use `duration_or_date` and list exactly `>`, `<`, `>=` and `<=`.
+- In the DSL, verify all six comparisons for absolute dates. Preserve valid saved
+  expressions such as `accessed == 20240301` even though the generic dropdown
+  cannot generate them. Reject `accessed == 7d` and `modified != 7d`.
+- A future editor offering equality must restrict it to absolute dates. The
+  current field definition cannot describe separate operator lists by value form.
