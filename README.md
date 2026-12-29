@@ -487,19 +487,15 @@ DXN's HTTPS endpoint presents a self-signed certificate: trust its CA through
 
 #### Known DXN limitations
 
-- The current DXN lab contract verifies multipart rename of a 20 MiB regular
-  object with spaces, `%`, `?`, `#`, and Chinese text in both keys. It checks
-  the destination data and confirms the source is gone. Earlier DXN runs
-  returned `InvalidArgument` for special characters in the `UploadPartCopy`
-  source key. On that error the source is retained and there is no streaming
-  fallback. Verify the operation against your endpoint before relying on it.
-  A directory-marker destination ending in `/` is rejected locally and leaves
-  the source intact.
+- With `compat=dxn`, the public `Namespace::rename` operation returns
+  `Unsupported` even for regular objects. The DXN lab separately exercises
+  the internal multipart copy-and-delete routine with a 20 MiB object and
+  special characters in both keys. This protocol test bypasses the public
+  capability check. Earlier runs returned `InvalidArgument` for some
+  `UploadPartCopy` source keys.
 - DXN does not preserve the `x-amz-tagging` value supplied to
-  `CreateMultipartUpload`. A multipart rename can therefore copy object data,
-  content type, and user metadata while losing object tags. Callers that
-  require tag preservation should not use multipart rename on DXN until a
-  verified `PutObjectTagging` compatibility path is implemented.
+  `CreateMultipartUpload`. A successful multipart copy can preserve the
+  content and user metadata while losing object tags.
 
 The ArchitectureReady DXN adapter therefore reports tags as unsupported
 without issuing an extra storage request. It still exposes conditional native

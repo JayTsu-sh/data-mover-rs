@@ -30,14 +30,14 @@ impl Intercept for DxnCompatibilityInterceptor {
 
 #[cfg(test)]
 mod tests {
-
-    use super::super::role_protocol::rename::rename_with_limits;
-    use crate::AssertTestValue;
-    use crate::model::{FailureClass, Transience};
-    use crate::storage::backends::s3::S3ProtocolFailure;
     use aws_sdk_s3::operation::head_object::HeadObjectError;
 
-    use super::super::S3Storage;
+    use super::super::role_protocol::rename::rename_with_limits;
+    use super::super::{S3Compatibility, S3Storage, tests::make_test_storage};
+    use crate::AssertTestValue;
+    use crate::model::{FailureClass, StoragePath, Transience};
+    use crate::storage::StorageRoleFailure;
+    use crate::storage::backends::s3::S3ProtocolFailure;
 
     const SIZE: usize = 20 * 1024 * 1024;
     async fn seed(storage: &S3Storage, source: &str) {
@@ -84,6 +84,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dxn_namespace_rejects_regular_object_rename() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut client = make_test_storage(None);
+        client.options.compat = S3Compatibility::Dxn;
+        let storage = client.architecture_storage_with_single_put_threshold(
+            crate::backend::single_put_threshold(None)?,
+        )?;
+        let namespace = storage.namespace()?;
+        assert!(namespace.capabilities().rename.is_err());
+        let source = StoragePath::new("source.bin")?;
+        let destination = StoragePath::new("destination.bin")?;
+        assert!(matches!(
+            namespace.rename(&source, &destination).await,
+            Err(StorageRoleFailure::Entry(error)) if error.class() == FailureClass::Unsupported
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn multipart_rename_limit_preserves_source_when_lab_is_configured() {
         let Ok(url) = std::env::var("LAB_DXN_S3_ARCHITECTURE_URL") else {
             eprintln!("skip: LAB_DXN_S3_ARCHITECTURE_URL is not configured");
@@ -116,7 +135,7 @@ mod tests {
         assert_payload(&storage, &source).await;
         assert_absent(&storage, &marker).await;
 
-        // This DXN supports multipart copy to a regular object, including escaped keys.
+        // Force the internal multipart path. This bypasses the public DXN namespace guard.
         rename_with_limits(&storage, &source, &destination, single_max, part_size)
             .await
             .assert_value("DXN multipart rename");

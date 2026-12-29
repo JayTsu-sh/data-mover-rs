@@ -737,7 +737,7 @@ SKILL.md）上跑出来的差异，以及各自的处理：
 `Resumed { 33554432 }`，BLAKE3 相等；锁行 `result=ok` 带版本、2 条告警、0 标记、1 个 artifact（被扣住的指针版本）；暂停版本
 `destination_version=null`。
 
-特殊字符源键的历史错误、当前普通对象分片重命名契约和 CreateMultipartUpload 丢 tagging 的限制见 README
+DXN 的公开 `Namespace::rename` 返回 `Unsupported`。特殊字符源键的内部协议测试和 CreateMultipartUpload 丢 tagging 的限制见 README
 「Known DXN limitations」。DeleteObjects 的 Content-MD5 要求见测试环境说明。
 
 ### ONTAP S3 NAS 桶实测行为（2026-09-26，ONTAP 9.19.1，桶 `data-mover-nas`）

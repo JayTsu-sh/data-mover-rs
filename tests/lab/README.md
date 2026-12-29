@@ -1014,10 +1014,13 @@ but can be overridden with `LAB_DXN_S3_ENDPOINT` and `LAB_DXN_S3_BUCKET`.
 Credentials remain process-local. The gate covers multipart interruption,
 service-enumerated recovery after outstanding requests settle, restart,
 readback, cancellation, connected-pair route selection, the explicit tag-unsupported result, the
-DXN delete checksum contract, and a standard-S3 isolation control. It forces multipart
-rename of a 20 MiB regular object with spaces, `%`, `?`, `#` and Chinese text in both
-keys. The gate checks destination content and source removal on success. It separately
-checks that a directory-marker target is rejected locally and the source survives.
+DXN delete checksum contract, and a standard-S3 isolation control.
+The public DXN `Namespace::rename` returns `Unsupported` for regular objects.
+A separate internal protocol test calls `rename_with_limits` directly to force
+multipart copy and deletion of a 20 MiB object with spaces, `%`, `?`, `#` and
+Chinese text in both keys. It checks destination content and source removal on
+success. It also checks that a directory-marker target is rejected locally and
+the source survives.
 Every run writes `dxn-s3-evidence.json`, including the exact candidate SHA,
 run ID, environment fingerprint, timestamps, gate ID, and outcome. Nightly and
 release workflows upload this report even when the gate fails.

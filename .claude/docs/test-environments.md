@@ -110,7 +110,8 @@ CI 运行目录中的 `<run-id>` 必须是本次工作流的唯一标识，前�
   `x-amz-version-id`；legal hold 下普通 DELETE 也 403；Object Lock 不自动开版本；重试已完成的 Complete 回 500；SSE-KMS 要 key id；
   3 个网关各自打时间戳（同 key 并发写入 `LastModified` 会倒挂）；只有 null 版本的 key 重开版本后写入再普通 DELETE 会丢掉 null 版本；
   PUT ≤ 5 GiB、part ≥ 5 MiB、DeleteObjects ≤ 1000 key 且要 Content-MD5。
-- 早期实测中，含特殊字符的源键曾触发 UploadPartCopy 的 `InvalidArgument`。当前 DXN 实验室契约验证 20 MiB 普通对象的分片重命名，
+- 早期实测中，含特殊字符的源键曾触发 UploadPartCopy 的 `InvalidArgument`。公开的 DXN `Namespace::rename` 对普通对象也返回 `Unsupported`。
+  实验室直接调用内部 `rename_with_limits` 验证 20 MiB 普通对象的分片复制和删源，
   源键和目标键均含空格、`%`、`?`、`#` 和中文，成功后复查内容和源对象删除结果。目录标记目标由客户端拒绝，源对象保留。
 - DXN-1 也有 NFS 导出（`jay_nfs` 等，v3 / v4.0 可挂），**未批准写入**。
 
