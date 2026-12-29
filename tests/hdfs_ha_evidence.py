@@ -6,8 +6,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
+def _matches_attempt(env, mode):
+    prefixes = {"shared": ("release-ha",), "dedicated": ("nightly", "release")}
+    run, attempt = env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"]
+    return (all(re.fullmatch("[1-9][0-9]*", value) for value in (run, attempt))
+            and any(env["RUN_ID"] == f"{prefix}-{run}-{attempt}" for prefix in prefixes.get(mode, ())))
+
+
 def gate_record(env, hdfs_commit):
-    dedicated = env.get("LAB_HDFS_MODE", "shared") == "dedicated"
+    mode = env.get("LAB_HDFS_MODE", "shared")
+    dedicated = mode == "dedicated"
     step = env["STEP_OUTCOME"]
     observation = env.get("OBSERVATION") or (step if step in ("cancelled", "skipped") else "unknown")
     cleanup = env.get("CLEANUP") or "unknown"
@@ -28,7 +36,7 @@ def gate_record(env, hdfs_commit):
         step == "success" and observation == "success" and cleanup == "success" and retry == "skipped"
         and {before, after} == {"nn1", "nn2"} and fingerprint
         and re.fullmatch("[0-9a-f]{40}", env["CANDIDATE_COMMIT"])
-        and env["STARTED_AT"] and mode_verified
+        and env["STARTED_AT"] and mode_verified and _matches_attempt(env, mode)
     )
     repository = env["GITHUB_REPOSITORY"]
     run_url = f'{env["GITHUB_SERVER_URL"]}/{repository}/actions/runs/{env["GITHUB_RUN_ID"]}'

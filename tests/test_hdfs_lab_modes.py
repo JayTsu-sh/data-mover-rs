@@ -654,6 +654,17 @@ socket.getaddrinfo = resolve
                 self.assertEqual(record["outcome"], "failed" if failure else "passed")
                 self.assertEqual(record["restoration"], "failure" if failure else "success")
                 self.assertEqual(record["reconciliation"], "success" if failure else "skipped")
+                if not failure:
+                    # Replaying otherwise successful outputs in a new attempt must fail the CLI.
+                    retry = self.home / "retry"
+                    retry.mkdir()
+                    env.update(GITHUB_RUN_ATTEMPT="2", RUNNER_TEMP=str(retry))
+                    stale = subprocess.run([sys.executable, "tests/hdfs_ha_evidence.py"], cwd=ROOT,
+                                           env=env, text=True, capture_output=True, timeout=5)
+                    self.assertEqual(stale.returncode, 1, stale)
+                    self.assertIn("inconsistent", stale.stderr)
+                    rejected = json.loads((retry / f"{run}-evidence.json").read_text())
+                    self.assertEqual(rejected["outcome"], "failed")
 
     def test_shared_observer_reports_actual_roles_and_cleanup(self):
         # Exercise the real gate on every sample, including both confirmations.

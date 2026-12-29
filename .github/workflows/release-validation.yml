@@ -90,7 +90,7 @@ jobs:
           from hdfs_upstream_contract import resolved_commit
 
           revision = resolved_commit(Path("Cargo.lock").read_bytes())
-          env = dict(LAB_HDFS_MODE="dedicated", CANDIDATE_COMMIT="0" * 40, RUN_ID="release-preflight",
+          env = dict(LAB_HDFS_MODE="dedicated", CANDIDATE_COMMIT="0" * 40, RUN_ID="release-1-1",
                      STEP_OUTCOME="success", OBSERVATION="success", RESTORATION="success",
                      CLEANUP="success", RECONCILIATION="skipped", ACTIVE_BEFORE="nn1", ACTIVE_AFTER="nn2",
                      FINGERPRINT="preflight", STARTED_AT="2000-01-01T00:00:00Z", GITHUB_REPOSITORY="local/check",
@@ -100,6 +100,8 @@ jobs:
               if (record.get("mode"), record.get("restoration"), record.get("outcome")) != (
                       "dedicated-failover", restoration, outcome):
                   raise SystemExit("The selected revision cannot report dedicated HA restoration")
+          if gate_record(dict(env, GITHUB_RUN_ATTEMPT="2"), revision).get("outcome") != "failed":
+              raise SystemExit("The selected revision cannot bind HA evidence to the workflow attempt")
           PY
       - name: Check lab readiness
         id: lab_ready

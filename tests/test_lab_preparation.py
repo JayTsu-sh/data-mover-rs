@@ -121,6 +121,11 @@ esac
             check("dedicated_ha_supported", False)
             report.write_text("def gate_record(env, revision): return {'mode': 'shared-maintenance'}\n")
             check("dedicated_ha_supported", False)
+            report.write_text("""def gate_record(env, revision):
+    status = env["RESTORATION"]
+    return dict(mode="dedicated-failover", restoration=status, outcome="passed" if status == "success" else "failed")
+""")
+            check("dedicated_ha_supported", False)
             shutil.copy(ROOT / "tests/hdfs_ha_evidence.py", report)
             controller.write_text(controller.read_text().replace("restoration=%s", "old_field=%s"))
             check("dedicated_ha_supported", False)

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Validate the historical real-environment evidence ledger."""
 
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -64,6 +65,22 @@ def validate_links(value, context: str) -> None:
             invalid(f"{context} contains an unsupported link")
 
 
+def _validate_ha_attempt(record, context):
+    # Reconstruct the expected Actions path from the ledger alone. Do not
+    # trust the producer's outcome or the environment of the validating job.
+    prefixes = {"shared-maintenance": "release-ha", "dedicated-failover": "(?:nightly|release)"}
+    prefix = prefixes.get(record["mode"])
+    match = prefix and re.fullmatch(prefix + r"-([1-9][0-9]*)-([1-9][0-9]*)", record["run_id"])
+    links = record["artifact_links"]
+    if not match or len(links) != 1:
+        invalid(f"{context}: invalid HA workflow attempt")
+    run, attempt = match.groups()
+    link = urlparse(links[0])
+    path = f'/{record["repository"]}/actions/runs/{run}/attempts/{attempt}'
+    if link.scheme != "https" or links[0] != f"https://{link.netloc}{path}":
+        invalid(f"{context}: HA workflow attempt does not match artifact link")
+
+
 def validate_record(record: dict, profile_name: str, index: int, captured_at: datetime) -> str:
     context = f"{profile_name}: evidence {index}"
     record = mapping(record, context)
@@ -96,6 +113,8 @@ def validate_record(record: dict, profile_name: str, index: int, captured_at: da
             invalid(f"{context}.completed_at exceeds ledger captured_at")
         non_empty_string(record["gate_id"], f"{context}.gate_id")
         non_empty_string(record["run_id"], f"{context}.run_id")
+        if record["gate_id"] == "DM-HDFS-HA":
+            _validate_ha_attempt(record, context)
     else:
         if timestamp(record["recorded_at"], f"{context}.recorded_at") > captured_at:
             invalid(f"{context}.recorded_at exceeds ledger captured_at")

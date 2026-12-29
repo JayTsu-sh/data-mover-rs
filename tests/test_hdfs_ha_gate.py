@@ -88,6 +88,30 @@ class MaintenanceEvidenceTests(unittest.TestCase):
         self.assertEqual(record["environment_fingerprint"], "hdfscluster/test-gateway")
         self.assertTrue(record["artifact_links"][0].endswith("/runs/123/attempts/2"))
 
+    def test_report_and_ledger_reject_cross_attempt_evidence(self):
+        for mode, prefix in (("shared", "release-ha"), ("dedicated", "nightly"), ("dedicated", "release")):
+            env = dict(self.env, LAB_HDFS_MODE=mode, RUN_ID=f"{prefix}-123-2", RESTORATION="success")
+            good = gate_record(env, "c" * 40)
+            link = good["artifact_links"][0]
+            now = datetime.now(timezone.utc)
+            self.assertEqual(validate_record(good, "hdfs", 0, now), "passed")
+            other = "nightly" if mode == "shared" else "release-ha"
+            for run in (f"{prefix}-123-1", f"{prefix}-456-2", f"{prefix}-123-02", f"{other}-123-2"):
+                with self.subTest(mode=mode, run=run):
+                    failed = gate_record(dict(env, RUN_ID=run), "c" * 40)
+                    self.assertEqual(failed["outcome"], "failed")
+                    with self.assertRaisesRegex(ValueError, "attempt"):
+                        validate_record(dict(good, run_id=run), "hdfs", 0, now)
+            old = link.replace("attempts/2", "attempts/1")
+            for links in ([old], [old, link], [link, old], [link, link], [link.replace("owner/", "other/")],
+                          [link.replace("/123/", "/456/")], [link + "/extra"], ["artifact:attempts/2"]):
+                with self.subTest(mode=mode, links=links), self.assertRaisesRegex(ValueError, "attempt"):
+                    validate_record(dict(good, artifact_links=links), "hdfs", 0, now)
+            for attempt in ("0", "02", "2x"):
+                with self.subTest(mode=mode, attempt=attempt):
+                    bad = dict(env, GITHUB_RUN_ATTEMPT=attempt, RUN_ID=f"{prefix}-123-{attempt}")
+                    self.assertEqual(gate_record(bad, "c" * 40)["outcome"], "failed")
+
     def test_cleanup_failure_does_not_change_verified_observation(self):
         record = gate_record(dict(self.env, STEP_OUTCOME="failure", CLEANUP="failure",
                                   RECONCILIATION="success"), "c" * 40)
