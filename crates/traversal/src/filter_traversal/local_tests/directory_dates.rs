@@ -59,7 +59,7 @@ async fn check_scan_and_resume(
     let full = scan(root, make()?).await?;
     let totals = assert_completed(&full);
     assert_eq!(full.paths, expected, "{order:?}");
-    assert!(!full.saved.is_empty());
+    assert_ne!(full.saved, [] as [(Vec<String>, Checkpoint); 0]);
     for (prefix, checkpoint) in full.saved {
         let resumed = scan(root, make()?.resume_from(checkpoint)).await?;
         assert_resumed_paths(order, prefix, resumed, expected);

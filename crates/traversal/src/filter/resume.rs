@@ -2,6 +2,7 @@
 //! Reading a directory can update its atime, even with a fixed filter clock.
 //! The checkpoint stores neither that observation nor every pending sibling.
 
+use self::Predicate::{Always, DependsOnAtime, Never, Stable};
 use super::{FilterASTNode, FilterCondition, FilterExpression};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,7 +42,6 @@ struct Exclusion {
 
 impl Exclusion {
     fn of(node: &FilterASTNode) -> Self {
-        use Predicate::{Always, DependsOnAtime, Never, Stable};
         match node {
             FilterASTNode::Condition(condition) => {
                 let full = match condition {
