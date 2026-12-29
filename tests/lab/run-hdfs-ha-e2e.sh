@@ -54,10 +54,11 @@ cleanup() {
   fi
   rm -r -- "$local_root" || cleanup_status=$?
   if [[ "$mode" == shared && -n "${HDFS_HA_OUTPUT:-}" ]]; then
-    local outcome=success
+    local observation=success outcome=success
+    if (( status != 0 )); then observation=failure; fi
     if (( cleanup_status != 0 )); then outcome=failure; fi
-    printf 'fingerprint=%s\nactive_before=%s\nactive_after=%s\ncleanup=%s\n' \
-      "${LAB_HDFS_FINGERPRINT:-}" "${before:-}" "${after:-}" "$outcome" >> "$HDFS_HA_OUTPUT"
+    printf 'fingerprint=%s\nactive_before=%s\nactive_after=%s\nobservation=%s\ncleanup=%s\n' \
+      "${LAB_HDFS_FINGERPRINT:-}" "${before:-}" "${after:-}" "$observation" "$outcome" >> "$HDFS_HA_OUTPUT"
   fi
   if (( status != 0 )); then exit "$status"; fi
   exit "$cleanup_status"

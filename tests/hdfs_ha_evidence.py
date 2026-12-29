@@ -7,7 +7,8 @@ from pathlib import Path
 
 
 def gate_record(env, hdfs_commit):
-    observation = env["OBSERVATION"]
+    step = env["STEP_OUTCOME"]
+    observation = env.get("OBSERVATION") or (step if step in ("cancelled", "skipped") else "unknown")
     cleanup = env.get("CLEANUP") or "unknown"
     retry = env["RECONCILIATION"]
     before, after = env.get("ACTIVE_BEFORE"), env.get("ACTIVE_AFTER")
@@ -16,7 +17,7 @@ def gate_record(env, hdfs_commit):
     if env.get("TUNNEL_COMMIT"):
         dependencies["deepsync-rs"] = env["TUNNEL_COMMIT"]
     verified = (
-        observation == "success" and cleanup == "success" and retry == "skipped"
+        step == "success" and observation == "success" and cleanup == "success" and retry == "skipped"
         and {before, after} == {"nn1", "nn2"} and fingerprint
         and re.fullmatch("[0-9a-f]{40}", env["CANDIDATE_COMMIT"])
         and re.fullmatch("[0-9a-f]{40}", env.get("TUNNEL_COMMIT", ""))
@@ -48,7 +49,7 @@ def main():
         print(f'DM-HDFS-HA — {record["outcome"]} (operator initiated)\n', file=summary)
         for field in ("observation", "cleanup", "reconciliation"):
             print(f'- {field} — {record[field]}', file=summary)
-    if record["observation"] == "success" and record["outcome"] != "passed":
+    if os.environ["STEP_OUTCOME"] == "success" and record["outcome"] != "passed":
         raise SystemExit("Missing or inconsistent HDFS HA observation evidence")
 
 

@@ -51,7 +51,8 @@ jobs:
           STARTED_AT: ${{ steps.start.outputs.started_at }}
           CANDIDATE_COMMIT: ${{ steps.candidate.outputs.commit }}
           TUNNEL_COMMIT: ${{ steps.tunnel.outputs.commit }}
-          OBSERVATION: ${{ steps.observe.outcome }}
+          OBSERVATION: ${{ steps.observe.outputs.observation }}
+          STEP_OUTCOME: ${{ steps.observe.outcome }}
           ACTIVE_BEFORE: ${{ steps.observe.outputs.active_before }}
           ACTIVE_AFTER: ${{ steps.observe.outputs.active_after }}
           FINGERPRINT: ${{ steps.observe.outputs.fingerprint }}

@@ -210,7 +210,7 @@ class LabModes(unittest.TestCase):
                 self.assertEqual(process.returncode == 0, result == "success", process)
                 self.assertEqual(dict(line.split("=", 1) for line in output.read_text().splitlines()),
                                  dict(fingerprint="shared/test", active_before="nn1",
-                                      active_after="nn2", cleanup=result))
+                                      active_after="nn2", observation="success", cleanup=result))
 
     def test_failed_restart_requires_retry(self):
         self.launch(HA, self.run_id, success=False, FAIL_START="1")

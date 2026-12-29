@@ -28,7 +28,7 @@ class MaintenanceEvidenceTests(unittest.TestCase):
         self.env = dict(
             GITHUB_REPOSITORY="owner/data-mover-rs", GITHUB_SERVER_URL="https://github.com",
             GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2", RUN_ID="release-ha-123-2",
-            CANDIDATE_COMMIT="a" * 40, TUNNEL_COMMIT="b" * 40, OBSERVATION="success",
+            CANDIDATE_COMMIT="a" * 40, TUNNEL_COMMIT="b" * 40, OBSERVATION="success", STEP_OUTCOME="success",
             ACTIVE_BEFORE="nn1", ACTIVE_AFTER="nn2", FINGERPRINT="hdfscluster/test-gateway",
             STARTED_AT="2025-01-01T00:00:00+00:00", CLEANUP="success", RECONCILIATION="skipped",
         )
@@ -43,10 +43,18 @@ class MaintenanceEvidenceTests(unittest.TestCase):
         self.assertEqual(record["environment_fingerprint"], "hdfscluster/test-gateway")
         self.assertTrue(record["artifact_links"][0].endswith("/runs/123/attempts/2"))
 
+    def test_cleanup_failure_does_not_change_verified_observation(self):
+        record = gate_record(dict(self.env, STEP_OUTCOME="failure", CLEANUP="failure",
+                                  RECONCILIATION="success"), "c" * 40)
+        self.assertEqual(record["observation"], "success")
+        self.assertEqual(record["cleanup"], "failure")
+        self.assertEqual(record["outcome"], "failed")
+
     def test_retry_or_incomplete_evidence_cannot_turn_into_a_pass(self):
         for overrides in (
             dict(OBSERVATION="failure", CLEANUP="failure", RECONCILIATION="success"),
             dict(OBSERVATION="cancelled", CLEANUP="", RECONCILIATION="failure"),
+            dict(OBSERVATION=""), dict(STEP_OUTCOME="failure"),
             dict(OBSERVATION="skipped"), dict(ACTIVE_AFTER="nn1"), dict(FINGERPRINT=""),
             dict(CLEANUP="failure"), dict(CLEANUP=""), dict(CANDIDATE_COMMIT=""), dict(TUNNEL_COMMIT=""),
         ):
