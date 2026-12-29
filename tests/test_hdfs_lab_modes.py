@@ -229,6 +229,28 @@ class LabModes(unittest.TestCase):
             self.assertEqual(self.active.read_text().strip(), original)
             self.assertFalse(self.receipt.exists())
 
+    def test_late_role_query_fails_observation_but_restores_services(self):
+        # Simulate a result delivered after the deadline despite the timeout.
+        self.script("timeout", """
+        if [[ "$*" == *-getServiceState* && -f $HOME/stopped && ! -e $HOME/late ]]; then
+          echo "$2" > "$HOME/late"
+          sleep 2
+          echo active
+          exit 0
+        fi
+        exec /usr/bin/timeout "$@"
+        """)
+        output = self.home / "output"
+        script = (ROOT / HA).read_text().replace("switch_window=360", "switch_window=1")
+        self.launch("bash", "-c", script, HA, self.run_id, success=False, HDFS_HA_OUTPUT=str(output))
+        self.assertEqual((self.home / "late").read_text().strip(), "1s")
+        fields = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        self.assertEqual(fields["active_after"], "")
+        self.assertEqual(fields["observation"], "failure")
+        self.assertEqual(fields["restoration"], "success")
+        self.assertEqual(fields["cleanup"], "success")
+        self.assertEqual(self.active.read_text().strip(), "nn1")
+
     def test_bad_digest_and_interrupted_stop_restore_original(self):
         for failure in ("BAD_DIGEST", "INTERRUPT"):
             (self.home / "stopped").unlink(missing_ok=True)

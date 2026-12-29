@@ -84,17 +84,20 @@ cargo_build_examples --locked hdfs_ha_probe
 probe="$(cargo_example_binary hdfs_ha_probe)"
 args=(--storage "$LAB_HDFS_RUN_ROOT/ha" --config-dir "$LAB_HDFS_CONFIG_DIR")
 active_namenode() {
+  local remaining="${1:-30}"
   if [[ "$mode" == dedicated ]]; then
     if [[ -f "$restore_file" ]]; then
       local peer=$((3 - ${before#nn}))
-      [[ "$(ha_admin "$peer" -getServiceState "nn$peer")" == active ]] || return 1
+      local budget=$((remaining < 30 ? remaining : 30))
+      [[ "$(ha_admin "$budget" "$peer" -getServiceState "nn$peer")" == active ]] || return 1
       echo "nn$peer"
     else
       ha_pair
     fi
     return
   fi
-  timeout --kill-after=1s 20s python3 tests/hdfs_ha_gate.py --ssh-dir \
+  local budget=$((remaining < 20 ? remaining : 20))
+  timeout --kill-after=1s "${budget}s" python3 tests/hdfs_ha_gate.py --ssh-dir \
     "${LAB_HDFS_MEMORY_CAPACITY_SSH_DIR:-$HOME/.local/share/terrasync-hdfs-ci}"
 }
 
@@ -120,13 +123,15 @@ else
   echo "HDFS HA observer ready. Active NameNode is $before. Operator may now perform the planned switch."
 fi
 deadline=$((SECONDS + switch_window))
-while (( SECONDS < deadline )); do
+while (( (remaining = deadline - SECONDS) > 0 )); do
   kill -0 "$observer_pid" 2>/dev/null || { echo 'HDFS HA metadata observer exited early' >&2; exit 1; }
-  if node="$(active_namenode)" && [[ "$node" != "$before" ]]; then
+  if node="$(active_namenode "$remaining")" && (( SECONDS < deadline )) && [[ "$node" != "$before" ]]; then
     after="$node"
     break
   fi
-  sleep 2
+  remaining=$((deadline - SECONDS))
+  (( remaining > 0 )) || break
+  sleep "$((remaining < 2 ? remaining : 2))"
 done
 [[ -n "$after" ]] || { echo 'No NameNode role change observed within the maintenance window' >&2; exit 1; }
 actual="$(timeout --kill-after=1s 60s "$probe" "${args[@]}" --action inspect)"

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Sourced only by the dedicated lab controller. The shared tunnel never loads this file.
 ha_ssh() {
-  local login="$1"
-  shift
-  timeout --kill-after=2s 30s ssh -o BatchMode=yes -o StrictHostKeyChecking=yes \
+  local budget="$1" login="$2"
+  shift 2
+  timeout --kill-after=2s "${budget}s" ssh -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o ConnectTimeout=5 -i "$LAB_SSH_KEY" -- "$login" "$@"
 }
 
@@ -16,17 +16,17 @@ ha_check_node() {
   local n="$1" host name config
   host="$(ha_node "$n" HOST)"
   name="$(ha_node "$n" NAME)"
-  config="$(ha_ssh "$LAB_ROOT_SSH_USER@$LAB_HDFS_PVE_HOST" "qm config '$(ha_node "$n" VMID)'")" || return 1
+  config="$(ha_ssh 30 "$LAB_ROOT_SSH_USER@$LAB_HDFS_PVE_HOST" "qm config '$(ha_node "$n" VMID)'")" || return 1
   grep -Fxq "name: $name" <<<"$config" || return 1
   grep -Eq "^ipconfig0: .*ip=${host//./\\.}/" <<<"$config" || return 1
-  ha_ssh "$LAB_HDFS_SSH_USER@$host" \
+  ha_ssh 30 "$LAB_HDFS_SSH_USER@$host" \
     "test \"\$(hostname)\" = '$name' && sudo -n systemctl cat hadoop-namenode.service hadoop-zkfc.service >/dev/null"
 }
 
 ha_admin() {
-  local n="$1"
-  shift
-  ha_ssh "$LAB_HDFS_SSH_USER@$(ha_node "$n" HOST)" \
+  local budget="$1" n="$2"
+  shift 2
+  ha_ssh "$budget" "$LAB_HDFS_SSH_USER@$(ha_node "$n" HOST)" \
     "sudo -n -u hdfs env JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 HADOOP_CONF_DIR=/etc/hadoop HADOOP_LOG_DIR=/var/log/hadoop bash -se -- $*" <<'REMOTE'
 set -eu
 cache="$(mktemp -d)"
@@ -42,8 +42,8 @@ REMOTE
 
 ha_pair() {
   local first second
-  first="$(ha_admin 1 -getServiceState nn1)" || return 1
-  second="$(ha_admin 2 -getServiceState nn2)" || return 1
+  first="$(ha_admin 30 1 -getServiceState nn1)" || return 1
+  second="$(ha_admin 30 2 -getServiceState nn2)" || return 1
   case "$first:$second" in
     active:standby) echo nn1 ;;
     standby:active) echo nn2 ;;
@@ -58,9 +58,9 @@ ha_service() {
   python3 tests/hdfs_dedicated_gate.py "$run_id" || return 2
   ha_check_node "$n" || return 1
   host="$(ha_node "$n" HOST)"
-  ha_ssh "$LAB_HDFS_SSH_USER@$host" "sudo -n systemctl $action hadoop-namenode.service" || return 1
+  ha_ssh 30 "$LAB_HDFS_SSH_USER@$host" "sudo -n systemctl $action hadoop-namenode.service" || return 1
   if [[ "$action" == start ]]; then
-    ha_ssh "$LAB_HDFS_SSH_USER@$host" 'sudo -n systemctl reset-failed hadoop-zkfc.service; sudo -n systemctl start hadoop-zkfc.service'
+    ha_ssh 30 "$LAB_HDFS_SSH_USER@$host" 'sudo -n systemctl reset-failed hadoop-zkfc.service; sudo -n systemctl start hadoop-zkfc.service'
   fi
 }
 
@@ -85,7 +85,7 @@ ha_restore() {
   ha_service "${original#nn}" start || return 1
   current="$(ha_wait_pair)" || return 1
   if [[ "$current" != "$original" ]]; then
-    ha_admin "$peer" -failover "$current" "$original" || return 1
+    ha_admin 30 "$peer" -failover "$current" "$original" || return 1
   fi
   ha_wait_pair "$original" >/dev/null || return 1
   # The EXIT trap calls this under `ha_restore || cleanup_status=1`, where errexit
