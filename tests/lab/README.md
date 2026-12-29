@@ -385,7 +385,9 @@ it matches XML elements by local name regardless of namespace and trims property
 names and values. Use `nn1,nn2` without spaces between IDs.
 Repeated IDs and conflicting definitions of the same lab setting within one file
 stop the run before any fixture or service changes.
-The runner checks each RPC short name or FQDN against the corresponding VM address.
+The runner requires port 9000 for both dedicated NameNode RPC endpoints and
+checks each short name or FQDN against the corresponding VM address. Fixed-IP
+service restoration does not depend on the runner's RPC port setting.
 The storage and HTTPS capacity checks reject HA settings that replace these
 addresses with reverse DNS names (`dfs.client.failover.resolve-needed.hdfs-ha=true`
 and `dfs.client.failover.resolver.useFQDN.hdfs-ha` true or absent). Explicit

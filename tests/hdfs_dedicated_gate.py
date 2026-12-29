@@ -10,6 +10,7 @@ from xml.etree import ElementTree
 
 from hdfs_lab_config import addresses, client_settings, eager_rpc_resolution, ha_rpc_endpoints, rpc_addresses
 
+RPC_PORT = 9000
 NODES = (
     ("nn1", "10.131.9.30", "301", "hdfs-namenode"),
     ("nn2", "10.131.9.33", "304", "hdfs-namenode2"),
@@ -19,12 +20,14 @@ NODES = (
 def validate_rpc_hosts(endpoints, *, restore_only, eager):
     confirmed = set()
     for member, ip, _, name in NODES:
-        host, _ = endpoints[member]
+        host, port = endpoints[member]
         if host not in (ip, name, name + ".hdfs.local"):
             raise ValueError(f"unexpected HA RPC address for {member}")
         if restore_only:
             # Service recovery connects to the pinned VM IPs and never opens a storage client.
             continue
+        if port != RPC_PORT:
+            raise ValueError(f"unexpected HA RPC port for {member}")
         resolved = {ip} if host == ip else rpc_addresses(host, eager=eager)
         if not resolved and not eager:
             continue
@@ -59,7 +62,7 @@ def dedicated_location(env):
     location = urlsplit(env["LAB_HDFS_LOCATION"])
     if (location.scheme != "hdfs" or location.password is not None or location.query or location.fragment
             or location.path not in ("", "/") or (location.hostname, location.port) not in (
-                ("10.131.9.30", 9000), ("hdfs-ha", None))):
+                (NODES[0][1], RPC_PORT), ("hdfs-ha", None))):
         raise ValueError("unexpected dedicated HDFS endpoint")
     return location
 

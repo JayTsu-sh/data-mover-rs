@@ -242,6 +242,24 @@ socket.getaddrinfo = resolve
         self.launch(HA, self.run_id, success=False)
         self.assertFalse((self.home / "stopped").exists())
 
+    def test_dedicated_rpc_ports_bind_both_peers_but_not_vm_restoration(self):
+        site = self.home / "hdfs-site.xml"
+        valid = site.read_text()
+        for host, port in (("10.131.9.30", 8020), ("10.131.9.33", 22)):
+            with self.subTest(host=host):
+                site.write_text(valid.replace(f"{host}:9000", f"{host}:{port}"))
+                self.launch(HA, self.run_id, success=False)
+                self.launch("tests/lab/cleanup-run.sh", self.run_id, "--hdfs-only", success=False,
+                            LAB_HDFS_LOCATION="hdfs://ci@hdfs-ha/")
+                self.assertFalse((self.home / "stopped").exists())
+                self.assertFalse((self.home / "deleted").exists())
+        self.receipt.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.receipt.write_text("nn1\n")
+        self.active.write_text("nn2")
+        self.launch(HA, self.run_id, "--restore-only")
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(self.active.read_text().strip(), "nn1")
+
     def test_dedicated_readiness_requires_one_usable_member_but_stop_requires_both(self):
         self.script("getent", """
         case "$2" in
@@ -536,6 +554,7 @@ socket.getaddrinfo = resolve
         elif [[ "$*" == *" tests/hdfs_dedicated_gate.py "*" --switch" ]]; then
           touch "$HOME/checked"
           case "$FAILURE" in
+            port) sed -i 's/10.131.9.33:9000/10.131.9.33:22/' "$HOME/hdfs-site.xml" ;;
             rejected) echo nn2 > "$HOME/active"; exit 2 ;;
             changed) echo nn2 > "$HOME/active" ;;
             observer)
@@ -549,7 +568,7 @@ socket.getaddrinfo = resolve
         fi
         exec /usr/bin/timeout "$@"
         """)
-        for failure in ("rejected", "changed", "observer"):
+        for failure in ("rejected", "changed", "observer", "port"):
             with self.subTest(failure=failure):
                 self.active.write_text("nn1")
                 for name in ("checked", "end-observer", "actions", "report"):
@@ -559,7 +578,7 @@ socket.getaddrinfo = resolve
                 self.assertTrue((self.home / "checked").exists())
                 self.assertFalse((self.home / "actions").exists())
                 self.assertFalse(self.receipt.exists())
-                self.assertEqual(self.active.read_text().strip(), "nn1" if failure == "observer" else "nn2")
+                self.assertEqual(self.active.read_text().strip(), "nn1" if failure in ("observer", "port") else "nn2")
                 self.assertIn("restoration=skipped", (self.home / "report").read_text())
 
     def test_failed_ssh_with_active_output_does_not_confirm_switch(self):
