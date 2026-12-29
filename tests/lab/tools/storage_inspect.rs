@@ -1,16 +1,19 @@
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use clap::Parser;
-use data_mover::storage::{BackendConnectError, StorageRoleFailure};
-use std::time::{Duration, Instant};
+use data_mover::model::{EntryKind, StoragePath};
+use data_mover::storage::{
+    BackendConnectError, ReadRequest, SourceDescriptor, Storage, StorageRoleFailure,
+};
+use futures::StreamExt as _;
 use tokio_util::sync::CancellationToken;
+
+use endpoint_support::Result;
+
 #[allow(dead_code)]
 #[path = "../../../examples/support/endpoint.rs"]
 mod endpoint_support;
-use data_mover::model::{EntryKind, StoragePath};
-use data_mover::storage::{ReadRequest, SourceDescriptor, Storage};
-use endpoint_support::Result;
-use futures::StreamExt as _;
 
 #[derive(Debug, Parser)]
 #[command(about = "Reopen one stored file and print its exact size and BLAKE3 hash")]

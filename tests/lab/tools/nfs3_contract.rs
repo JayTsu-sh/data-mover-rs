@@ -10,9 +10,10 @@ use data_mover::model::{
     ObservationPlan, ObservationSupport, OwnershipMode, StoragePath, Transience,
 };
 use data_mover::storage::{
-    BackendConfig, ByteStream, DestinationPrepareRequest, FinalDestination, MetadataMutation,
-    NfsBackendConfig, PrepareFact, PrepareRequest, PublishRequest, ResumeMode, Storage,
-    StorageRoleFailure, VerifyRequest, connect_backend,
+    BackendConfig, ByteStream, DeleteTreeOutcome, DeleteTreeRequest, DestinationPrepareRequest,
+    FinalDestination, MetadataMutation, NfsBackendConfig, PrepareFact, PrepareRequest,
+    PublishRequest, ResumeMode, Storage, StorageRoleFailure, VerifyRequest, connect_backend,
+    delete_tree,
 };
 use data_mover::transfer::{
     ReadBackVerification, SourceQosGroup, SourceQosPolicy, TransferIdentity, TransferPolicy,
@@ -675,7 +676,6 @@ fn nfs40_run_path(run: &str) -> Option<StoragePath> {
 }
 
 async fn cleanup_nfs40(mount: &str, run: &str) -> ContractResult {
-    use data_mover::storage::{DeleteTreeOutcome, DeleteTreeRequest, delete_tree};
     let root = nfs40_run_path(run).ok_or("invalid NFSv4.0 cleanup scope")?;
     let storage = connect_backend(BackendConfig::Nfs(NfsBackendConfig {
         url: mount.to_owned(),
