@@ -1069,7 +1069,11 @@ status, malformed listings and truncated final checks fail cleanup.
 Any bucket or prefix echoed by the service must match the request on every page,
 including empty pages. The helper checks both bucket fields in the original XML
 because the SDK can omit unmodeled fields. It compares the decoded prefix
-with the request. A mixed-scope page cannot authorize any deletion or abort.
+with the request. Each entry must have one nonempty text key and, where
+applicable, one text version or upload ID. A malformed or mixed-scope page
+cannot authorize any deletion or abort. If the SDK fails to decode the next
+page, cleanup still processes the previously confirmed page and runs the
+independent final checks.
 Cleanup still tries independent upload keys and reports the failed listing.
 Both individual and bulk deletion require a
 final check for objects and unfinished uploads on each endpoint.

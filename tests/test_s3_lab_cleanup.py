@@ -327,6 +327,85 @@ class MultipartCleanupTests(unittest.TestCase):
                             with self.assertRaisesRegex(SystemExit, "scope mismatch"):
                                 self.invoke("delete-prefix", False)
 
+    def sdk_cleanup(self, api, pages, calls, *, single=True):
+        """Exercise botocore decoding and pagination, replacing only HTTP transport."""
+        import boto3
+        from botocore.awsrequest import AWSResponse
+
+        roots = {"ListObjectsV2": "ListBucketResult", "ListObjectVersions": "ListVersionsResult",
+                 "ListMultipartUploads": "ListMultipartUploadsResult"}
+        remaining = iter(pages)
+
+        def respond(request, event_name, **kwargs):
+            operation = event_name.split(".")[-1]
+            calls.append(operation)
+            if operation == "GetBucketVersioning":
+                status = "<Status>Enabled</Status>" if api == "ListObjectVersions" else ""
+                body = f"<VersioningConfiguration>{status}</VersioningConfiguration>"
+            elif operation in roots:
+                empty = "<IsTruncated>false</IsTruncated>"
+                fields = next(remaining, empty) if operation == api else empty
+                root = roots[operation]
+                body = f'<{root} xmlns="urn:s3">{fields}</{root}>'
+            else:
+                body = "<DeleteResult/>" if operation == "DeleteObjects" else ""
+            raw = Mock()
+            raw.stream.return_value = [body.encode()]
+            return AWSResponse(request.url, 200, {}, raw)
+
+        s3 = boto3.client("s3", region_name="us-east-1", endpoint_url="https://lab.invalid",
+                          aws_access_key_id="test-id", aws_secret_access_key="test-secret")
+        s3.meta.events.register("before-send.s3", respond)
+        command = "abort-multipart-prefix" if api == "ListMultipartUploads" else "delete-prefix"
+        with patch.object(boto3, "client", return_value=s3):
+            self.invoke(command, single)
+
+    def test_sdk_rejects_ambiguous_identity_before_mutating_any_entry(self):
+        for api, entry, identifier in (("ListObjectsV2", "Contents", None),
+                                       ("ListObjectVersions", "Version", "VersionId"),
+                                       ("ListObjectVersions", "DeleteMarker", "VersionId"),
+                                       ("ListMultipartUploads", "Upload", "UploadId")):
+            fields = {"Key": self.prefix + self.key}
+            if identifier:
+                fields[identifier] = "first"
+            valid = "".join(f"<{k}>{v}</{k}>" for k, v in fields.items())
+            earlier = f"<{entry}>{valid}</{entry}>"
+            calls = []
+            self.sdk_cleanup(api, ["<IsTruncated>false</IsTruncated>" + earlier], calls,
+                             single=entry != "DeleteMarker")
+            mutation = {"Upload": "AbortMultipartUpload", "DeleteMarker": "DeleteObjects"}
+            self.assertEqual(calls.count(mutation.get(entry, "DeleteObject")), 1)
+            for field in fields:
+                for fragment in ("<extra/>more", f"</{field}><{field}>second"):
+                    with self.subTest(entry=entry, field=field, fragment=fragment):
+                        invalid = valid.replace(f"</{field}>", fragment + f"</{field}>")
+                        page = f"<IsTruncated>false</IsTruncated>{earlier}<{entry}>{invalid}</{entry}>"
+                        calls = []
+                        with self.assertRaisesRegex(SystemExit, "cleanup failed"):
+                            self.sdk_cleanup(api, [page], calls, single=entry != "DeleteMarker")
+                        self.assertFalse({"DeleteObject", "DeleteObjects", "AbortMultipartUpload"} & set(calls))
+                        self.assertEqual(calls.count(api), 2)
+
+    def test_sdk_url_decoding_failure_preserves_previous_page_and_rechecks(self):
+        for entry in ("Contents", "Version", "DeleteMarker"):
+            versioned = entry != "Contents"
+            api = "ListObjectVersions" if versioned else "ListObjectsV2"
+            marker = (f"<NextKeyMarker>{self.prefix}a</NextKeyMarker><NextVersionIdMarker>v1</NextVersionIdMarker>"
+                      if versioned else "<NextContinuationToken>more</NextContinuationToken>")
+            version = "<VersionId>v1</VersionId>" if versioned else ""
+            encoding = "<EncodingType>url</EncodingType>"
+            first = (f"{encoding}<IsTruncated>true</IsTruncated><{entry}><Key>{self.prefix}a%20b</Key>"
+                     f"{version}</{entry}>{marker}")
+            bad = f"{encoding}<IsTruncated>false</IsTruncated><{entry}>{version}<Size>7</Size></{entry}>"
+            for pages in ([bad], [first, bad]):
+                with self.subTest(entry=entry, pages=len(pages)):
+                    calls = []
+                    with self.assertRaisesRegex(SystemExit, "cleanup failed"):
+                        self.sdk_cleanup(api, pages, calls)
+                    self.assertEqual(calls.count("DeleteObject"), len(pages) - 1)
+                    self.assertEqual(calls.count(api), len(pages) + 1)
+                    self.assertEqual(calls[-3:], ["ListObjectsV2", "ListMultipartUploads", "ListMultipartUploads"])
+
     def test_versioning_response_must_confirm_bucket_mode_before_mutation(self):
         for body in (b"", b"<html/>", b"<VersioningConfiguration><Status>other</Status></VersioningConfiguration>"):
             with self.subTest(body=body):

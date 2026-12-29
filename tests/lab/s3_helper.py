@@ -32,6 +32,43 @@ class InvalidListing(Exception):
 SERVICE_ERRORS = (ClientError, BotoCoreError, OSError, ET.ParseError, ResponseParserError)
 
 
+def scalar(parent, name, *, required=False, reason="invalid response field"):
+    fields = parent.findall("{*}" + name)
+    if not fields and not required:
+        return None
+    if len(fields) != 1 or len(fields[0]) or (required and not fields[0].text):
+        raise InvalidListing(reason)
+    return fields[0].text or ""
+
+
+def check_listing_xml(root, parsed, bucket):
+    # The SDK drops unmodeled fields and can truncate mixed content to the
+    # first text node. Validate structure before trusting decoded identifiers.
+    for field in ("Bucket", "Name", "Prefix"):
+        echo = scalar(root, field, reason="response scope mismatch")
+        if echo is None:
+            continue
+        # read_listing compares the SDK-decoded prefix, which may be URL-encoded.
+        if (field == "Prefix" and field not in parsed) or (field != "Prefix" and echo != bucket):
+            raise InvalidListing("response scope mismatch")
+    if scalar(root, "IsTruncated", required=True) not in ("true", "false"):
+        raise InvalidListing
+    for field in ("EncodingType", "KeyCount", "NextContinuationToken", "NextKeyMarker",
+                  "NextVersionIdMarker", "NextUploadIdMarker"):
+        scalar(root, field)
+    for tag, field, identifier in (
+        ("Contents", "Contents", None), ("Version", "Versions", "VersionId"),
+        ("DeleteMarker", "DeleteMarkers", "VersionId"), ("Upload", "Uploads", "UploadId"),
+    ):
+        entries = root.findall("{*}" + tag)
+        if len(entries) != len(parsed.get(field, [])):
+            raise InvalidListing
+        for entry in entries:
+            scalar(entry, "Key", required=True)
+            if identifier:
+                scalar(entry, identifier, required=True)
+
+
 def check_cleanup_response(model, http_response, *, bucket, **kwargs):
     # Botocore can return only ResponseMetadata for a 200 HTML/empty body,
     # and decodes unexpected boolean text as False. An absent versioning
@@ -50,27 +87,10 @@ def check_cleanup_response(model, http_response, *, bucket, **kwargs):
     if root.tag.split("}")[-1] != root_name:
         raise InvalidListing
     if model.name == "GetBucketVersioning":
-        statuses = root.findall("{*}Status")
-        if len(statuses) > 1 or any(s.text not in ("Enabled", "Suspended") for s in statuses):
+        if scalar(root, "Status") not in (None, "Enabled", "Suspended"):
             raise InvalidListing
     else:
-        # Botocore drops fields outside the operation model (e.g. Name on
-        # MPU responses). Check every bucket echo before trusting the page.
-        # Prefix may be URL-encoded, so compare its SDK-decoded value in read_listing.
-        for field in ("Bucket", "Name", "Prefix"):
-            echoes = root.findall("{*}" + field)
-            if not echoes:
-                continue
-            if len(echoes) != 1 or len(echoes[0]):
-                raise InvalidListing("response scope mismatch")
-            if field == "Prefix":
-                if field not in kwargs["parsed"]:
-                    raise InvalidListing("response scope mismatch")
-            elif echoes[0].text != bucket:
-                raise InvalidListing("response scope mismatch")
-        flags = root.findall("{*}IsTruncated")
-        if len(flags) != 1 or flags[0].text not in ("true", "false"):
-            raise InvalidListing
+        check_listing_xml(root, kwargs["parsed"], bucket)
 
 
 @contextmanager
@@ -87,8 +107,9 @@ def cleanup_attempt(failures, operation):
 def read_listing(listing, bucket, prefix, **options):
     try:
         page = listing(Bucket=bucket, Prefix=prefix, **options)
-    except (ValueError, OverflowError) as error:
-        # Botocore can fail on numbers and timestamps before its after-call hook.
+    except (ValueError, OverflowError, KeyError, TypeError) as error:
+        # Numeric/timestamp parsing and automatic URL decoding of entry keys
+        # can fail before our after-call validation sees the XML.
         raise InvalidListing("invalid response field") from error
     # Some compatible endpoints omit echoes (notably Prefix for empty MPU
     # listings). Any echoes supplied must match this request, even on empty pages.
