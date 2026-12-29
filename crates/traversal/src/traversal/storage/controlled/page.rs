@@ -527,7 +527,7 @@ async fn admit_page(
         );
         match page.batch.children.get(index) {
             Some(Child::Filtered(failures)) => child_facts.record(failures.clone()),
-            Some(child) => register_child(consumer, child),
+            Some(child) => register_child(child_facts, child),
             None => {
                 let prior = pending.take(index);
                 if !prior.is_empty() {
@@ -539,12 +539,12 @@ async fn admit_page(
     Ok(page)
 }
 
-fn register_child(consumer: &ConsumerState, child: &Child) {
+fn register_child(facts: super::diagnostics::ChildFacts<'_>, child: &Child) {
     if let Child::Observe {
         listed: Listed::Observed(result),
         ..
     } = child
     {
-        super::diagnostics::record_observation(consumer, result.as_ref().map(Box::as_ref));
+        super::diagnostics::record_observation(facts, result.as_ref().map(Box::as_ref));
     }
 }

@@ -19,7 +19,7 @@ use super::super::Shared;
 use super::super::controlled::diagnostics::{PageFacts, record_observation};
 use super::super::controlled::read;
 use super::super::controlled::resources::PageCharge;
-use super::super::observe::{ObservationError, observe};
+use super::super::observe::{ConsumerObservation, ObservationError, observe};
 use crate::model::ObservedEntry;
 use crate::storage::SourceDescriptor;
 use crate::traversal::TraversalTerminalFailure;
@@ -81,7 +81,6 @@ async fn run(
     let shared = shared.as_ref();
     let (budget, halt) = (&budget, &halt);
     let controlled = controlled.as_ref();
-    let retention = controlled.map(|_| shared.policy.requirements);
     let mut pending: FuturesUnordered<_> = jobs
         .into_iter()
         .map(|(place, descriptor)| async move {
@@ -112,14 +111,20 @@ async fn run(
                         shared.policy.observation_plan,
                         shared.request.latest_metadata_only,
                         halt,
-                        retention,
+                        controlled.map(|state| ConsumerObservation {
+                            requirements: shared.policy.requirements,
+                            facts: state.facts.child(place, &state.consumer),
+                        }),
                     )
                     .await
                 }
             };
             if let Some(controlled) = controlled {
                 if shared.controlled_recovery.is_none() {
-                    record_observation(&controlled.consumer, result.as_ref());
+                    record_observation(
+                        controlled.facts.child(place, &controlled.consumer),
+                        result.as_ref(),
+                    );
                 }
                 if let Err(failure) = controlled.charge.observation(result.as_ref()) {
                     controlled.consumer.record_failure(failure);

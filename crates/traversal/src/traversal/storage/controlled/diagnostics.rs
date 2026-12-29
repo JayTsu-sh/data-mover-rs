@@ -38,16 +38,19 @@ impl PageFacts {
 }
 
 impl ChildFacts<'_> {
-    pub(super) fn record(self, mut failures: Vec<ObservationFailure>) {
+    pub(in crate::traversal::storage) fn record(self, failures: Vec<ObservationFailure>) {
+        record_metadata(self.consumer, self.unregistered(failures));
+    }
+
+    fn unregistered(self, mut failures: Vec<ObservationFailure>) -> Vec<ObservationFailure> {
         if failures.is_empty() {
-            return;
+            return failures;
         }
         let mut page = self.page.0.lock();
         let pending = page.entry(self.place).or_default();
         failures.retain(|failure| !pending.contains(failure));
         pending.extend(failures.iter().cloned());
-        drop(page);
-        record_metadata(self.consumer, failures);
+        failures
     }
 }
 
@@ -65,27 +68,30 @@ pub(super) fn record_metadata(consumer: &ConsumerState, failures: Vec<Observatio
 
 /// Commit a returned cause before cancellation can win the page aggregation select.
 pub(in crate::traversal::storage) fn record_observation(
-    consumer: &ConsumerState,
+    facts: ChildFacts<'_>,
     result: Result<&ObservedEntry, &ObservationError>,
 ) {
-    let error = match result {
-        Ok(entry) => return record_metadata(consumer, observation_failures(entry)),
-        Err(error) => error,
-    };
-    let diagnostics: Vec<_> = error
-        .observations
-        .iter()
-        .cloned()
-        .map(|failure| TraversalItem::ObservationFailure(Box::new(failure)))
-        .collect();
-    record_role_failure(consumer, &error.failure, diagnostics);
+    match result {
+        Ok(entry) => facts.record(observation_failures(entry)),
+        Err(error) => {
+            record_role_failure(
+                facts.consumer,
+                &error.failure,
+                facts.unregistered(error.observations.clone()),
+            );
+        }
+    }
 }
 
 pub(in crate::traversal::storage) fn record_role_failure(
     consumer: &ConsumerState,
     failure: &StorageRoleFailure,
-    mut diagnostics: Vec<TraversalItem>,
+    observations: Vec<ObservationFailure>,
 ) {
+    let mut diagnostics: Vec<_> = observations
+        .into_iter()
+        .map(|failure| TraversalItem::ObservationFailure(Box::new(failure)))
+        .collect();
     let terminal = match failure {
         StorageRoleFailure::Entry(failure)
             if !matches!(

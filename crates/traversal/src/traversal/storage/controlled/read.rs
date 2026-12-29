@@ -6,7 +6,8 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use super::super::observe::{
-    LinkSnapshot, ObservationError, dependency_without_io, observe, observe_entry,
+    ConsumerObservation, LinkSnapshot, ObservationError, dependency_without_io, listed_failures,
+    observe, observe_entry,
 };
 use super::super::output::metadata_failures;
 use super::super::{Shared, StorageTraversalSource, entry_failure};
@@ -43,6 +44,10 @@ pub(in crate::traversal::storage) async fn observation(
 ) -> Result<ObservedEntry, ObservationError> {
     let consumer = facts.consumer;
     let cancel = &consumer.stopped;
+    let state = ConsumerObservation {
+        requirements: shared.policy.requirements,
+        facts,
+    };
     // Link data and metadata are separate reads. A failed read_link must not
     // overwrite an already observed ACL or ask the metadata role a second time.
     let snapshot = LinkSnapshot {
@@ -66,7 +71,7 @@ pub(in crate::traversal::storage) async fn observation(
                         source.metadata.as_ref(),
                         descriptor,
                         plan,
-                        Some(shared.policy.requirements),
+                        Some(state),
                         Some(metadata),
                     )
                     .await;
@@ -78,7 +83,7 @@ pub(in crate::traversal::storage) async fn observation(
                     plan,
                     shared.request.latest_metadata_only,
                     cancel,
-                    Some(shared.policy.requirements),
+                    Some(state),
                 )
                 .await
                 .inspect(|entry| {
@@ -105,8 +110,7 @@ pub(in crate::traversal::storage) async fn observation(
         consumer.record_failure(super::source_failure(error.failure.clone()));
     }
     if let Err(error) = &result {
-        facts.record(error.observations.clone());
-        super::diagnostics::record_role_failure(consumer, &error.failure, Vec::new());
+        super::diagnostics::record_observation(facts, Err(error));
     }
     result
 }
@@ -133,6 +137,14 @@ pub(in crate::traversal::storage) async fn dependencies(
                 .transpose()
                 .map_err(|error| {
                     facts.record(error.observations);
+                    if matches!(error.failure, StorageRoleFailure::Entry(_)) {
+                        facts.record(listed_failures(
+                            source.metadata.as_ref(),
+                            descriptor,
+                            shared.policy.observation_plan_for(descriptor),
+                            plan,
+                        ));
+                    }
                     error.failure
                 })?;
             if let Some(values) = &data {

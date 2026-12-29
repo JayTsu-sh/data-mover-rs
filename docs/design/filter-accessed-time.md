@@ -157,6 +157,13 @@ that rejects required metadata before returning a snapshot can still supply inde
 inline failures without authorizing another lookup. Enabling I/O for timestamps alone
 does not authorize an ownership lookup.
 
+For consumer-completed traversals, a rejected filter dependency still reports
+independent optional failures already available from the listing. Before waiting
+for a point lookup, the traversal records settled inline failures for that child.
+Cancellation or an exhausted reconnect window drains those facts. A successful
+retry emits each distinct failure once before the entry. Two children with the
+same failure class retain separate diagnostics.
+
 When the destination stores mtime, an automatic or captured copy that requests
 timestamps and lacks mtime propagates any retained timestamp failure, including
 its original retry classification. This applies to BestEffort too. Without such a
@@ -364,6 +371,11 @@ See the [transfer recovery requirements](../architecture/storage-transfer-archit
   Each session checks its own emitted count and balanced totals, including any replay.
   Both orders also exercise pre-epoch directory timestamps with `==` and `!=`.
 - The v12 CIFS golden snapshot uses four distinct times to detect field reordering.
+- `traversal/recovery/controlled_listing/observation_tests.rs` exercises rejected
+  filter dependencies, interrupted ownership lookups, recovery and cancellation
+  with two concurrent children. It checks the event order, terminal result and
+  lookup counts.
+
 ## Acceptance and resource costs
 
 Run `make ci` for deterministic tests, architecture checks, features and Local contracts.

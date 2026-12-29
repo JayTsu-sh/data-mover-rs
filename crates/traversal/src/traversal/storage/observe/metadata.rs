@@ -1,6 +1,6 @@
 //! Reuse listed observations, authorize additional calls, and validate required results.
 
-use super::{ObservationError, entry_failure};
+use super::{ObservationError, ObservationFailure, entry_failure};
 
 use crate::model::{
     EntryOperationFailure, FailureClass, MetadataCapabilities, MetadataFamily as F,
@@ -233,13 +233,21 @@ pub(super) fn rejection(
     metadata: &MetadataObservations,
     failure: StorageRoleFailure,
 ) -> ObservationError {
+    ObservationError {
+        failure,
+        observations: optional_failures(descriptor, plan, metadata),
+    }
+}
+
+pub(super) fn optional_failures(
+    descriptor: &SourceDescriptor,
+    plan: ObservationPlan,
+    metadata: &MetadataObservations,
+) -> Vec<ObservationFailure> {
     let mut observations =
         super::super::output::metadata_failures(&descriptor.path, descriptor.version(), metadata);
     observations.retain(|f| matches!(plan.mode(f.family), M::InlineOnly | M::BestEffort));
-    ObservationError {
-        failure,
-        observations,
-    }
+    observations
 }
 
 // A role may reject a required family before returning any facts (e.g.
@@ -251,21 +259,42 @@ fn listed_rejection(
     plan: ObservationPlan,
     failure: StorageRoleFailure,
 ) -> ObservationError {
+    let observations = if F::ALL.into_iter().any(|f| plan.mode(f) == M::Required) {
+        listed_failures(role, descriptor, plan, ObservationPlan::default())
+    } else {
+        Vec::new()
+    };
+    ObservationError {
+        failure,
+        observations,
+    }
+}
+
+/// A failed dependency may have short-circuited the full plan. Recover only
+/// independent optional families that have not already been projected.
+pub(in crate::traversal::storage) fn listed_failures(
+    role: &dyn Metadata,
+    descriptor: &SourceDescriptor,
+    plan: ObservationPlan,
+    projected: ObservationPlan,
+) -> Vec<ObservationFailure> {
     let optional = F::ALL
         .into_iter()
         .fold(ObservationPlan::default(), |p, family| {
-            match plan.mode(family) {
-                M::InlineOnly | M::BestEffort => p.with(family, plan.mode(family)),
-                _ => p,
+            if projected.mode(family) == M::Omit
+                && matches!(plan.mode(family), M::InlineOnly | M::BestEffort)
+            {
+                p.with(family, plan.mode(family))
+            } else {
+                p
             }
         });
-    if optional != plan
-        && optional != ObservationPlan::default()
+    if optional != ObservationPlan::default()
         && let Ok(metadata) = inline(role, descriptor, optional)
     {
-        return rejection(descriptor, optional, &metadata, failure);
+        return optional_failures(descriptor, optional, &metadata);
     }
-    failure.into()
+    Vec::new()
 }
 
 pub(super) fn validate(
