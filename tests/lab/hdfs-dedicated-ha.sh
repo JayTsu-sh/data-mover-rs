@@ -42,10 +42,17 @@ REMOTE
 }
 
 ha_pair() {
-  local first second
-  first="$(ha_admin 30 1 -getServiceState nn1)" || return 1
-  second="$(ha_admin 30 2 -getServiceState nn2)" || return 1
-  case "$first:$second" in
+  local end="${1:-}" n remaining budget=30
+  local -a states
+  for n in 1 2; do
+    if [[ -n "$end" ]]; then
+      remaining=$((end - SECONDS))
+      (( remaining > 0 )) || return 1
+      budget=$((remaining < 30 ? remaining : 30))
+    fi
+    states[n]="$(ha_admin "$budget" "$n" -getServiceState "nn$n")" || return 1
+  done
+  case "${states[1]}:${states[2]}" in
     active:standby) echo nn1 ;;
     standby:active) echo nn2 ;;
     *) return 1 ;;
@@ -66,13 +73,15 @@ ha_service() {
 }
 
 ha_wait_pair() {
-  local end=$((SECONDS + 120)) current
+  local end=$((SECONDS + 120)) current remaining
   while (( SECONDS < end )); do
-    if current="$(ha_pair)" && [[ -z "${1:-}" || "$current" == "$1" ]]; then
+    if current="$(ha_pair "$end")" && (( SECONDS < end )) && [[ -z "${1:-}" || "$current" == "$1" ]]; then
       echo "$current"
       return 0
     fi
-    sleep 2
+    remaining=$((end - SECONDS))
+    (( remaining > 0 )) || break
+    sleep "$((remaining < 2 ? remaining : 2))"
   done
   return 1
 }

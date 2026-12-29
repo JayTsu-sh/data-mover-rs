@@ -394,6 +394,30 @@ class LabModes(unittest.TestCase):
         self.assertTrue(self.receipt.exists())
         self.assertFalse((self.home / "deleted").exists())
 
+    def test_recovery_deadline_covers_both_ssh_queries_and_keeps_receipt(self):
+        controller = (ROOT / "tests/lab/hdfs-dedicated-ha.sh").read_text()
+        script = controller.replace("SECONDS + 120", "SECONDS + 1") + """
+        restore_file="$HOME/receipt"
+        ha_service() { return 0; }
+        ha_admin() {
+          echo "$1 $2" >> "$HOME/queries"
+          if [[ "$2" == "$SLOW" ]]; then sleep 2; fi
+          if [[ "$2" == 1 ]]; then echo active; else echo standby; fi
+        }
+        ha_restore
+        """
+        for slow in (1, 2):
+            with self.subTest(slow=slow):
+                receipt = self.home / "receipt"
+                receipt.write_text("nn1\n")
+                queries = self.home / "queries"
+                queries.write_text("")
+                result = subprocess.run(["bash", "-euc", script], env=dict(self.env, SLOW=str(slow)),
+                                        capture_output=True, text=True, timeout=6)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertEqual(queries.read_text().splitlines(), ["1 1", "1 2"][:slow])
+                self.assertEqual(receipt.read_text(), "nn1\n")
+
     def test_failed_restart_requires_retry(self):
         evidence = self.home / "output"
         self.launch(HA, self.run_id, success=False, FAIL_START="1", HDFS_HA_OUTPUT=str(evidence))
