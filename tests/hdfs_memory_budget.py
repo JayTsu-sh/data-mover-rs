@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import csv
 import math
+import re
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -36,7 +37,8 @@ BASELINE_SETTINGS = {
 
 
 def validate_trace(
-    path: Path, *, run_id: str, commit: str, peak_kib: int, budget_kib: int,
+    path: Path, *, run_id: str, commit: str, measurement_id: str, payload_bytes: int,
+    peak_kib: int, budget_kib: int,
 ) -> list[str]:
     """Compare steady-state windows within each phase of ONE long-lived process.
 
@@ -53,6 +55,8 @@ def validate_trace(
         for row in csv.DictReader(stream):
             if row["run_id"] != run_id or row["commit"] != commit:
                 raise ValueError("memory trace is not bound to the measured run and commit")
+            if row.get("measurement_id") != measurement_id or row.get("bytes") != str(payload_bytes):
+                raise ValueError("memory trace measurement or payload size does not match the report")
             elapsed, rss = float(row["elapsed_s"]), int(row["rss_kib"])
             pid = int(row["pid"])
             if pid <= 0 or (process_id is not None and pid != process_id):
@@ -131,6 +135,11 @@ def validate(path: Path, *, scale_gib: int | None = None, trace: Path | None = N
         rows = list(csv.DictReader(stream))
     if not rows:
         raise ValueError("HDFS memory CSV contains no measurements")
+    measurement_id = rows[0].get("measurement_id")
+    if not re.fullmatch(r"[0-9a-f]{32}", measurement_id or "") or any(
+        row.get("measurement_id") != measurement_id for row in rows
+    ):
+        raise ValueError("HDFS memory CSV must bind exactly one measurement ID")
     run_ids = {row["run_id"] for row in rows}
     commits = {row["commit"] for row in rows}
     if len(run_ids) != 1 or "" in run_ids:
@@ -219,7 +228,7 @@ def validate(path: Path, *, scale_gib: int | None = None, trace: Path | None = N
                 raise ValueError(f"{expected_gib} GiB growth gate requires a same-process memory trace")
             for diagnostic in validate_trace(
                 trace, run_id=next(iter(run_ids)), commit=next(iter(commits)),
-                peak_kib=large[0][1],
+                measurement_id=measurement_id, payload_bytes=large[0][0], peak_kib=large[0][1],
                 budget_kib=budget_mib(*large[0][2]) * 1024,
             ):
                 print(diagnostic)

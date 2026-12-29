@@ -916,7 +916,12 @@ test, not a proof of absence of leaks, nor a per-byte allocation slope measureme
 Both phases must last at least five seconds, contain at least 50 samples and at
 least ten samples per comparison window, with no internal sampling gap above two
 seconds. Unknown/reordered phases, nonpositive RSS, missing evidence and mismatched
-run/commit bindings fail closed. The whole-process peak (the larger of the kernel
+run/commit bindings fail closed. Each driver invocation generates a fresh
+`measurement_id` shared by every report and trace row. Each trace row must
+also match the long copy's exact byte count. The driver checks the inspected
+size and content before recording a result. Keep both CSVs from the same
+invocation together, including on retries. Older files without this binding
+need a new measurement. The whole-process peak (the larger of the kernel
 child high-water mark and sampled RSS) STILL must satisfy the calculated absolute
 budget; short spikes are not exempt. The sampler excludes its own RSS and the
 later `storage_inspect` processes, propagates copy failure, kills a timed-out child

@@ -10,15 +10,17 @@ from hdfs_memory_budget import budget_mib, validate
 
 
 class _TraceFixture(unittest.TestCase):
-    def _trace(self, transfer, verification=None):
+    def _trace(self, transfer, verification=None, *, scale=100, measurement_id="a" * 32):
         temporary = tempfile.NamedTemporaryFile(mode="w", newline="", delete=False)
         self.addCleanup(Path(temporary.name).unlink, missing_ok=True)
         writer = csv.writer(temporary)
-        writer.writerow(["run_id", "commit", "pid", "phase", "elapsed_s", "rss_kib"])
+        writer.writerow(["run_id", "commit", "pid", "phase", "elapsed_s", "rss_kib",
+                         "measurement_id", "bytes"])
         elapsed = 0
         for phase, values in [("transfer", transfer), ("verification", transfer if verification is None else verification)]:
             for rss in values:
-                writer.writerow(["unit-test", "0" * 40, 1234, phase, elapsed, rss])
+                writer.writerow(["unit-test", "0" * 40, 1234, phase, elapsed, rss,
+                                 measurement_id, scale * 1024**3 + 137])
                 elapsed += 0.1
         temporary.close()
         return Path(temporary.name)
@@ -26,6 +28,7 @@ class _TraceFixture(unittest.TestCase):
     def check_trace(self, path, peak=180_000):
         from hdfs_memory_budget import validate_trace
         validate_trace(path, run_id="unit-test", commit="0" * 40,
+                       measurement_id="a" * 32, payload_bytes=100 * 1024**3 + 137,
                        peak_kib=peak, budget_kib=budget_mib(1, 2, 8, 16) * 1024)
 
 
@@ -72,7 +75,8 @@ class HdfsMemoryTraceTests(_TraceFixture):
         with self.assertRaisesRegex(ValueError, "coverage"):
             self.check_trace(self._trace([100_000] * 100, []))
         for old, new in [("transfer", "unknown"), (",0.1,", ",nan,"),
-                         (",0.1,", ",100.1,"), (",1234,", ",5678,")]:
+                         (",0.1,", ",100.1,"), (",1234,", ",5678,"), ("a" * 32, "b" * 32),
+                         ("107374182537", "25769803913")]:
             with self.subTest(new=new):
                 trace = self._trace([100_000] * 100)
                 trace.write_text(trace.read_text().replace(old, new, 1))
@@ -439,17 +443,25 @@ else:
                 "assert os.environ['TOKIO_WORKER_THREADS'] == '4'\n"
                 "assert os.environ['DATA_MOVER_READ_INFLIGHT'] == '8'\n"
                 "assert os.environ['DATA_MOVER_WRITE_INFLIGHT'] == '16'\n"
+                "import sys, time\nif 'scale-24g.bin' in sys.argv: time.sleep(.3)\n"
             )
             child.chmod(0o755)
             script = r'''set -euo pipefail
 run_id=unit-test commit=0000000000000000000000000000000000000000
-runtime_workers=4
+runtime_workers=4 measurement_id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa scale_label=scale-24g
 source_root="$ROOT" destination_root="$ROOT" LAB_HDFS_RUN_ROOT=hdfs://test/run
 output="$ROOT/output" trace_output="$ROOT/trace"
 binary="$ROOT/copy" inspector=inspect_probe
-inspect_probe() { printf '1024\tdigest\n'; }
+inspect_probe() {
+  if [[ "$4" == scale-24g.bin ]]; then printf '25769803913\tdigest\n'; else printf '1024\tdigest\n'; fi
+}
 '''
-            script += runner[start:end] + "\nrun_case baseline high hdfs-hdfs small 1024 8 16\n"
+            script += runner[start:end] + """
+run_case baseline high hdfs-hdfs small 1024 8 16
+run_case scale high hdfs-hdfs scale-24g 25769803913 8 16
+# Identical probes for a stale, wrong-size fixture cannot authorize a report row.
+if run_case baseline high hdfs-hdfs small 4096 8 16; then exit 9; fi
+"""
             result = subprocess.run(
                 ["bash", "-c", script], cwd=Path(__file__).resolve().parents[1],
                 env={**os.environ, "ROOT": directory, "TMPDIR": directory,
@@ -460,9 +472,18 @@ inspect_probe() { printf '1024\tdigest\n'; }
             # Parse using the actual CSV header emitted by the runner.
             header = next(line.split("'")[1] for line in runner.splitlines()
                           if "run_id,commit,sample_set" in line)
-            row = next(csv.DictReader([header, (root / "output").read_text().strip()]))
-            self.assertEqual(row["runtime_workers"], "4")
-            self.assertEqual((row["read_inflight"], row["write_inflight"]), ("8", "16"))
+            rows = list(csv.DictReader([header, *(root / "output").read_text().splitlines()]))
+            self.assertEqual([row["bytes"] for row in rows], ["1024", "25769803913"])
+            for row in rows:
+                self.assertEqual(row["runtime_workers"], "4")
+                self.assertEqual(row["measurement_id"], "a" * 32)
+                self.assertEqual((row["read_inflight"], row["write_inflight"]), ("8", "16"))
+            with (root / "trace").open() as stream:
+                samples = list(csv.DictReader(stream))
+            self.assertTrue(samples)
+            for sample in samples:
+                for field in ("measurement_id", "bytes", "run_id", "commit"):
+                    self.assertEqual(sample[field], rows[-1][field])
 
     def test_real_runner_wires_the_exact_scale_pair(self) -> None:
         runner = (Path(__file__).parent / "lab" / "run-hdfs-memory-e2e.sh").read_text()
@@ -596,14 +617,51 @@ inspect_probe() { printf '1024\tdigest\n'; }
             direction="hdfs-hdfs", sample_set="scale",
         )
         self._append_complete_baseline(path)
-        stable = self._trace([100_000] * 100)
+        stable = self._trace([100_000] * 100, scale=24)
         validate(path, scale_gib=24, trace=stable)
         with self.assertRaisesRegex(ValueError, "100 GiB"):
             validate(path, scale_gib=100, trace=stable)
         with self.assertRaisesRegex(ValueError, "trace"):
             validate(path, scale_gib=24)
         with self.assertRaisesRegex(ValueError, "10%"):
-            validate(path, scale_gib=24, trace=self._trace([100_000 + i * 600 for i in range(100)]))
+            validate(path, scale_gib=24, trace=self._trace([100_000 + i * 600 for i in range(100)], scale=24))
+
+    def test_cli_binds_scale_trace_to_payload_and_attempt(self):
+        reports = {}
+        traces = {}
+        for scale in (24, 100):
+            report = self._csv(
+                [(1024**3 + 137, 75_000), (scale * 1024**3 + 137, 170_000)],
+                profile="high", read=8, write=16, budget=204,
+                direction="hdfs-hdfs", sample_set="scale",
+            )
+            self._append_complete_baseline(report)
+            reports[scale] = report
+            traces[scale] = self._trace([100_000] * 100, scale=scale)
+        retry = self._trace([100_000] * 100, measurement_id="b" * 32)
+        growing = self._trace([100_000 + i * 600 for i in range(100)])
+        script = Path(__file__).with_name("hdfs_memory_budget.py")
+        for scale, trace, failure in (
+            (24, traces[24], None), (100, traces[100], None), (100, growing, "10%"),
+            (100, traces[24], "measurement"), (24, traces[100], "measurement"),
+            (100, retry, "measurement"),
+        ):
+            with self.subTest(scale=scale, trace=trace):
+                result = subprocess.run(
+                    [sys.executable, script, "--scale-gib", str(scale), "--trace", trace, reports[scale]],
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, 1 if failure else 0, result)
+                if failure:
+                    self.assertIn(failure, result.stderr)
+        for old, new in [("a" * 32, "b" * 32), ("a" * 32, ""), ("measurement_id", "legacy")]:
+            with self.subTest(new=new):
+                path = reports[100]
+                original = path.read_text()
+                path.write_text(original.replace(old, new, 1))
+                with self.assertRaisesRegex(ValueError, "measurement"):
+                    validate(path, scale_gib=100, trace=traces[100])
+                path.write_text(original)
 
     def test_cross_process_peaks_are_not_used_as_a_growth_estimator(self) -> None:
         hundred_gib = 100 * 1024 * 1024 * 1024 + 137
@@ -648,7 +706,7 @@ inspect_probe() { printf '1024\tdigest\n'; }
                     "run_id", "commit", "profile", "sample_set", "direction",
                     "bytes", "max_rss_kib", "budget_mib", "file_concurrency",
                     "chunk_mib", "read_inflight", "write_inflight",
-                    "runtime_workers",
+                    "runtime_workers", "measurement_id",
                 ],
             )
             for profile, (read, write, budget) in profiles.items():
@@ -661,7 +719,7 @@ inspect_probe() { printf '1024\tdigest\n'; }
                             "max_rss_kib": 70_000, "budget_mib": budget,
                             "file_concurrency": 1, "chunk_mib": 2,
                             "read_inflight": read, "write_inflight": write,
-                            "runtime_workers": 4,
+                            "runtime_workers": 4, "measurement_id": "a" * 32,
                         })
 
     def _csv(
@@ -692,7 +750,7 @@ inspect_probe() { printf '1024\tdigest\n'; }
                 "chunk_mib",
                 "read_inflight",
                 "write_inflight",
-                "runtime_workers",
+                "runtime_workers", "measurement_id",
             ],
         )
         writer.writeheader()
@@ -711,7 +769,7 @@ inspect_probe() { printf '1024\tdigest\n'; }
                     "chunk_mib": 2,
                     "read_inflight": read,
                     "write_inflight": write,
-                    "runtime_workers": 4,
+                    "runtime_workers": 4, "measurement_id": "a" * 32,
                 }
             )
         temporary.close()

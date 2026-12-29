@@ -58,6 +58,8 @@ destination_root="$local_root/destination"
 target_directory="$(cargo metadata --locked --no-deps --format-version 1 | \
   python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 commit="$(git rev-parse HEAD)"
+# RUN_ID and commit may be reused on retries or for a separate scale run.
+measurement_id="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
 runtime_workers="$(python3 -c \
   'import sys; sys.path.insert(0, "tests"); from hdfs_memory_budget import RUNTIME_WORKERS; print(RUNTIME_WORKERS)')"
 binary="$target_directory/release/examples/storage_copy"
@@ -122,7 +124,7 @@ for specification in "scale-1g:$scale_small_size" "$scale_label:$scale_large_siz
 done
 
 printf '%s\n' \
-  'run_id,commit,sample_set,profile,direction,payload,bytes,read_inflight,write_inflight,chunk_mib,channel_chunks,file_concurrency,budget_mib,elapsed_s,max_rss_kib,throughput_mib_s,runtime_workers' \
+  'run_id,commit,sample_set,profile,direction,payload,bytes,read_inflight,write_inflight,chunk_mib,channel_chunks,file_concurrency,budget_mib,elapsed_s,max_rss_kib,throughput_mib_s,runtime_workers,measurement_id' \
   > "$output"
 
 run_case() {
@@ -159,6 +161,7 @@ run_case() {
   if [[ "$sample_set" == scale && "$payload" == "$scale_label" ]]; then
     python3 tests/hdfs_memory_sampler.py --trace "$trace_output" \
       --metrics "$metrics" --log "$log" --run-id "$run_id" --commit "$commit" \
+      --measurement-id "$measurement_id" --payload-bytes "$size" \
       -- "${copy_command[@]}" || measured_status=$?
   else
     /usr/bin/time -o "$metrics" -f '%e,%M' \
@@ -171,15 +174,18 @@ run_case() {
   IFS=, read -r elapsed rss < "$metrics"
   expected_probe="$("$inspector" --storage "$source_root" --path "$payload.bin")"
   destination_probe="$("$inspector" --storage "$destination" --path "$payload.bin")"
-  [[ "$destination_probe" == "$expected_probe" ]]
+  [[ "$expected_probe" == "$size"$'\t'* && "$destination_probe" == "$expected_probe" ]] || {
+    echo 'Payload size or content does not match the measured fixture' >&2
+    return 1
+  }
   throughput="$(awk -v bytes="$size" -v elapsed="$elapsed" \
     'BEGIN { printf "%.3f", bytes / 1048576 / elapsed }')"
   budget="$(python3 -c \
     'import sys; sys.path.insert(0, "tests"); from hdfs_memory_budget import budget_mib; print(budget_mib(1, 2, int(sys.argv[1]), int(sys.argv[2])))' \
     "$read" "$write")"
-  printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,2,4,1,%s,%s,%s,%s,%s\n' \
+  printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,2,4,1,%s,%s,%s,%s,%s,%s\n' \
     "$run_id" "$commit" "$sample_set" "$profile" "$direction" "$payload" "$size" "$read" "$write" \
-    "$budget" "$elapsed" "$rss" "$throughput" "$runtime_workers" | tee -a "$output"
+    "$budget" "$elapsed" "$rss" "$throughput" "$runtime_workers" "$measurement_id" | tee -a "$output"
 }
 
 for profile_spec in serial:1:1 default:4:1 high:8:16; do
