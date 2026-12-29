@@ -1240,24 +1240,7 @@ impl FilterExpression {
                 );
                 match operator {
                     CompareOp::Eq => match_result,
-                    CompareOp::Ne => match match_result {
-                        MatchResult::Match(MatchAddon::Path | MatchAddon::Mixed) => {
-                            MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch)
-                        }
-                        MatchResult::Match(_) | MatchResult::PartialMatch => {
-                            MatchResult::MisMatch(MisMatchAddon::Other)
-                        }
-                        // A ** suffix can match a descendant. Hide the directory but
-                        // keep filtering below it, including inside an exclusion AND.
-                        MatchResult::MisMatch(MisMatchAddon::Other)
-                            if mode == FilterMode::Exclude
-                                && condition.is_negated_globstar_with_suffix() =>
-                        {
-                            MatchResult::PartialMatch
-                        }
-                        MatchResult::MisMatch(_) => MatchResult::Match(MatchAddon::Path),
-                        MatchResult::LazyMatch => MatchResult::LazyMatch,
-                    },
+                    CompareOp::Ne => condition.negate_path_match(&match_result, mode),
                     _ => MatchResult::MisMatch(MisMatchAddon::Other),
                 }
             }),

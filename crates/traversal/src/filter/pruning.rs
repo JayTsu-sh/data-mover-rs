@@ -1,16 +1,45 @@
 #[cfg(test)]
 use std::cell::Cell;
 
-use super::{CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterMode};
+use super::{
+    CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterMode, MatchAddon,
+    MatchResult, MisMatchAddon,
+};
 
 impl FilterCondition {
     // A suffix after ** can still match below a directory whose name misses it.
-    pub(super) fn is_negated_globstar_with_suffix(&self) -> bool {
-        matches!(self, Self::Path {
-            operator: CompareOp::Ne,
-            pattern_after_wildcard,
-            ..
-        } if !pattern_after_wildcard.is_empty())
+    fn exclusion_can_flip_below_directory(&self, mode: FilterMode) -> bool {
+        matches!(
+            (mode, self),
+            (FilterMode::Exclude, Self::Path {
+                operator: CompareOp::Ne,
+                pattern_after_wildcard,
+                ..
+            }) if !pattern_after_wildcard.is_empty()
+        )
+    }
+
+    pub(super) fn negate_path_match(
+        &self,
+        positive: &MatchResult,
+        mode: FilterMode,
+    ) -> MatchResult {
+        match positive {
+            MatchResult::Match(MatchAddon::Path | MatchAddon::Mixed) => {
+                MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch)
+            }
+            MatchResult::Match(_) | MatchResult::PartialMatch => {
+                MatchResult::MisMatch(MisMatchAddon::Other)
+            }
+            // A suffix mismatch hides only this directory, even in an exclusion AND.
+            MatchResult::MisMatch(MisMatchAddon::Other)
+                if self.exclusion_can_flip_below_directory(mode) =>
+            {
+                MatchResult::PartialMatch
+            }
+            MatchResult::MisMatch(_) => MatchResult::Match(MatchAddon::Path),
+            MatchResult::LazyMatch => MatchResult::LazyMatch,
+        }
     }
 }
 
@@ -38,8 +67,7 @@ impl FilterExpression {
                     ))
                 }
                 FilterASTNode::Condition(condition)
-                    if mode == FilterMode::Exclude
-                        && condition.is_negated_globstar_with_suffix() =>
+                    if condition.exclusion_can_flip_below_directory(mode) =>
                 {
                     7
                 }
