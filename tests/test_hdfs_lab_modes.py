@@ -167,6 +167,44 @@ socket.getaddrinfo = resolve
                         f"{run} --hdfs-only yes", f"{run} --non-hdfs no",
                     ])
 
+    def test_workflow_hdfs_deadline_releases_lock_and_preserves_failure(self):
+        self.script(".lab/terrasync-hdfs/tests/lab/with-hdfs-tunnel.sh", """
+            if [[ $STALL == tunnel ]]; then exec sleep 1; fi
+            exec "$@"
+        """)
+        self.script("cargo", """
+            echo cargo
+            if [[ $STALL == stubborn ]]; then trap '' TERM; fi
+            sleep 1
+            echo late
+        """)
+        self.script("tests/lab/cleanup-run.sh", f"""
+            if [[ $2 == --non-hdfs ]]; then echo other; exit 0; fi
+            exec "{ROOT}/tests/lab/cleanup-run.sh" "$@"
+        """)
+        (self.home / "tests/lab/with-hdfs-lab.sh").symlink_to(LAUNCH)
+        for workflow, job_name, run in (
+            ("nightly", "storage-contracts", self.run_id),
+            ("release-validation", "release", "release-123-1"),
+            ("hdfs-ha-maintenance", "observe", "release-ha-123-1"),
+        ):
+            job = yaml.safe_load((ROOT / f".github/workflows/{workflow}.yml").read_text())["jobs"][job_name]
+            step = next(s for s in job["steps"] if s.get("name") == "Cleanup" or s.get("id") == "reconcile")
+            command = step["run"].replace("/tmp/terrasync-lab-tests.lock", '"$HOME/lab.lock"')
+            command = command.replace("--kill-after=240s 300s", "--kill-after=0.1s 0.3s")
+            for stall in ("tunnel", "cargo", "stubborn"):
+                with self.subTest(workflow=workflow, stall=stall):
+                    env = dict(self.env, HDFS_LAB=job["env"].get("HDFS_LAB", ""), RUN_ID=run,
+                               LAB_HDFS_MODE="shared", STALL=stall)
+                    result = subprocess.run(["bash", "-eo", "pipefail", "-c", command], cwd=self.home,
+                                            env=env, capture_output=True, text=True, timeout=4)
+                    self.assertIn(result.returncode, (-9, 137) if stall == "stubborn" else (124,), result)
+                    expected = [] if stall == "tunnel" else ["cargo"]
+                    if job_name != "observe":
+                        expected.append("other")
+                    self.assertEqual(result.stdout.splitlines(), expected)
+                    subprocess.run(["flock", "-n", self.home / "lab.lock", "true"], check=True)
+
     def test_release_preserves_admin_override(self):
         self.assertEqual(self.launch("printenv", "LAB_HDFS_HA_LOCATION", RUN_ID="release-42",
                                      LAB_HDFS_ADMIN_USER="ci@HDFS.LOCAL"),

@@ -17,6 +17,12 @@ uses its own export result, and the standard S3 contract needs only the source
 bucket. NFSv4.0 and DXN use their own fixtures and run even after preparation
 fails. Cleanup still covers partial runs.
 
+After a 60-second lock wait, final HDFS cleanup and maintenance reconciliation
+have a 300-second execution limit. A further 240 seconds before forced termination
+allows the shared tunnel to finish its 230-second child watchdog and teardown.
+Nightly and Release then acquire the lock separately for non-HDFS cleanup even
+if HDFS timed out. A successful second phase cannot clear the earlier failure.
+
 Release validation can select a candidate different from the workflow revision.
 Before the DXN contract, Release checks that the candidate explicitly handles
 `--cleanup-only` without invoking the runner. In dedicated mode, a separate

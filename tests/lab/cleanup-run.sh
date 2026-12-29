@@ -9,6 +9,11 @@ case "$scope" in
   ''|--hdfs-only|--non-hdfs) ;;
   *) echo 'Unexpected cleanup option' >&2; exit 2 ;;
 esac
+# Keep the foreground shell alive until its child exits so timeout can
+# escalate against the whole group if Cargo ignores TERM and holds the lock.
+if [[ "$scope" == --hdfs-only ]]; then
+  trap 'exit 143' TERM
+fi
 if [[ "$scope" != --non-hdfs ]]; then
   prepare_hdfs_kerberos "$run_id"
   export LAB_HDFS_RUN_ROOT

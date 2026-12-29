@@ -270,6 +270,6 @@ jobs:
         if: always() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' && steps.lab_supported.outcome == 'success'
         run: |
           status=0
-          flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock "$HDFS_LAB" tests/lab/cleanup-run.sh "$RUN_ID" --hdfs-only || status=$?
+          flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock timeout --kill-after=240s 300s "$HDFS_LAB" tests/lab/cleanup-run.sh "$RUN_ID" --hdfs-only || status=$?
           flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock tests/lab/cleanup-run.sh "$RUN_ID" --non-hdfs || status=$?
           exit "$status"
