@@ -298,6 +298,29 @@ socket.getaddrinfo = resolve
             self.assertEqual(self.active.read_text().strip(), original)
             self.assertFalse(self.receipt.exists())
 
+    def test_dedicated_observer_reserves_the_full_switch_and_readback_window(self):
+        # Account for each slow pre-switch operation at its actual timeout limit.
+        self.script("timeout", """
+        case "$*" in
+          *" --action metadata-loop "*) echo "observer $2" >> "$HOME/timing" ;;
+          *" --action inspect"*) echo "inspect $2" >> "$HOME/timing" ;;
+          *" ssh "*|*" tests/hdfs_dedicated_gate.py "*)
+            echo "check $2" >> "$HOME/timing" ;;
+        esac
+        exec /usr/bin/timeout "$@"
+        """)
+        self.launch(HA, self.run_id)
+        events = [(name, int(duration.rstrip("s"))) for name, duration in
+                  (line.split() for line in (self.home / "timing").read_text().splitlines())]
+        observer = next(i for i, (name, _) in enumerate(events) if name == "observer")
+        readback = next(i for i, (name, _) in enumerate(events) if i > observer and name == "inspect")
+        # Both VM identities checked before starting the observer.
+        self.assertGreaterEqual(sum(name == "check" for name, _ in events[:observer]), 4)
+        # Last query before readback is inside the switch window.
+        preparation = sum(budget for _, budget in events[observer + 1:readback - 1])
+        self.assertGreaterEqual(preparation, 240)
+        self.assertGreaterEqual(events[observer][1], 10 + preparation + 360 + 60 + 30 + 60)
+
     def test_failed_ssh_with_active_output_does_not_confirm_switch(self):
         ssh = self.home / "ssh"
         ssh.rename(self.home / "normal-ssh")

@@ -65,7 +65,7 @@ ha_service() {
   [[ "$action" == start || "$action" == stop ]] || return 2
   local -a gate_args=("$run_id")
   if [[ "$action" == start ]]; then gate_args+=(--restore-only); fi
-  python3 tests/hdfs_dedicated_gate.py "${gate_args[@]}" || return 2
+  timeout --kill-after=2s 30s python3 tests/hdfs_dedicated_gate.py "${gate_args[@]}" || return 2
   ha_check_node "$n" || return 1
   host="$(ha_node "$n" HOST)"
   ha_ssh 30 "$LAB_HDFS_SSH_USER@$host" "sudo -n systemctl $action hadoop-namenode.service" || return 1
@@ -112,7 +112,6 @@ ha_restore() {
 ha_stop_active() {
   local original="$1" current
   [[ "$original" == nn1 || "$original" == nn2 ]] || return 2
-  ha_check_node 1 && ha_check_node 2 || return 1
   current="$(ha_pair)" || return 1
   [[ "$current" == "$original" ]] || return 1
   kill -0 "$observer_pid" 2>/dev/null || return 1

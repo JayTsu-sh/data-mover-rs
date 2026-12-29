@@ -373,7 +373,9 @@ launcher root before checking capacity, writing fixtures or installing cleanup. 
 trusted SSH host keys for
 the hypervisor and both VMs. The controller checks VM 301 and 304, hostnames,
 Hadoop configuration and active/standby roles before stopping the active
-NameNode. It checks the peer and payload, starts the former active and ZKFC,
+NameNode. The dedicated observer has a 14-minute budget including the role
+checks and stop. The six-minute switch window begins after the stop completes.
+The controller checks the peer and payload, starts the former active and ZKFC,
 then restores and verifies the initial roles. A failed restoration blocks
 subsequent switches and leaves the run's HDFS fixtures intact until recovery succeeds. After a runner interruption, use the original runner,
 dedicated settings, lab lock and run ID to retry recovery.

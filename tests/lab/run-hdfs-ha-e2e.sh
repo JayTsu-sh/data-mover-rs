@@ -118,6 +118,14 @@ expected="$(timeout --kill-after=1s 60s "$probe" "${args[@]}" --action inspect)"
 # Allow for startup, role queries, readback and the final stat outside the switch window.
 switch_window=360
 observer_budget=$((switch_window + 240))
+if [[ "$mode" == dedicated ]]; then
+  # Verify both VMs outside the observer lifetime. The service action still
+  # rechecks the active VM after sampling the pair a second time.
+  ha_check_node 1
+  ha_check_node 2
+  # Two role samples (120s), RPC validation (30s), VM recheck (60s) and stop (30s).
+  observer_budget=$((observer_budget + 240))
+fi
 timeout --kill-after=1s "${observer_budget}s" "$probe" "${args[@]}" --action metadata-loop \
   --ready-file "$ready" --stop-file "$stop" &
 observer_pid=$!
