@@ -306,6 +306,8 @@ else:
             with self.assertRaisesRegex(ValueError, "need 2 live replicas"):
                 require_capacity(24, *read_capacity(read, target))
             site = Path(directory, "hdfs-site.xml")
+            site.write_text(replication_xml(3).replace("<configuration>", '<configuration xmlns="urn:config">'))
+            self.assertEqual(read_capacity(read, target)[0], 3)
             site.write_text(replication_xml(1))
             self.assertEqual(read_capacity(read, target)[0], 1)
             for invalid in ("", "0", "-1", "1_0", "two"):

@@ -153,6 +153,18 @@ class LabModes(unittest.TestCase):
                 self.launch("tests/lab/cleanup-run.sh", self.run_id, "--hdfs-only", success=False)
                 self.assertFalse((self.home / "deleted").exists())
 
+    def test_namespaced_override_cannot_redirect_cleanup(self):
+        site = self.home / "hdfs-site.xml"
+        (self.home / "core-site.xml").write_text(site.read_text())
+        for element in ("configuration", "property", "name", "value"):
+            with self.subTest(element=element):
+                override = ("<configuration><property><name>dfs.namenode.rpc-address.hdfs-ha.nn1</name>"
+                            "<value>192.0.2.30:9000</value></property></configuration>")
+                site.write_text(override.replace(f"<{element}>", f'<{element} xmlns="urn:config">'))
+                self.launch("tests/lab/cleanup-run.sh", self.run_id, "--hdfs-only", success=False,
+                            LAB_HDFS_LOCATION="hdfs://ci@hdfs-ha/")
+                self.assertFalse((self.home / "deleted").exists())
+
     def test_logical_cleanup_cannot_use_a_second_cluster(self):
         ordinary = self.home / "ordinary"
         ordinary.mkdir()

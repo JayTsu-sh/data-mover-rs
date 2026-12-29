@@ -15,13 +15,14 @@ def client_settings(directory):
         if not path.exists():
             continue
         current = {}
-        for prop in ElementTree.parse(path).findall("property"):
-            name = prop.findtext("name", "").strip()
+        # quick-xml deserializes each element by its local name.
+        for prop in ElementTree.parse(path).findall("{*}property"):
+            name = prop.findtext("{*}name", "").strip()
             if name not in ("dfs.nameservices", "dfs.replication") and not name.startswith(
                 ("dfs.ha.namenodes.", "dfs.namenode.rpc-address.")
             ):
                 continue
-            value = prop.findtext("value", "").strip()
+            value = prop.findtext("{*}value", "").strip()
             if name in current and current[name] != value:
                 raise ValueError(f"conflicting {name} in {filename}")
             current[name] = value
