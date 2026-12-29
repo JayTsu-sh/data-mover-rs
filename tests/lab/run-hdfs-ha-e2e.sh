@@ -93,7 +93,9 @@ active_namenode() {
     if [[ -f "$restore_file" ]]; then
       local peer=$((3 - ${before#nn}))
       local budget=$((remaining < 30 ? remaining : 30))
-      [[ "$(ha_admin "$budget" "$peer" -getServiceState "nn$peer")" == active ]] || return 1
+      local state
+      state="$(ha_admin "$budget" "$peer" -getServiceState "nn$peer")" || return 1
+      [[ "$state" == active ]] || return 1
       echo "nn$peer"
     else
       ha_pair
@@ -103,6 +105,12 @@ active_namenode() {
   local budget=$((remaining < 20 ? remaining : 20))
   timeout --kill-after=1s "${budget}s" python3 tests/hdfs_ha_gate.py --ssh-dir \
     "${LAB_HDFS_MEMORY_CAPACITY_SSH_DIR:-$HOME/.local/share/terrasync-hdfs-ci}"
+}
+
+confirm_active() {
+  local node
+  node="$(active_namenode)" || return 1
+  [[ "$node" == "$1" ]]
 }
 
 timeout --kill-after=1s 60s "$probe" "${args[@]}" --action seed
@@ -140,9 +148,9 @@ done
 [[ -n "$after" ]] || { echo 'No NameNode role change observed within the maintenance window' >&2; exit 1; }
 actual="$(timeout --kill-after=1s 60s "$probe" "${args[@]}" --action inspect)"
 [[ "$actual" == "$expected" ]]
-[[ "$(active_namenode)" == "$after" ]]
+confirm_active "$after"
 : >"$stop"
 wait "$observer_pid"
-[[ "$(active_namenode)" == "$after" ]]
 observer_pid=
+confirm_active "$after"
 echo "$mode HDFS HA switch $before to $after verified with continuous metadata and unchanged content"

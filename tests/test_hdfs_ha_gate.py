@@ -98,7 +98,7 @@ class ObserverOrderingTests(unittest.TestCase):
         self.assertIn("deadline=$((SECONDS + switch_window))", script)
         self.assertLess(script.index("metadata observer did not start"), script.index('before="$(active_namenode)"'))
         self.assertLess(script.index('after="$node"'), script.index(': >"$stop"'))
-        self.assertLess(script.rindex('wait "$observer_pid"'), script.rindex('[[ "$(active_namenode)" == "$after" ]]'))
+        self.assertLess(script.rindex('wait "$observer_pid"'), script.rindex('confirm_active "$after"'))
         probe = (lab / "tools/hdfs_ha_probe.rs").read_text()
         final = probe.index("let final_probe = stop.try_exists()")
         self.assertLess(probe.index("stat(&path, false)", final), probe.index("if final_probe", final))

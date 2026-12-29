@@ -245,6 +245,26 @@ class LabModes(unittest.TestCase):
             self.assertEqual(self.active.read_text().strip(), original)
             self.assertFalse(self.receipt.exists())
 
+    def test_failed_ssh_with_active_output_does_not_confirm_switch(self):
+        ssh = self.home / "ssh"
+        ssh.rename(self.home / "normal-ssh")
+        self.script("ssh", """
+        if [[ ${!#} == *'start hadoop-namenode.service' ]]; then
+          touch "$HOME/restarting"
+        elif [[ ${!#} == *-getServiceState* && -e $HOME/stopped && ! -e $HOME/restarting ]]; then
+          echo active
+          exit 255
+        fi
+        exec "$HOME/normal-ssh" "$@"
+        """)
+        output = self.home / "output"
+        script = (ROOT / HA).read_text().replace("switch_window=360", "switch_window=1")
+        self.launch("bash", "-c", script, HA, self.run_id, success=False, HDFS_HA_OUTPUT=str(output))
+        fields = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        self.assertEqual(fields["active_after"], "")
+        self.assertEqual(fields["observation"], "failure")
+        self.assertEqual(fields["restoration"], "success")
+
     def test_late_role_query_fails_observation_but_restores_services(self):
         # Simulate a result delivered after the deadline despite the timeout.
         self.script("timeout", """
@@ -321,7 +341,10 @@ class LabModes(unittest.TestCase):
     def test_shared_observer_reports_actual_roles_and_cleanup(self):
         self.script("python3", """
         if [[ $1 == tests/hdfs_ha_gate.py ]]; then
-            if [[ -e $HOME/observed ]]; then echo nn2; else touch "$HOME/observed"; echo nn1; fi
+            echo query >> "$HOME/observed"
+            count=$(wc -l < "$HOME/observed")
+            if [[ $count == 1 ]]; then echo nn1; else echo nn2; fi
+            if [[ $count == ${FAIL_QUERY:-0} ]]; then exit 1; fi
             exit 0
         fi
         exec /usr/bin/python3 "$@"
@@ -332,17 +355,19 @@ class LabModes(unittest.TestCase):
         env = dict(self.env, LAB_HDFS_MODE="shared", LAB_HDFS_LOCATION="hdfs://ci@hdfscluster/",
                    LAB_HDFS_BASE_PATH="/tmp/terrasync-nightly/terrasync-lab-ci",
                    LAB_HDFS_FINGERPRINT="shared/test", HDFS_HA_OUTPUT=str(output))
-        for result in ("success", "failure"):
-            with self.subTest(cleanup=result):
+        for result, fail_query in (("success", 0), ("failure", 0), ("success", 3), ("success", 4)):
+            with self.subTest(cleanup=result, fail_query=fail_query):
+                env["FAIL_QUERY"] = str(fail_query)
                 env["CLEANUP_STATUS"] = "42" if result == "failure" else "0"
                 (self.home / "observed").unlink(missing_ok=True)
                 output.write_text("")
                 process = subprocess.run([HA, self.run_id], cwd=ROOT, env=env, capture_output=True,
                                          text=True, timeout=10)
-                self.assertEqual(process.returncode == 0, result == "success", process)
+                self.assertEqual(process.returncode == 0, result == "success" and not fail_query, process)
                 self.assertEqual(dict(line.split("=", 1) for line in output.read_text().splitlines()),
                                  dict(fingerprint="shared/test", active_before="nn1",
-                                      active_after="nn2", observation="success", cleanup=result))
+                                      active_after="nn2", observation="failure" if fail_query else "success",
+                                      cleanup=result))
 
     def test_pending_restore_blocks_smoke_and_memory_before_any_io(self):
         self.receipt.parent.mkdir(parents=True, mode=0o700)

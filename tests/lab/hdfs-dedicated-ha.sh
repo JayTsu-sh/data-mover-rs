@@ -33,7 +33,8 @@ cache="$(mktemp -d)"
 export KRB5CCNAME="FILE:$cache/ticket"
 trap 'kdestroy >/dev/null 2>&1 || true; rmdir "$cache" || true' EXIT
 hdfs=/opt/hadoop/bin/hdfs
-[[ "$("$hdfs" getconf -confKey dfs.nameservices)" == hdfs-ha ]]
+nameservice="$("$hdfs" getconf -confKey dfs.nameservices)"
+[[ "$nameservice" == hdfs-ha ]]
 principal="$("$hdfs" getconf -confKey dfs.namenode.kerberos.principal)"
 kinit -kt /etc/security/keytabs/hdfs.service.keytab "$principal"
 "$hdfs" haadmin -ns hdfs-ha "$@"
@@ -98,10 +99,11 @@ ha_restore() {
 }
 
 ha_stop_active() {
-  local original="$1"
+  local original="$1" current
   [[ "$original" == nn1 || "$original" == nn2 ]] || return 2
   ha_check_node 1 && ha_check_node 2 || return 1
-  [[ "$(ha_pair)" == "$original" ]] || return 1
+  current="$(ha_pair)" || return 1
+  [[ "$current" == "$original" ]] || return 1
   kill -0 "$observer_pid" 2>/dev/null || return 1
   (set -C; printf '%s\n' "$original" >"$restore_file") || return 1
   ha_service "${original#nn}" stop
