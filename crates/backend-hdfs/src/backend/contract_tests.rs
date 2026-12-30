@@ -702,6 +702,69 @@ async fn exclusive_stage_creation_preserves_existing_partial() {
     assert_eq!(storage.get("partial").await, Some(Bytes::new()));
 }
 
+#[tokio::test]
+async fn readonly_change_time_rejects_the_whole_timestamp_update()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::model::{
+        BackendIdentity, BackendKind, StorageTimestamp, TimePrecision, TimestampMetadata,
+    };
+    use crate::storage::{Metadata as _, MetadataMutation};
+    let protocol = Arc::new(MemoryHdfs::default());
+    let metadata = super::metadata::HdfsMetadata::new(
+        protocol.clone(),
+        BackendIdentity::new(BackendKind::Hdfs, "times")?,
+    );
+    let stamp = StorageTimestamp::new(1_000_000_000, TimePrecision::Milliseconds)?;
+    let times = TimestampMetadata {
+        accessed: None,
+        modified: Some(stamp),
+        changed: Some(stamp),
+        created: None,
+    };
+    let result = metadata
+        .apply(
+            &StoragePath::new("file")?,
+            MetadataMutation::Timestamps(times),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+    assert!(matches!(result, Err(StorageRoleFailure::Entry(error))
+        if error.class() == FailureClass::Unsupported));
+    assert_eq!(protocol.metadata_calls().await, Vec::<String>::new());
+    Ok(())
+}
+
+/// HDFS reports mtime and atime only. `created` therefore must not inherit the timestamp
+/// family's `Supported`, or a consumer validating requested timestamps would be told an
+/// unobservable field is available.
+#[test]
+fn capabilities_declare_no_creation_time() {
+    use crate::model::{BackendIdentity, BackendKind, ObservationSupport, TimestampField};
+    use crate::storage::Metadata as _;
+
+    let identity = BackendIdentity::new(BackendKind::Hdfs, "capabilities")
+        .unwrap_or_else(|error| panic!("{error}"));
+    let metadata = super::metadata::HdfsMetadata::new(Arc::new(MemoryHdfs::default()), identity);
+    let capabilities = metadata.observation_capabilities();
+
+    assert_eq!(
+        capabilities.timestamp_field_support(TimestampField::Changed),
+        ObservationSupport::NotApplicable
+    );
+    assert_eq!(
+        capabilities.timestamp_field_support(TimestampField::Created),
+        ObservationSupport::NotApplicable
+    );
+    assert_eq!(
+        capabilities.timestamp_field_support(TimestampField::Accessed),
+        ObservationSupport::Supported
+    );
+    assert_eq!(
+        capabilities.timestamp_field_support(TimestampField::Modified),
+        ObservationSupport::Supported
+    );
+}
+
 struct ActiveRead<'a>(&'a MemoryHdfs);
 impl Drop for ActiveRead<'_> {
     fn drop(&mut self) {

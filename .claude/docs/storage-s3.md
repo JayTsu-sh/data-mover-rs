@@ -149,6 +149,12 @@ URL 必须带 `ak:sk@`（解析器没有凭据就报 `UrlParseError`）；不读
 拷贝路径每个对象多一次 HEAD（describe、read 各已有一次；复用扫描期观测需要用户决定，暂不做）。
 真机（MinIO）：S3 → Local 的文件 mtime 与 HEAD 的 `Last-Modified` 逐秒相等；改前是拷贝时刻。
 
+对象没有访问时间：`observation_capabilities` 把 `TimestampField::Accessed` / `Changed` / `Created`
+声明为 `NotApplicable`（`Modified` 为 `Supported`，`Timestamps` 族仍是 `Supported`）。过滤 DSL 的
+`accessed` 条件因此永远拿不到值，遍历启动时由 `configuration::validate` 按字段能力拒绝。
+包装器须转发 `required_timestamp_fields()`。产品层应在打开源后、清理旧结果或写入前调用
+`validate_timestamp_fields`，见 [`accessed` 时间条件](../../docs/design/filter-accessed-time.md)。
+
 对象在 describe 之后被替换（身份判定统一走 `source.rs` 的 `object_identity`：真实 versionId 标识版本
 （`VersionScoped`），`"null"` / 空 / 无 versionId 以**路径 + ETag** 标识（`PathScoped`，见下「身份包含路径」））：
 `read`、native 的 `bind_source`、`observe_bound` 三处都报 `Conflict` / Permanent（不是可重试的 Protocol / Unknown），

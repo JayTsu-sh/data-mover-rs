@@ -49,13 +49,66 @@
 不具备这个保证，例如 `path != "k/**/blocked"` 保留 `k/a`，但必须排除 `k/a/blocked`。
 祖先匹配允许每个 `**` 匹配零段，例如 `path == "k/**/a"` 命中 `k/a` 后，
 `k/a/allowed` 仍继承路径命中；存在 exclude 时也不会因逐项评估而误排除它。
-存在 exclude 或白名单含 name / modified / dir_date 等条件时，被保留目录的子项仍逐项评估。
-`dir_date` 因此会按嵌套日期目录自身的日期判断；文件和无日期目录仍透传。
-这个门控只改变被保留目录的 `check_children`，文件判定和停止下钻的判定保持原有语义。
+存在 exclude 或白名单含 name / modified / accessed / dir_date 等条件时，被保留目录的子项仍逐项评估。
+`dir_date` 按当前目录自身的日期判断。文件和无日期目录不提供日期。白名单在祖先通过时透传，黑名单的日期条件不命中，其他条件仍独立求值。
+`dir_date` 的日期常量支持 YYMMDD（20YY）、YYYYMMDD 和 YYYY-MM-DD，月日允许省略前导零。
+三种形式都校验实际日历日期。已有的带时分秒常量如 `'1969-12-31T12:00:00'` 按 UTC 解释，
+`==`、`!=` 按 UTC 日比较，纪元前的中午仍属于当天。目录名优先取有效的 YYYY-MM-DD，再按顺序查找 YYYYMMDD 或 YYMMDD。忽略不存在的日期并继续寻找后续候选，祖先也按同一规则提取。
 
-DSL 续扫指纹绑定解析后的表达式和过滤语义版本（当前为 v2）。升级前的 DSL 检查点
-可能已保存错误的 `filter_children = false`，升级后以 `ResumeRefusal::Mismatch` 拒绝续扫，
-调用方须从头扫描。检查点格式和没有 DSL filter 的扫描不受此语义版本变更影响。
+白名单 OR 只有在两边都能排除后代且至少一边要求剪枝时才停止下钻。例如 `path == k or accessed < 7d`
+遇到 30 天前访问的目录 x，跳过 x 但继续检查子项，仍能选中今天访问的 x/recent。
+`path == k or path == j/p` 和 `path == k or path == 'j/**'` 均可排除 x 的后代，仍直接剪枝。
+`path == k or path == '**/recent'` 可能在更深处命中，仍要下钻。单独的路径条件保留已有的下钻规则。
+
+白名单的每个 `dir_date` 都检查祖先目录。父目录观测失败时遍历仍会报告失败并列举子项，
+即使父目录未能求值，子项也必须遵守祖先日期约束。OR 内各条件独立检查，例如
+`dir_date <= 20240301 or accessed < 7d` 遇到 30 天前访问的 `20240501` 时，跳过该目录但继续过滤子项。
+目录内 30 天前访问的文件不入选，近期访问的文件仍由时间分支选中。进入更深的 `20240501/20240101`
+也不能重新激活已被排除的日期分支。判断使用相对遍历根的 `file_path`，忽略文件名里的日期。
+直接调用 `should_skip` 时需提供相对路径才能检查祖先，缺少路径时只能判断当前条目。
+
+在 `path == k or (accessed < 7d and path == j)` 中，旧目录 x 的时间未命中仍要核对路径，
+从而排除整棵 x 子树。旧目录 j 则跳过自身、继续下钻并逐项过滤。对调 AND 条件也得到相同结果。
+白名单 AND 在目录上只有确定整棵子树都不可能命中时才因不匹配短路。例如
+`(path == k or accessed < 7d) and dir_date <= 20240301` 遇到旧目录 `20240501` 时，
+左侧只要求隐藏目录，仍须检查右侧日期并剪枝。交换两边也不会选中其中的近期文件。
+
+黑名单 OR 在目录上只有确定剪枝时才因命中短路。例如
+`accessed < 7d or (path == 'logs/**' and modified < 30d)` 遇到近期访问的 `logs/2024` 时，
+若目录近期修改则剪枝，若目录缺少 mtime 则只隐藏目录并继续过滤子项。黑名单仅隐藏目录时，
+白名单仍能禁止下钻。文件保留原有短路行为。
+
+解析时为每个 AND、OR 记录子树是否含有 `path` 或 `dir_date`。目录的跳过决定已确定时，
+无需再求值不能改变下钻决定的分支。例子是 `type == file and (name == '*.csv' or name == '*.txt')`，
+遇到目录时只检查类型。该标记不参与续扫指纹，也不改变时间字段依赖。
+
+黑名单中的 `path != 'k/**/keep'` 在 `k/a` 只隐藏当前目录，后代仍可能匹配 `keep`。
+例如与 `accessed < 7d` 做 OR 时，即使 `k/a` 最近访问过，也应选中 60 天前访问的
+`k/a/keep`，排除同龄的 `k/a/drop`。已确定前缀不符的目录仍可整树剪枝。
+
+| 目录求值结果 | 跳过当前条目 | 继续下钻 | 过滤子项 |
+|---|---|---|---|
+| 仅拒绝当前目录 | 是 | 是 | 是 |
+| 白名单排除整棵子树或黑名单命中整棵子树 | 是 | 否 | 否 |
+| 保留目录且需逐项检查 | 否 | 是 | 是 |
+| 无黑名单且只有正向路径条件命中 | 否 | 是 | 否 |
+
+列举可能更新目录 atime，固定时钟也无法恢复原值。黑名单若能依靠目录 atime 剪枝，
+例如 `path == b and accessed < 7d`，普通扫描保留原语义。开启检查点或传入旧检查点时，
+两种调度顺序都会在列举前返回 `ResumeRefusal::FilterNotResumable`。包装器必须传递空的
+`resume_key()`，要求检查点的调用方应在重置任务前检查。独立 OR 分支、只匹配文件的
+类型条件和白名单仍支持续扫。判断保守处理路径和时间范围，不求解任意条件间的互斥关系。
+
+DSL 续扫指纹绑定有序表达式和求值语义，按下列顺序选择版本。
+
+- v11 用于排除式含 `dir_date` 的规则。父目录观察失败时，后代仍按同一个祖先的路径、名称和类型验证整条排除式，不能借用后代的时间或大小。
+- v10 用于仅包含式含 `dir_date` 的规则，拒绝旧版误排文件或错误解释非法日期产生的进度。
+- v7 用于黑名单中带有 `**` 且其后还有路径段的 `path !=`，拒绝旧版误剪枝产生的进度。
+- v6 覆盖可能被旧短路规则跳过的 `path` 条件。包括白名单 OR 之外的 AND
+  右子树、黑名单 OR 右子树，以及同时有黑名单时的整棵白名单。只看语法位置，不推断某次遍历是否实际短路。
+- 其余含 OR 的白名单使用 v5。
+- 其他非空过滤沿用 v4，无过滤任务保留 v2。指纹不符时返回 `ResumeRefusal::Mismatch`，
+  调用方须从头扫描。检查点格式不变。
 
 被 filter 拦下的目录在遍历输出里是**可观测**的，`(emit, descend)` 两个分量各自对应不同的证据：
 
@@ -79,19 +132,23 @@ DSL 续扫指纹绑定解析后的表达式和过滤语义版本（当前为 v2�
 | `file_type` | `file` / `dir` / `symlink` / `special` |
 | `extension` | 与 `Path::extension` 一致：最后一个 `.` 之后，且该 `.` 前必须有内容，所以 `.bashrc` 没有扩展名。永不为 `None` |
 | `size` | 目录取 `Some(0)`，否则 `size` 条件会退化成放行的 `LazyMatch`。S3 版本化桶上一个 key 一项（P7 C11b）：`size` = 当前版本的大小，`modified` = 最新一条记录的时间；当前已删的 key（最新是删除标记）`size` 取 `None`、`modified` 是删除标记的时间（会命中“最近修改”类条件），**有意保留**这个 `LazyMatch`（用户决定 2026-09-25）：`size` 条件本身从不滤掉标记（表达式里的其他条件照常判断），这样历史迁移会带上大文件的删除记录 —— 标记不带数据；目的端该 key 上没有对象时，重放一个从没拷过的 key 的删除不改任何数据（有对象时重放会把它藏到新标记后面，是否重放由调用方判断） |
+| `modified` / `accessed` | 条目修改／访问时间（epoch 秒）。取不到时白名单按 `LazyMatch` 放行，黑名单里该叶子直接判不命中（缺值不能证明排除，见下）。S3 对象没有访问时间：后端在 `MetadataCapabilities` 里把 `TimestampField::Accessed` 声明为 `NotApplicable`，data-mover 由 `TraversalFilter::required_timestamp_fields()` 汇总字段、`configuration::validate` 在遍历启动时拒绝带 `accessed` 条件的任务。包装器须转发字段依赖，产品层还须在重置扫描、创建代次或写入前调用同一 `validate_timestamp_fields` 规则。NFS 没有出生时间：`TimestampField::Created` 声明为 `NotApplicable`，ctime 只作为变更证据保存在 `TimestampMetadata::changed`，不会被当作创建时间 |
 
-**待观察的 `modified` 不能先评估**：`FilterExpression::referenced_fields().modified`
-为真时，适配器通过 `TraversalFilter::required_metadata()` 声明 `Timestamps` 依赖。
+**待观察的时间不能先评估**：`FilterExpression::referenced_fields()` 的 `modified` 或
+`accessed` 为真时，适配器通过 `TraversalFilter::required_metadata()` 声明 `Timestamps` 依赖。
 调用方必须在 `ObservationPlan` 中显式选择 timestamps 模式；`Omit` 在列举前报配置错误，
 过滤器不会自动扩大观察计划。`InlineOnly` 仅复用列举信息；`BestEffort` / `Required`
 在信息不足时允许额外观察。依赖已由 inline 信息确定的条目立即决策，被过滤的条目不做仅为输出准备的观察；
-依赖需要 I/O 时，完成一次选定计划的观察后再决策。候选的 `metadata` 和 `modified`
+依赖需要 I/O 时，完成一次选定计划的观察后再决策。候选的 `metadata`、`modified` 与 `accessed`
 来自同一份观察结果，两条路径一致。
+非空的时间字段依赖同时绑定到遍历检查点。仅保存族级依赖的旧时间过滤检查点会触发
+`ResumeRefusal::Mismatch`，需要重扫。没有时间字段依赖时不增加字段掩码，仍按上述表达式规则选择指纹版本。
 
-**最终缺失值保持 DSL 原有语义**：`Required` 要求元数据族可用，不保证其中每个字段存在。
-`InlineOnly` 缺少列举时间、或已完成的 timestamps 没有 `modified` 时，过滤器收到最终 `None`，
-`Modified` 条件仍返回 `LazyMatch`。组合规则 (`Match & Lazy = Match`、`MisMatch | Lazy = MisMatch`)
-保持不变；调度层不会把尚待补取的时间当作最终缺失值提前评估。
+**最终缺失值保持放行方向**：`Required` 要求元数据族可用，不保证其中每个字段存在。
+`InlineOnly` 缺少列举时间、或已完成的 timestamps 没有 `modified` / `accessed` 时，过滤器收到最终 `None`：
+白名单里时间条件返回 `LazyMatch`，组合规则 (`Match & Lazy = Match`、`MisMatch | Lazy = MisMatch`) 不变；
+黑名单里缺值的时间叶子直接判不命中，不会被 AND 吸收成命中（缺值不能证明排除，否则一个缺失时间
+就能让整棵子树被误剪）。调度层不会把尚待补取的时间当作最终缺失值提前评估。
 
 ## 逻辑等价比较
 
@@ -118,7 +175,7 @@ DSL 续扫指纹绑定解析后的表达式和过滤语义版本（当前为 v2�
 
 ```
 name matches "*.rs" AND size > 1M
-modified > -7d
+modified > 7d
 NOT (path contains "node_modules") AND extension = "ts"
 modified > "2024-01-01" AND modified < "2024-06-30"
 ```
@@ -152,19 +209,35 @@ const GLOB_MATCH_OPTIONS: glob::MatchOptions = glob::MatchOptions {
 
 ## 时间条件
 
+`modified` 与 `accessed` 共用同一套值解析与求值语义：
+
 ```rust
-enum ModifiedValue {
-    RelativeDays(f64),     // 例: -7d, +30d
+enum TimeValue {
+    RelativeDays(f64),     // 例: 7d, 30, 0.5
     AbsoluteEpoch(i64),    // Unix 秒
 }
 ```
 
-- `RelativeDays(-7.0)` = "7 天内修改的"。
-- `AbsoluteEpoch(1704067200)` = "2024-01-01 UTC 之后修改的"。
+- `RelativeDays(7.0)` 仅表示七天的间隔。`accessed > 7d` 选上次访问距今超过七天的条目，`modified < 7d` 选最近七天内修改的条目。
+- `AbsoluteEpoch(1704067200)` = "2024-01-01 UTC 之后修改／访问的"。
+
+值的形式按下面的顺序判定：
+
+1. 带引号且含 `-` 或 `T` → ISO 8601（`"2024-01-01"`、`"2024-01-01T08:30:00"`）。
+   日期／时间必须是固定宽度（`dddd-dd-dd`、`dd:dd:dd`），`2024-1-1` 报错；秒只接受 `00..59`。
+2. 全为 ASCII 数字、且去掉前导零后仍有 8 位 → 紧凑日期 `YYYYMMDD`，宽度必须正好 8 位。
+   `20250115` 是日期，`00000101` 仍按相对天数（101 天）处理。
+3. 其余按相对天数，只接受数字和小数点（可带 `d` 后缀）：`7d`、`30`、`0.5`。
+   `12h`、`3days`、`-7d`、`1e3` 一律报错。
+
+`==` / `!=` 只对绝对日期有意义（按 UTC 日比较）；相对天数配 `==` / `!=` 直接报错。
+对外暴露的字段定义（`get_filter_field_definitions`）为两种时间字段列出六个操作符。编辑器对相对天数只提供
+`>` / `<` / `>=` / `<=`。缺值策略、后端能力声明与 data-mover 的字段级校验见
+[`accessed` 时间条件](../../docs/design/filter-accessed-time.md)。
 
 解析后，相对条件保留为 `RelativeDays`；`should_skip` 及未设时间基准的
-`DslTraversalFilter` 在每次求值时使用当前时间。调用方可用
-`DslTraversalFilter::with_time_anchor(unix_seconds)` 或 `should_skip_at` 固定本轮评估时间，
+`DslTraversalFilter` 在每次求值时使用当前时间。调用方可用 `should_skip` 的 `now_epoch` 参数或
+`DslTraversalFilter::with_time_anchor(unix_seconds)` 固定本轮评估时间，
 包含、排除与全部子表达式共用该值，重试同一轮时复用。绝对日期
 解析为固定的 `AbsoluteEpoch`。因此，未固定基准时，同一表达式与同一份条目元数据在不同时间
 求值，相对条件的结果仍可能变化。
@@ -177,8 +250,8 @@ enum ModifiedValue {
 是否重新枚举和是否清理目标仍由调用方决定。
 
 `FilterExpression::has_relative_time_condition()` 遍历已解析的 AST：任一分支含
-`ModifiedValue::RelativeDays` 即返回 `true`，包括当前条目求值时可能短路的分支。
-绝对 `modified` 条件和 `dir_date` 返回 `false`。这是保守的结构判定，
+`TimeValue::RelativeDays` 即返回 `true`，包括当前条目求值时可能短路的分支。
+绝对日期时间条件和 `dir_date` 返回 `false`。这是保守的结构判定，
 不保证具体条目的匹配结果一定变化；解析错误由 `parse_filter_expression` 返回。
 
 ## 目录名匹配
@@ -239,6 +312,6 @@ filter.rs 4849 行可拆为：
 - `filter/parser.rs` — AST 构造。
 - `filter/eval.rs` — `should_skip` 三元组实现。
 - `filter/glob.rs` — `GLOB_MATCH_OPTIONS` + `dir_matches_date_filter`。
-- `filter/time.rs` — `ModifiedValue` + 时间表达式。
+- `filter/time.rs` — `TimeValue` + 时间表达式。
 
 拆分前调 `architect` agent 出 PLAN，确保不破坏对外 API。

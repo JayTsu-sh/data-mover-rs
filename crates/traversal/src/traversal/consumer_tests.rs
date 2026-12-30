@@ -644,3 +644,27 @@ async fn actor_failure_notification_cannot_steal_session_settlement_wakeup() {
     // A later actor waiter observes the cached cause without requiring another notification.
     assert!(state.failed().now_or_never().is_some());
 }
+
+#[test]
+fn interleaved_delivery_preserves_equal_facts_across_appends_and_compaction() {
+    let state = ConsumerState::new(NonZeroUsize::MIN, 1, &CancellationToken::new());
+    let first = diagnostic();
+    let mut other = first.clone();
+    let TraversalItem::ObservationFailure(failure) = &mut other else {
+        unreachable!()
+    };
+    failure.path = StoragePath::new("other").assert_value("second path");
+    state.record_observation(
+        vec![first.clone(), other.clone(), first.clone(), other.clone()],
+        None,
+    );
+    state.delivered_diagnostic(&other);
+    state.record_observation(vec![other.clone(), first.clone()], None);
+    state.delivered_diagnostic(&first);
+    state.delivered_diagnostic(&other);
+    state.close();
+    for expected in [first.clone(), other, first] {
+        assert_eq!(state.next_diagnostic(), Some(expected));
+    }
+    assert!(state.next_diagnostic().is_none());
+}

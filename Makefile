@@ -25,14 +25,14 @@ help:
 	@echo "  e2e-s3         S3 backend skill (需 .env)"
 	@echo "  e2e-network    跑全部网络 backend (cifs+nfs+s3)"
 	@echo "  e2e-all        跑全部 e2e (含 local)"
-	@echo "  audit-large    审大文件 (列 >800 行的 src/*.rs)"
+	@echo "  audit-large    按项目基线审计 src 和 crates 下的 Rust 文件"
 	@echo "  arch-guard     模块依赖方向守卫 (~4s，GitHub CI 同款)"
 	@echo "  arch-guard-selftest 守卫脚本自身单测 (~90s，改守卫时必跑)"
 	@echo "  harness-contract Cargo example artifact selection (one tiny fixture build)"
 	@echo ""
 	@echo "组合："
-	@echo "  ci             fmt + arch-guard + harness-contract + clippy + test + examples + e2e-local"
-	@echo "  verify         ci + audit-large + arch-guard-selftest (commit 前自检)"
+	@echo "  ci             fmt + audit-large + arch-guard + harness-contract + feature-matrix + clippy + test + examples + e2e-local"
+	@echo "  verify         ci + arch-guard-selftest (commit 前自检)"
 
 build:
 	cargo build --all-targets
@@ -99,9 +99,9 @@ harness-contract:
 feature-matrix:
 	python3 tests/feature_matrix.py
 
-ci: fmt arch-guard harness-contract feature-matrix clippy test examples e2e-local
+ci: fmt audit-large arch-guard harness-contract feature-matrix clippy test examples e2e-local
 
-verify: ci audit-large arch-guard-selftest
+verify: ci arch-guard-selftest
 
 clean:
 	cargo clean

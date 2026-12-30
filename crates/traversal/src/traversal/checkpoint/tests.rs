@@ -375,11 +375,14 @@ fn named(name: &'static str) -> Arc<dyn TraversalFilter> {
 }
 
 #[derive(Debug)]
-struct MetadataFilter(MetadataRequirements);
+struct MetadataFilter(MetadataRequirements, TimestampFields);
 
 impl TraversalFilter for MetadataFilter {
     fn required_metadata(&self) -> MetadataRequirements {
         self.0
+    }
+    fn required_timestamp_fields(&self) -> TimestampFields {
+        self.1
     }
     fn decide(&self, candidate: &TraversalCandidate<'_>) -> TraversalDecision {
         TraversalDecision::unfiltered(candidate.kind)
@@ -396,6 +399,7 @@ fn filter_dependencies_and_their_modes_are_bound_but_unrelated_modes_are_tunable
     let request = TraversalRequest::new(StoragePath::root())
         .filter(Arc::new(MetadataFilter(
             MetadataRequirements::NONE.with(F::Tags),
+            TimestampFields::NONE,
         )))
         .observation_plan(ObservationPlan::default().with_tags(ObservationMode::InlineOnly));
     let print = |request: &TraversalRequest| {
@@ -416,8 +420,48 @@ fn filter_dependencies_and_their_modes_are_bound_but_unrelated_modes_are_tunable
     assert_eq!(expected, print(&unrelated));
     let changed_requirements = request.filter(Arc::new(MetadataFilter(
         MetadataRequirements::NONE.with(F::Timestamps),
+        TimestampFields::NONE,
     )));
     assert_ne!(expected, print(&changed_requirements));
+}
+
+#[test]
+fn checkpoint_distinguishes_timestamp_fields_with_the_same_filter_key() {
+    use crate::model::MetadataFamily;
+    let identity = local::test_identity("time-fingerprint");
+    let request = |families, fields| {
+        TraversalRequest::new(StoragePath::root())
+            .filter(Arc::new(MetadataFilter(families, fields)))
+            .observation_plan(
+                ObservationPlan::default().with_timestamps(ObservationMode::InlineOnly),
+            )
+    };
+    let print = |request: &TraversalRequest| {
+        fingerprint(&identity, request, b"listing").unwrap_or_else(|error| panic!("{error}"))
+    };
+    let family = MetadataRequirements::NONE.with(MetadataFamily::Timestamps);
+    let previous = print(&request(family, TimestampFields::NONE));
+    let accessed = print(&request(family, TimestampFields::ACCESSED));
+    let modified = print(&request(family, TimestampFields::MODIFIED));
+    // Fingerprints before partial timestamp observations became usable.
+    assert_ne!(
+        hex(&accessed),
+        "0daca7a54aa87eaa6554c704aa25e9c12ca3ab68ee53e9c8cdaaecf7b503d5e9"
+    );
+    assert_eq!(
+        hex(&modified),
+        "1ccba7aed4215a72aad6606eeeaf21c49466ec6219b7bb77edb71ca517f537f9"
+    );
+    assert_ne!(previous, accessed);
+    assert_ne!(accessed, modified);
+    let fields_only = request(MetadataRequirements::NONE, TimestampFields::MODIFIED);
+    assert_eq!(print(&fields_only), modified);
+    assert_ne!(
+        modified,
+        print(&fields_only.observation_plan(
+            ObservationPlan::default().with_timestamps(ObservationMode::Required)
+        ))
+    );
 }
 
 /// Every field that decides what a traversal lists changes the fingerprint; what only tunes it

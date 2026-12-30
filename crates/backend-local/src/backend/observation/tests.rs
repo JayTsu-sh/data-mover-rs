@@ -74,6 +74,31 @@ async fn observes_file_directory_and_stable_identity() -> io::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn changed_capability_agrees_with_local_observation() -> Result<(), Box<dyn std::error::Error>>
+{
+    use crate::model::{ObservationSupport, TimestampField};
+    let root = TestRoot::new()?;
+    std::fs::write(root.0.join("file"), b"payload")?;
+    let adapter = adapter(&root.0)?;
+    let support = adapter
+        .observation_capabilities()
+        .timestamp_field_support(TimestampField::Changed);
+    let plan = ObservationPlan::default().with_timestamps(ObservationMode::Required);
+    let observed = MetadataRole::observe(&adapter, &StoragePath::new("file")?, plan).await?;
+    let times = observed.timestamps().value().ok_or("missing stat times")?;
+    assert_eq!(times.changed.is_some(), cfg!(unix));
+    assert_eq!(
+        support,
+        if cfg!(unix) {
+            ObservationSupport::Supported
+        } else {
+            ObservationSupport::NotApplicable
+        }
+    );
+    Ok(())
+}
+
 #[cfg(not(unix))]
 #[tokio::test]
 async fn non_unix_ownership_is_not_applicable() -> io::Result<()> {
@@ -644,6 +669,41 @@ async fn windows_acl_role_handles_files_directories_and_refuses_escape() -> io::
     Ok(())
 }
 
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn readonly_changed_timestamp_is_refused_without_touching_mtime() -> io::Result<()> {
+    use tokio_util::sync::CancellationToken;
+
+    let root = TestRoot::new()?;
+    let file = root.0.join("file");
+    std::fs::write(&file, b"payload")?;
+    let before = std::fs::metadata(&file)?.modified()?;
+    let adapter = adapter(&root.0).map_err(io::Error::other)?;
+    let path = StoragePath::new("file").map_err(io::Error::other)?;
+    let epoch = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let stamp = system_time_to_timestamp(epoch).ok_or_else(|| io::Error::other("timestamp"))?;
+    let Err(failure) = MetadataRole::apply(
+        &adapter,
+        &path,
+        MetadataMutation::Timestamps(TimestampMetadata {
+            accessed: None,
+            modified: Some(stamp),
+            changed: Some(stamp),
+            created: None,
+        }),
+        CancellationToken::new(),
+    )
+    .await
+    else {
+        panic!("read-only changed must be refused");
+    };
+    assert!(
+        matches!(failure, StorageRoleFailure::Entry(error) if error.class() == FailureClass::Unsupported)
+    );
+    assert_eq!(std::fs::metadata(&file)?.modified()?, before);
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn root_metadata_uses_the_existing_capability_and_preserves_children() -> io::Result<()> {
@@ -669,6 +729,7 @@ async fn root_metadata_uses_the_existing_capability_and_preserves_children() -> 
         MetadataMutation::Timestamps(TimestampMetadata {
             accessed: None,
             modified: Some(stamp),
+            changed: None,
             created: None,
         }),
         CancellationToken::new(),

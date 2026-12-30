@@ -72,9 +72,10 @@ fn backend_clones_share_redacted_namespace_without_changing_value_identity() {
 #[test]
 #[cfg(target_pointer_width = "64")]
 fn queued_observations_stay_within_the_compact_record_budget() {
-    // 防止百万条有界队列再次因内联冷字段和时间对齐膨胀。
+    // 防止百万条有界队列再次因内联冷字段和时间对齐膨胀。v12 的时间记录多了一个内联的
+    // POSIX 变更时间（`changed`），四个时间字段仍打包在同一个枚举里。
     assert!(size_of::<ObservedEntry>() <= 384);
-    assert!(size_of::<MetadataObservations>() <= 80);
+    assert!(size_of::<MetadataObservations>() <= 96);
     assert!(size_of::<StorageTimestamp>() <= 17);
     assert!(size_of::<FailureDiagnostic>() <= size_of::<RedactedString>());
 }

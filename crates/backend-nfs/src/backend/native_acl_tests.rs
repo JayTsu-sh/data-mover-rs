@@ -109,12 +109,7 @@ fn posix(default: bool, named_permissions: u32) -> AclMetadata {
 
 fn protocol(value: AclMetadata) -> NativeProtocol {
     NativeProtocol {
-        base: CancellingProtocol {
-            cancel: tokio_util::sync::CancellationToken::new(),
-            sets: AtomicUsize::new(0),
-            xattrs_supported: false,
-            owner_unmapped: false,
-        },
+        base: CancellingProtocol::default(),
         encoding: Some(value.encoding()),
         acl: Mutex::new(value),
         writes: AtomicUsize::new(0),

@@ -1,16 +1,17 @@
 //! Observe a real directory marker at its raw object key, independently of its logical directory.
 
+use super::ReadPlan;
 use super::{
     Listed, ObservationError, assemble, confirm_vanished, internal, metadata_without_io, observe_io,
 };
-use crate::model::{ObservationPlan, ObservedEntry};
+use crate::model::ObservedEntry;
 use crate::storage::{Metadata, Namespace, SourceDescriptor};
 
 fn attach(
     metadata: &dyn Metadata,
     directory: SourceDescriptor,
     marker: ObservedEntry,
-    plan: ObservationPlan,
+    plan: ReadPlan,
 ) -> Result<ObservedEntry, ObservationError> {
     let observations = super::super::output::observation_failures(&marker);
     let result = (|| {
@@ -29,7 +30,7 @@ pub(super) fn listed(
     metadata: &dyn Metadata,
     mut directory: SourceDescriptor,
     marker: SourceDescriptor,
-    plan: ObservationPlan,
+    plan: ReadPlan,
 ) -> Listed {
     match metadata_without_io(metadata, plan, &marker) {
         Some(Ok(facts)) => Listed::Observed(
@@ -37,10 +38,10 @@ pub(super) fn listed(
                 .and_then(|marker| attach(metadata, directory, marker, plan))
                 .map(Box::new),
         ),
-        Some(Err(failure)) => Listed::Observed(Err(failure.into())),
+        Some(Err(failure)) => Listed::Observed(Err(failure)),
         None => {
             directory.listing.directory_marker = Some(Box::new(marker));
-            Listed::Unobserved(Box::new(directory))
+            Listed::pending(directory)
         }
     }
 }
@@ -50,7 +51,7 @@ pub(super) async fn observe(
     metadata: &dyn Metadata,
     directory: SourceDescriptor,
     marker: SourceDescriptor,
-    plan: ObservationPlan,
+    plan: ReadPlan,
 ) -> Result<ObservedEntry, ObservationError> {
     match observe_io(namespace, metadata, &marker, plan, None, None).await {
         Ok((facts, target)) => {

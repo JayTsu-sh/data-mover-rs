@@ -36,7 +36,7 @@ async fn failed_input(root: &Path, policy: TransferPolicy) -> TestResult<Transfe
         )?,
     )?;
     let prepared = ExpertDestinationSession::prepare(
-        ExpertDestinationRequest::new(
+        ExpertDestinationRequest::generated(
             observed,
             3,
             target,

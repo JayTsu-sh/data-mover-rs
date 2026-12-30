@@ -178,13 +178,13 @@ async fn decide_pending(
         // Ready failures have happened even without a descent slot; session failures never
         // get a slot because they have no child's path. Do not repeat output-only I/O.
         Listed::Observed(result) => result,
-        Listed::Unobserved(_) if hint.is_none() => return Ok(None),
-        Listed::Unobserved(descriptor) => {
-            let plan = shared.policy.observation_plan;
+        Listed::Unobserved(job) if hint.is_none() && job.rejection.is_none() => return Ok(None),
+        Listed::Unobserved(pending) => {
+            let plan = shared.policy.observation_plan_for(&pending.descriptor);
             observe(
                 shared.namespace.as_ref(),
                 shared.metadata.as_ref(),
-                *descriptor,
+                *pending,
                 plan,
                 shared.request.latest_metadata_only,
                 &shared.request.cancel,

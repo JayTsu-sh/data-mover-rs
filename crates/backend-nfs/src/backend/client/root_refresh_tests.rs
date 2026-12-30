@@ -373,7 +373,8 @@ async fn protected_purge_refuses_a_changed_root_before_removing_a_matching_handl
                 value: TimestampMetadata {
                     accessed: time,
                     modified: time,
-                    created: time,
+                    changed: time,
+                    created: None,
                 },
                 provenance: MetadataProvenance::Inline,
             });

@@ -13,7 +13,7 @@ use crate::model::{
     IdentityStrength, MetadataCapabilities, MetadataFamily as F, MetadataObservation,
     MetadataObservations, MetadataProvenance, ObservationMode, ObservationPlan,
     ObservationSupport as S, Operation, OwnershipMode, SourceIdentity, SourceVersion, StoragePath,
-    StorageTimestamp, TimePrecision, TimestampMetadata, Transience,
+    StorageTimestamp, TimePrecision, TimestampField as T, TimestampMetadata, Transience,
 };
 use crate::storage::{
     CopiedMetadataObservation, InlineOwnership, Metadata, MetadataBatchFailure, MetadataMutation,
@@ -231,16 +231,15 @@ impl NfsMetadataAdapter {
             .then_some(entry.mode)
             .flatten()
             .map(|mode| inline_ownership(entry.uid, entry.gid, mode));
-        if let Some(owner) = owner {
-            refuse_unmapped(path, plan, owner)?;
-        }
+        refuse_unmapped(path, plan, owner)?;
         let (acl, xattrs) = self
             .observe_optional_families(path, plan, entry.symlink)
             .await?;
         let timestamps = TimestampMetadata {
             accessed: entry.atime.and_then(timestamp),
             modified: entry.mtime.and_then(timestamp),
-            created: entry.ctime.and_then(timestamp),
+            changed: entry.ctime.and_then(timestamp),
+            created: None,
         };
         observations(path, plan, owner, timestamps, (acl, xattrs))
     }
@@ -317,9 +316,11 @@ impl NfsMetadataAdapter {
 fn refuse_unmapped(
     path: &StoragePath,
     plan: ObservationPlan,
-    owner: InlineOwnership,
+    owner: Option<InlineOwnership>,
 ) -> Result<(), StorageRoleFailure> {
-    if plan.ownership_mode() == ObservationMode::Required && owner == InlineOwnership::Unmapped {
+    if plan.ownership_mode() == ObservationMode::Required
+        && owner == Some(InlineOwnership::Unmapped)
+    {
         return Err(unsupported(path));
     }
     Ok(())
@@ -346,18 +347,15 @@ fn observations(
         Some(InlineOwnership::Unmapped) => unmapped(plan.ownership_mode()),
         None => absent(plan.ownership_mode()),
     };
-    MetadataObservations::new(
+    let mut facts = MetadataObservations::new(
         acl,
         xattrs,
         optional_not_applicable(plan.tags()),
         ownership,
-        if timestamps.accessed.is_none()
-            || timestamps.modified.is_none()
-            || timestamps.created.is_none()
-        {
-            absent(plan.timestamps())
-        } else {
+        if timestamps.modified.is_some() {
             inline(plan.timestamps(), timestamps)
+        } else {
+            absent(plan.timestamps())
         },
     )
     .map_err(|_| {
@@ -367,7 +365,19 @@ fn observations(
             crate::model::FailureClass::Protocol,
             crate::model::Transience::Permanent,
         )
-    })
+    })?;
+    // Keep the protocol failure visible to inventories and purge checks.
+    // Optional filters can still use the actual atime or change evidence.
+    if matches!(
+        plan.timestamps(),
+        ObservationMode::InlineOnly | ObservationMode::BestEffort
+    ) && timestamps.modified.is_none()
+        && (timestamps.accessed.is_some() || timestamps.changed.is_some())
+    {
+        facts.retain_failure(F::Timestamps);
+        facts.set_timestamps(inline(plan.timestamps(), timestamps));
+    }
+    Ok(facts)
 }
 
 /// ACL or xattrs of a listed child when answering takes no call: what
@@ -389,6 +399,16 @@ fn listed_optional<T>(
         }
         ObservationMode::BestEffort | ObservationMode::Required => None,
     }
+}
+
+// SETATTR can only set atime and mtime.
+pub(super) const fn nfs_timestamps_supported(times: &TimestampMetadata) -> bool {
+    times.created.is_none() && !times.has_read_only_fields()
+}
+
+fn unsupported_timestamp_write(mutation: &MetadataMutation) -> bool {
+    matches!(mutation, MetadataMutation::Timestamps(times)
+        if !nfs_timestamps_supported(times))
 }
 
 #[async_trait]
@@ -441,6 +461,9 @@ impl Metadata for NfsMetadataAdapter {
             .with(F::Tags, S::NotApplicable)
             .with(F::OwnershipMode, S::Supported)
             .with(F::Timestamps, S::Supported)
+            // NFS 没有出生时间：ctime 只作为变更证据（`changed`），`created` 永远为空，
+            // 不能继承族级 Supported。
+            .with_timestamp_field(T::Created, S::NotApplicable)
     }
 
     async fn remove_xattr(
@@ -480,16 +503,21 @@ impl Metadata for NfsMetadataAdapter {
         descriptor: &SourceDescriptor,
         plan: ObservationPlan,
     ) -> Option<Result<MetadataObservations, StorageRoleFailure>> {
+        // Match GETATTR: a known owner refusal is final even if other families need I/O.
+        let path = &descriptor.path;
+        let owner = descriptor.inline_ownership;
+        if let Err(failure) = refuse_unmapped(path, plan, owner) {
+            return Some(Err(failure));
+        }
         let symlink = descriptor.kind == EntryKind::Symlink;
         let acl = listed_optional(plan.acl(), symlink, self.protocol.supports_acl())?;
         let xattrs = listed_optional(plan.xattrs(), symlink, self.protocol.supports_xattrs())?;
-        let owner = descriptor.inline_ownership?;
         let timestamps = descriptor.inline_timestamps?;
-        let path = &descriptor.path;
-        Some(
-            refuse_unmapped(path, plan, owner)
-                .and_then(|()| observations(path, plan, Some(owner), timestamps, (acl, xattrs))),
-        )
+        if owner.is_none() && plan.ownership_mode().permits_io() {
+            return None;
+        }
+        // Preserve missing attributes as protocol failures, just like GETATTR.
+        Some(observations(path, plan, owner, timestamps, (acl, xattrs)))
     }
 
     fn copied_metadata_observation_plan(&self) -> Option<ObservationPlan> {
@@ -568,6 +596,14 @@ impl Metadata for NfsMetadataAdapter {
                 (!cancel.is_cancelled()).then(|| unsupported(path)),
             ));
         }
+        if let Some(failed_index) = mutations.iter().position(unsupported_timestamp_write) {
+            return Err(MetadataBatchFailure {
+                failed_index,
+                completed: 0,
+                write_unconfirmed: false,
+                error: (!cancel.is_cancelled()).then(|| unsupported(path)),
+            });
+        }
         let file_handle = self
             .resolve_expected_entry(kind, path, expected, &cancel)
             .await
@@ -622,6 +658,9 @@ impl Metadata for NfsMetadataAdapter {
                 Transience::Transient,
                 "NFS metadata cancelled before starting",
             ));
+        }
+        if unsupported_timestamp_write(&mutation) {
+            return Err(unsupported(path));
         }
         tokio::select! {
             biased;

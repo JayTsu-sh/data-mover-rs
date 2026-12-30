@@ -19,7 +19,7 @@ use super::{
 use crate::model::{
     BackendIdentity, EntryKind, EntryOperationFailure, FailureClass, MAX_HISTORY_RECORDS,
     MetadataFamily, MetadataObservations, MetadataRequirements, ObservationMode, ObservationPlan,
-    ObservationSupport, ObservedEntry, Operation, StoragePath, Transience,
+    ObservationSupport, ObservedEntry, Operation, StoragePath, TimestampFields, Transience,
 };
 use crate::storage::{
     CapabilityUnavailable, DescentHint, Metadata, Namespace, SourceDescriptor, Storage,
@@ -64,6 +64,9 @@ struct Probe {
     /// The clock a resumable traversal reads instead of the system's.
     #[cfg(test)]
     clock: Option<Arc<ManualClock>>,
+    /// Bundle items visited while merging earlier observation failures.
+    #[cfg(test)]
+    diagnostic_visits: Option<Arc<AtomicUsize>>,
     /// A smaller output segment limit so tests can exercise histories with few records.
     #[cfg(test)]
     history_segment: Option<usize>,
@@ -333,13 +336,14 @@ struct Policy {
     /// Families that must settle before a filtered child's decision.
     requirements: MetadataRequirements,
     observation_plan: ObservationPlan,
+    fields: TimestampFields,
     directory_object_metadata: DirectoryObjectMetadata,
 }
 
 impl Policy {
     fn new(
         request: &TraversalRequest,
-        requirements: MetadataRequirements,
+        requirements: (MetadataRequirements, TimestampFields),
         metadata: &dyn Metadata,
     ) -> Self {
         // Known unavailable families cannot justify a call. Keep their completed state in the
@@ -362,13 +366,21 @@ impl Policy {
                 });
         Self {
             filter: request.filter.clone(),
-            requirements,
+            requirements: requirements.0,
+            fields: requirements.1,
             observation_plan,
             directory_object_metadata: request.directory_object_metadata,
         }
     }
 
-    fn observation_plan_for(&self, descriptor: &SourceDescriptor) -> ObservationPlan {
+    fn observation_plan_for(&self, descriptor: &SourceDescriptor) -> observe::ReadPlan {
+        observe::ReadPlan {
+            plan: self.output_plan(descriptor),
+            fields: self.fields,
+        }
+    }
+
+    fn output_plan(&self, descriptor: &SourceDescriptor) -> ObservationPlan {
         if self.directory_object_metadata == DirectoryObjectMetadata::Requested
             || descriptor.kind != EntryKind::File
             || !descriptor.path.names_directory_object()
@@ -392,6 +404,36 @@ impl Policy {
                     plan.with(family, ObservationMode::Omit)
                 }
             })
+    }
+
+    /// A rejected dependency settles the child. Preserve other optional failures
+    /// already visible in the listing without starting any output-only lookup.
+    fn listed_dependencies(
+        &self,
+        role: &dyn Metadata,
+        descriptor: &SourceDescriptor,
+    ) -> ListedDependencies {
+        let plan = self.observation_plan.only(self.requirements);
+        observe::dependency_without_io(
+            role,
+            observe::ReadPlan {
+                plan,
+                fields: self.fields,
+            },
+            descriptor,
+        )
+        .transpose()
+        .map_err(|mut error| {
+            if matches!(error.failure, StorageRoleFailure::Entry(_)) {
+                error.observations.extend(observe::listed_failures(
+                    role,
+                    descriptor,
+                    self.output_plan(descriptor),
+                    plan,
+                ));
+            }
+            error
+        })
     }
 
     fn decide(
@@ -429,7 +471,7 @@ impl Shared {
         namespace: Arc<dyn Namespace>,
         metadata: Arc<dyn Metadata>,
         request: TraversalRequest,
-        requirements: MetadataRequirements,
+        requirements: (MetadataRequirements, TimestampFields),
         resume: Option<Resume>,
         probe: Probe,
     ) -> Self {
@@ -449,28 +491,26 @@ impl Shared {
     }
 }
 
-/// The admission decision for one listed child, when it can be made from the listing alone.
-///
-/// `None` means a filter dependency still needs observation, or that observation failed. The
-/// decision then follows the child's full observation. Made once per child, when its page arrives, so that a
-/// prefetched directory's subdirectories are known before the cursor reaches it.
+/// A failed dependency is final except for confirming a child's disappearance.
+type ListedDependencies = Result<Option<MetadataObservations>, observe::ObservationError>;
+
+/// Only an unresolved dependency waits for the full observation.
+type ListedDecision =
+    Result<Option<(TraversalDecision, MetadataObservations)>, observe::ObservationError>;
+
 fn immediate_decision(
     shared: &Shared,
     parent: &DirectoryWork,
     descriptor: &SourceDescriptor,
-) -> Option<(TraversalDecision, MetadataObservations)> {
-    let requirements = if parent.filter_children {
-        shared.policy.requirements
+) -> ListedDecision {
+    let metadata = if parent.filter_children {
+        shared
+            .policy
+            .listed_dependencies(shared.metadata.as_ref(), descriptor)?
     } else {
-        MetadataRequirements::NONE
+        Some(MetadataObservations::default())
     };
-    let metadata = observe::dependency_without_io(
-        shared.metadata.as_ref(),
-        shared.policy.observation_plan.only(requirements),
-        descriptor,
-    )?
-    .ok()?;
-    Some(decide_listed(shared, parent, descriptor, metadata))
+    Ok(metadata.map(|values| decide_listed(shared, parent, descriptor, values)))
 }
 
 fn decide_listed(

@@ -127,6 +127,7 @@ async fn in_flight_metadata_cancel_preserves_unknown_write_outcome()
         MetadataMutation::Timestamps(TimestampMetadata {
             accessed: None,
             modified: Some(timestamp(1).ok_or("time")?),
+            changed: None,
             created: None,
         }),
         MetadataMutation::Xattrs(vec![
@@ -203,6 +204,7 @@ async fn bound_directory_uses_one_fresh_resolution_and_all_writes_use_its_handle
         MetadataMutation::Timestamps(TimestampMetadata {
             accessed: None,
             modified: Some(timestamp(1).ok_or("time")?),
+            changed: None,
             created: None,
         }),
     ];
@@ -320,6 +322,7 @@ async fn bound_entry_cancellation_reports_unknown_current_write_and_confirmed_pr
                 MetadataMutation::Timestamps(TimestampMetadata {
                     accessed: None,
                     modified: Some(timestamp(1).ok_or("time")?),
+                    changed: None,
                     created: None,
                 }),
                 owner,
@@ -373,6 +376,7 @@ async fn bound_symlink_checks_identity_and_never_reopens_by_name()
     let mutation = MetadataMutation::Timestamps(TimestampMetadata {
         accessed: None,
         modified: Some(timestamp(1).ok_or("time")?),
+        changed: None,
         created: None,
     });
     for mutations in [vec![], vec![mutation.clone()]] {
@@ -407,5 +411,73 @@ async fn bound_symlink_checks_identity_and_never_reopens_by_name()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     assert_eq!(&*writes, &[(Bytes::from_static(b"current-link"), mutation)]);
+    Ok(())
+}
+
+async fn assert_direct_timestamp_refusal(
+    adapter: &NfsMetadataAdapter,
+    protocol: &PendingProtocol,
+    path: &StoragePath,
+    times: MetadataMutation,
+) {
+    let cancel = CancellationToken::new();
+    tokio::select! {
+        result = adapter.apply(path, times, cancel) => {
+            assert!(matches!(result, Err(StorageRoleFailure::Entry(error))
+                if error.class() == FailureClass::Unsupported));
+        },
+        () = protocol.entered.notified() => panic!("unexpected SETATTR"),
+    }
+}
+
+#[tokio::test]
+async fn readonly_times_are_refused_before_direct_or_bound_writes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let protocol = Arc::new(PendingProtocol::default());
+    let backend = BackendIdentity::new(BackendKind::Nfs, "readonly")?;
+    let adapter = NfsMetadataAdapter::new(protocol.clone(), backend.clone());
+    let path = StoragePath::new("directory")?;
+    let expected = SourceIdentity::new(
+        backend,
+        IdentityStrength::StableWithinBackend,
+        b"current-directory",
+    )?;
+    let stamp = timestamp(1).ok_or("timestamp")?;
+    for (changed, created) in [(Some(stamp), None), (None, Some(stamp))] {
+        let times = MetadataMutation::Timestamps(TimestampMetadata {
+            accessed: None,
+            modified: Some(stamp),
+            changed,
+            created,
+        });
+        assert_direct_timestamp_refusal(&adapter, &protocol, &path, times.clone()).await;
+        let Err(failure) = adapter
+            .apply_bound_entry(
+                EntryKind::Directory,
+                &path,
+                expected.identity_key(),
+                vec![MetadataMutation::Mode(0o700), times],
+                CancellationToken::new(),
+            )
+            .await
+        else {
+            panic!("unexpected successful write")
+        };
+        assert_eq!(failure.failed_index, 1);
+        assert_eq!(failure.completed, 0);
+        assert!(!failure.write_unconfirmed);
+        assert!(
+            matches!(failure.error, Some(StorageRoleFailure::Entry(error))
+            if error.class() == FailureClass::Unsupported)
+        );
+    }
+    assert_eq!(protocol.lookups.load(Ordering::SeqCst), 0);
+    assert!(
+        protocol
+            .bound_writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
     Ok(())
 }

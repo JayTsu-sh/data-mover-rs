@@ -153,6 +153,7 @@ pub(super) fn listed_child(directory: &str, name: &str, kind: EntryKind) -> Cifs
             },
             accessed: stamp,
             modified: stamp,
+            changed: stamp,
             created: stamp,
             readonly: Some(false),
             reparse_point: false,

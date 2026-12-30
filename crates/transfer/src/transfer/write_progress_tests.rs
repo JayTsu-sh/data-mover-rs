@@ -78,7 +78,7 @@ async fn local_notifies_before_input_finishes_and_distinguishes_checkpoints() ->
         let events = Events::default();
         let wake = Arc::new(Notify::new());
         let session = ExpertDestinationSession::prepare(
-            ExpertDestinationRequest::new(
+            ExpertDestinationRequest::generated(
                 observed,
                 3,
                 destination,
@@ -134,7 +134,7 @@ async fn s3_single_put_reports_nothing_while_only_buffered() -> TestResult {
     let evidence = evidence(&observed, b"abcdefghijkl");
     let events = Events::default();
     let session = ExpertDestinationSession::prepare(
-        ExpertDestinationRequest::new(
+        ExpertDestinationRequest::generated(
             observed,
             12,
             storage,
@@ -192,7 +192,7 @@ async fn multipart_progress(checkpoint_interval: u64) -> TestResult {
     let evidence = evidence(&observed, &payload);
     let events = Events::default();
     let session = ExpertDestinationSession::prepare(
-        ExpertDestinationRequest::new(
+        ExpertDestinationRequest::generated(
             observed,
             1024 * 1024,
             storage,
@@ -275,7 +275,7 @@ async fn cancellation_wakes_a_pending_expert_input() -> TestResult {
     let destination = test_destination_storage(root.path(), "pending-cancel")?;
     let cancel = CancellationToken::new();
     let session = ExpertDestinationSession::prepare(
-        ExpertDestinationRequest::new(
+        ExpertDestinationRequest::generated(
             observation(&destination, 12)?,
             3,
             destination,

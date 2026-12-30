@@ -369,6 +369,7 @@ fn deleted_descriptor(
         descriptor = descriptor.with_inline_timestamps(TimestampMetadata {
             accessed: None,
             modified: Some(modified),
+            changed: None,
             created: None,
         });
     }

@@ -247,6 +247,7 @@ impl FakeNfs {
             timestamps: Some(TimestampMetadata {
                 accessed: None,
                 modified: None,
+                changed: None,
                 created: None,
             }),
             mode: None,

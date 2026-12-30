@@ -39,6 +39,7 @@ fn sample(kind: EntryKind) -> Result<(ObservedEntry, NfsNamespaceObservation)> {
     let times = TimestampMetadata {
         accessed: time,
         modified: time,
+        changed: time,
         created: time,
     };
     let owner = OwnershipMode {
@@ -86,12 +87,30 @@ fn files_and_links_require_original_change_evidence() -> Result {
     for kind in [EntryKind::File, EntryKind::Symlink] {
         let (entry, mut current) = sample(kind)?;
         assert!(verify_current(&entry, &current).is_ok());
-        current.timestamps.as_mut().ok_or("missing times")?.created =
+        current.timestamps.as_mut().ok_or("missing times")?.changed =
             Some(StorageTimestamp::new(124, TimePrecision::Nanoseconds)?);
         assert!(
             matches!(verify_current(&entry, &current), Err(error) if error.class == FailureClass::Conflict)
         );
         // 即使恢复 mtime、长度未变，变化后的 ctime 仍禁止源删除。
+        let original = *entry
+            .metadata()
+            .timestamps()
+            .value()
+            .ok_or("missing times")?;
+        for (modified, changed) in [(original.modified, None), (None, original.changed)] {
+            let mut facts = entry.metadata().clone();
+            facts.set_timestamps(MetadataObservation::Value {
+                value: TimestampMetadata {
+                    modified,
+                    changed,
+                    ..original
+                },
+                provenance: MetadataProvenance::Inline,
+            });
+            assert!(matches!(validate(&entry.clone().with_metadata(facts)),
+                Err(error) if error.class == FailureClass::Unsupported));
+        }
         let absent = entry.clone().with_metadata(MetadataObservations::default());
         assert!(
             matches!(validate(&absent), Err(error) if error.class == FailureClass::Unsupported)
@@ -132,7 +151,7 @@ fn replacement_size_mode_and_mtime_do_not_get_delete_authority() -> Result {
                 }));
             }
             3 => current.timestamps.as_mut().ok_or("missing times")?.modified = None,
-            _ => current.timestamps.as_mut().ok_or("missing times")?.created = None,
+            _ => current.timestamps.as_mut().ok_or("missing times")?.changed = None,
         }
         assert!(
             matches!(verify_current(&entry, &current), Err(error) if error.class == FailureClass::Conflict)

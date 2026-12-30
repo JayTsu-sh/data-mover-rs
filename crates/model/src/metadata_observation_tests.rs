@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn only_changed_is_an_observation_only_timestamp() -> Result<(), Box<dyn std::error::Error>> {
+    let stamp = StorageTimestamp::new(1_700_000_000_000_000_000, TimePrecision::Nanoseconds)?;
+    let writable = TimestampMetadata {
+        accessed: Some(stamp),
+        modified: Some(stamp),
+        changed: None,
+        created: Some(stamp),
+    };
+    assert!(!writable.has_read_only_fields());
+
+    let readonly = TimestampMetadata {
+        changed: Some(stamp),
+        ..writable
+    };
+    assert!(readonly.has_read_only_fields());
+    Ok(())
+}
+
+#[test]
 fn observation_parts_validate_and_preserve_retained_failures()
 -> Result<(), Box<dyn std::error::Error>> {
     let failure = MetadataObservationFailure {
@@ -213,6 +232,7 @@ fn a_successful_timestamp_fallback_retains_its_failed_attempt_after_snapshot_rou
         value: TimestampMetadata {
             accessed: None,
             modified: Some(StorageTimestamp::new(42, TimePrecision::Nanoseconds)?),
+            changed: None,
             created: None,
         },
         provenance: MetadataProvenance::Inline,
@@ -304,6 +324,7 @@ fn cold_metadata_preserves_all_states_empty_values_provenance_and_fallbacks()
                     value: TimestampMetadata {
                         accessed: None,
                         modified: None,
+                        changed: None,
                         created: None,
                     },
                     provenance: MetadataProvenance::Inline,

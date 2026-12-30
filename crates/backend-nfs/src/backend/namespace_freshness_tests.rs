@@ -86,7 +86,8 @@ impl NfsNamespaceProtocol for Protocol {
             timestamps: Some(TimestampMetadata {
                 accessed: None,
                 modified: Some(time),
-                created: Some(time),
+                changed: Some(time),
+                created: None,
             }),
             mode: Some(0o755),
             uid: None,

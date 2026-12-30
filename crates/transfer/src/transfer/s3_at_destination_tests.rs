@@ -467,7 +467,7 @@ pub(super) async fn expert_run(
     let session = ExpertDestinationSession::prepare(
         ExpertDestinationRequest::new(
             observation,
-            source_half.offer().maximum_chunk_bytes,
+            source_half.offer(),
             storage()?,
             StoragePath::new(final_key)?,
             CancellationToken::new(),

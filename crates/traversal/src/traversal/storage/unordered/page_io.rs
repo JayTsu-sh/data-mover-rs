@@ -19,15 +19,14 @@ use super::super::Shared;
 use super::super::controlled::diagnostics::{PageFacts, record_observation};
 use super::super::controlled::read;
 use super::super::controlled::resources::PageCharge;
-use super::super::observe::{ObservationError, observe};
+use super::super::observe::{ConsumerObservation, ObservationError, Pending, observe};
 use crate::model::ObservedEntry;
-use crate::storage::SourceDescriptor;
 use crate::traversal::TraversalTerminalFailure;
 use crate::traversal::consumer::ConsumerState;
 use crate::traversal::recovery::controlled_connection::LeaseGeneration;
 
 /// One child to observe, by its place in the page.
-pub(super) type Job = (usize, Box<SourceDescriptor>);
+pub(super) type Job = (usize, Box<Pending>);
 
 /// One child's observation, by its place in the page.
 pub(super) type Done = (usize, Result<Box<ObservedEntry>, ObservationError>);
@@ -81,10 +80,9 @@ async fn run(
     let shared = shared.as_ref();
     let (budget, halt) = (&budget, &halt);
     let controlled = controlled.as_ref();
-    let retention = controlled.map(|_| shared.policy.requirements);
     let mut pending: FuturesUnordered<_> = jobs
         .into_iter()
-        .map(|(place, descriptor)| async move {
+        .map(|(place, pending)| async move {
             // A closed budget cannot happen (nothing closes it); treat it like a halt.
             let permit = budget.acquire().await.ok()?;
             if halt.is_cancelled()
@@ -92,34 +90,38 @@ async fn run(
             {
                 return None;
             }
-            let result = match &shared.controlled_recovery {
-                Some(connection) => {
-                    let state = controlled?;
-                    read::observation(
-                        connection,
-                        shared,
-                        *descriptor,
-                        state.generation.as_ref(),
-                        state.facts.child(place, &state.consumer),
-                    )
-                    .await
-                }
-                None => {
-                    observe(
-                        shared.namespace.as_ref(),
-                        shared.metadata.as_ref(),
-                        *descriptor,
-                        shared.policy.observation_plan,
-                        shared.request.latest_metadata_only,
-                        halt,
-                        retention,
-                    )
-                    .await
-                }
+            let result = if let Some(connection) = &shared.controlled_recovery {
+                let state = controlled?;
+                read::observation(
+                    connection,
+                    shared,
+                    *pending,
+                    state.generation.as_ref(),
+                    state.facts.child(place, &state.consumer),
+                )
+                .await
+            } else {
+                let plan = shared.policy.observation_plan_for(&pending.descriptor);
+                observe(
+                    shared.namespace.as_ref(),
+                    shared.metadata.as_ref(),
+                    *pending,
+                    plan,
+                    shared.request.latest_metadata_only,
+                    halt,
+                    controlled.map(|state| ConsumerObservation {
+                        requirements: shared.policy.requirements,
+                        facts: state.facts.child(place, &state.consumer),
+                    }),
+                )
+                .await
             };
             if let Some(controlled) = controlled {
                 if shared.controlled_recovery.is_none() {
-                    record_observation(&controlled.consumer, result.as_ref());
+                    record_observation(
+                        controlled.facts.child(place, &controlled.consumer),
+                        result.as_ref(),
+                    );
                 }
                 if let Err(failure) = controlled.charge.observation(result.as_ref()) {
                     controlled.consumer.record_failure(failure);

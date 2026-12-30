@@ -29,7 +29,13 @@
 | **S3 对象语义**：object tags | S3→S3 自动带，其他组合省略 | `Storage` 根据两端已连接 backend 推导 |
 
 **`CopiedMetadataRequest` 里没有的，就是关不掉的。** 加一个可选功能 = 给这个结构加字段。
-atime / ctime 任何情况下都不拷。
+atime / ctime 任何情况下都不拷；ctime 只作为观察里的 `changed` 变更证据。
+自动拷贝和从扫描结果生成拷贝计划共用 `compile_copied_metadata_plan`。目标可存 mtime 且策略为
+`AllowKnownLoss` 或 `RequireExact` 时，部分时间值缺 mtime 会在规划阶段报永久协议错误。
+若观察已记录时间族失败且仍缺 mtime，所有请求该族的拷贝策略（含 BestEffort）均保留失败原因和重试属性。
+S3 缺 Last-Modified 的全空值仍按无可拷时间处理。通用元数据规划若丢弃了所有可写时间，
+保留损失报告并省去空时间写入。目标时间族为 `NotApplicable` 且源端只有 ctime 或时间全空时，
+三种拷贝策略均报告 `NotApplicable`，无损失也无跳过。
 
 Object tags 是独立的元数据族，不等同于 S3 `x-amz-meta-*` 用户自定义元数据，也不映射为文件系统 xattrs。
 S3→S3 时，源端用本次传输选定的版本读取 `GetObjectTagging`，目的端按兼容配置声明能否存储；其他组合
@@ -179,8 +185,12 @@ set-id 也去掉，尽管 uid 实际留住了；内核还允许 chgrp 到文件*
    （Local 的预校验就是，`completed = 0` 而 `failed_index > 0`），那样前面的族会被静默跳过。
    也不是把被拒的族挪到队尾凑成一批 —— 那会让 ownership 跑到 ACL 后面，重新制造第 1 条要防的
    静默覆盖。
-   `MetadataBatchFailure` 的字段约定（`src/storage/roles.rs`）就是这条的前提。
-   由 `src/metadata/stage_tests.rs` 看守。
+   Local 和 NFS 绑定批次预检同时检查 `created` 和 `changed`，无论两者顺序如何，
+   `failed_index` 都指向首条包含任一非法时间字段的变更，
+   `completed = 0`、`write_unconfirmed = false`。此预检可能早于身份检查，重试仍须核对原绑定。
+   绑定类型不支持时仍按整批失败处理。
+   字段约定见 `crates/storage-core/src/storage/roles.rs`，续发测试见
+   `crates/metadata/src/metadata/stage_tests.rs`。
 
 **应用期失败的规则**（用户，2026-09-23）：**任何一族写失败都意味着该文件拷贝失败**，但一个文件的
 所有族都先应用完，再把失败一次性报出（`MetadataApplicationFailure::failures()`，Display 逐条列出）。

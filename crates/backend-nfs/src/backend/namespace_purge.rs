@@ -79,7 +79,7 @@ pub(in crate::backend) fn validate(entry: &ObservedEntry) -> Result<(), NfsProto
                 .metadata()
                 .timestamps()
                 .value()
-                .is_none_or(|times| times.created.is_none() || times.modified != entry.modified()))
+                .is_none_or(|times| times.changed.is_none() || times.modified != entry.modified()))
     {
         return Err(refused(
             FailureClass::Unsupported,
@@ -98,7 +98,7 @@ pub(in crate::backend) fn verify_current(
     let after = current.timestamps.as_ref();
     let changed_content = entry.kind() != EntryKind::Directory
         && (after.and_then(|times| times.modified) != entry.modified()
-            || before.and_then(|times| times.created) != after.and_then(|times| times.created));
+            || before.and_then(|times| times.changed) != after.and_then(|times| times.changed));
     let changed_owner = entry
         .metadata()
         .ownership_mode()

@@ -359,11 +359,29 @@ impl std::fmt::Debug for MappedOwnership {
     }
 }
 
+/// The times one entry reports. `accessed`, `modified` and `created` are the copyable times a
+/// backend may or may not report per field.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TimestampMetadata {
     pub accessed: Option<StorageTimestamp>,
     pub modified: Option<StorageTimestamp>,
+    /// POSIX change time (`ctime`): when the entry's metadata or contents last changed. This is
+    /// evidence that an observed entry is unchanged, never a birth time and never written by a
+    /// copy; backends without such a time leave it empty.
+    pub changed: Option<StorageTimestamp>,
     pub created: Option<StorageTimestamp>,
+}
+
+impl TimestampMetadata {
+    /// Whether this value carries an observation-only timestamp field.
+    ///
+    /// `changed` is observation-only change evidence (POSIX ctime / SMB `ChangeTime`) and must be
+    /// rejected before any write side effect. Writability of `created` is backend-specific: CIFS
+    /// writes `CreationTime`, while Local and NFS refuse it in their own guards.
+    #[must_use]
+    pub const fn has_read_only_fields(&self) -> bool {
+        self.changed.is_some()
+    }
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -544,6 +562,7 @@ pub(crate) fn encode(metadata: &MetadataObservations, output: &mut Vec<u8>) {
     if let Some(value) = encode_state(&metadata.timestamps, output) {
         encode_time(output, value.accessed);
         encode_time(output, value.modified);
+        encode_time(output, value.changed);
         encode_time(output, value.created);
     }
     failures::encode(metadata, output);
@@ -737,6 +756,7 @@ fn decode_timestamps(cursor: &mut Cursor<'_>) -> Result<TimestampMetadata, Snaps
     Ok(TimestampMetadata {
         accessed: decode_time(cursor)?,
         modified: decode_time(cursor)?,
+        changed: decode_time(cursor)?,
         created: decode_time(cursor)?,
     })
 }

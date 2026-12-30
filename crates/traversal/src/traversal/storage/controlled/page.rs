@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tokio::sync::Semaphore;
 
-use super::super::observe::{Listed, ObservationError};
+use super::super::observe::{Listed, ObservationError, Pending};
 use super::super::output::{ChildItem, tally_child};
 use super::super::stream::{self, Batch, Child, Page, Slot};
 use super::super::unordered::page_io;
@@ -14,7 +14,7 @@ use super::Node;
 use super::diagnostics::PageFacts;
 use super::resources::{self, Held, PageCharge};
 use crate::model::{EntryKind, ObservationPlan, ObservedEntry};
-use crate::storage::{ListingPage, SourceDescriptor};
+use crate::storage::ListingPage;
 use crate::traversal::consumer::ConsumerState;
 use crate::traversal::recovery::controlled_connection::LeaseGeneration;
 use crate::traversal::{ScanFailure, TraversalItem, TraversalTerminalFailure};
@@ -144,28 +144,30 @@ pub(super) async fn prepare(
     for (place, child) in settled.into_iter().enumerate() {
         let before = preparation.items.len();
         preparation.child(child, consumer)?;
-        let mut prior = pending.take(place);
+        let prior = pending.take(place);
         if prior.is_empty() {
             continue;
         }
-        // If a later read succeeded, the final observation no longer carries
-        // the earlier failure. Keep it in the same bundle, before the entry.
+        // Earlier attempts own the first position of every repeated fact.
+        // The final bundle contributes only previously unseen diagnostics.
         if let Some(bundle) = preparation.items.get_mut(before) {
-            prior.retain(|fact| {
-                !bundle.iter().any(|item| {
-                    matches!(item, TraversalItem::ObservationFailure(other) if other.as_ref() == fact)
-                })
-            });
-            if !prior.is_empty() {
-                let mut items: VecDeque<_> = prior
-                    .into_iter()
-                    .map(|fact| TraversalItem::ObservationFailure(Box::new(fact)))
-                    .collect();
-                while let Some(item) = bundle.pop() {
-                    items.push_back(item);
+            let unseen = super::diagnostics::unseen(&prior);
+            let mut rest = VecDeque::new();
+            while let Some(item) = bundle.pop() {
+                #[cfg(test)]
+                if let Some(visits) = &shared.probe.diagnostic_visits {
+                    visits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                *bundle = Bundle::Many(items);
+                match item {
+                    TraversalItem::ObservationFailure(ref failure) if !unseen(failure) => {}
+                    other => rest.push_back(other),
+                }
             }
+            drop(unseen);
+            for fact in prior.into_iter().rev() {
+                rest.push_front(TraversalItem::ObservationFailure(Box::new(fact)));
+            }
+            *bundle = Bundle::Many(rest);
         } else {
             preparation.count(ChildItem::ObservationFailures(prior), None, None);
         }
@@ -329,8 +331,7 @@ impl<'a> Preparation<'a> {
                     .saturating_mul(std::mem::size_of::<Child>()),
             )
             .saturating_add(children.len().saturating_mul(
-                std::mem::size_of::<Settled>()
-                    + std::mem::size_of::<(usize, Box<SourceDescriptor>)>(),
+                std::mem::size_of::<Settled>() + std::mem::size_of::<(usize, Box<Pending>)>(),
             ));
         let items = self.items.iter().map(Bundle::bytes);
         let below = self.prepared.below.iter().map(resources::work_bytes);
@@ -350,7 +351,14 @@ impl<'a> Preparation<'a> {
             Child::Observe {
                 listed: Listed::Unobserved(entry),
                 ..
-            } => resources::descriptor_bytes(entry),
+            } => resources::descriptor_bytes(&entry.descriptor)
+                .saturating_add(std::mem::size_of_val(&entry.rejection))
+                .saturating_add(
+                    entry
+                        .rejection
+                        .as_deref()
+                        .map_or(0, resources::observation_error_bytes),
+                ),
         });
         items
             .chain(below)
@@ -445,7 +453,7 @@ async fn observe(
                 kind,
             } => settled.push(Settled::Observed(result, deferred, kind)),
             Child::Observe {
-                listed: Listed::Unobserved(descriptor),
+                listed: Listed::Unobserved(pending),
                 deferred,
                 kind,
             } => {
@@ -453,7 +461,7 @@ async fn observe(
                     continue;
                 }
                 settled.push(Settled::Pending(deferred, kind));
-                jobs.push((place, descriptor));
+                jobs.push((place, pending));
             }
         }
     }
@@ -518,16 +526,30 @@ async fn admit_page(
                         super::diagnostics::record_role_failure(consumer, error, Vec::new());
                     })
                     .map_err(super::source_failure)?
-                    .map(|metadata| decide_listed(shared, work, &descriptor, metadata))
+                    .map(|data| {
+                        data.map(|metadata| decide_listed(shared, work, &descriptor, metadata))
+                    })
             }
-            _ => immediate_decision(shared, work, &descriptor),
+            _ => {
+                let decision = immediate_decision(shared, work, &descriptor);
+                // The filter has already seen these facts. A queued child may
+                // never acquire an observation permit before cancellation.
+                if let Ok(Some((_, metadata))) = &decision {
+                    child_facts.record(super::super::output::metadata_failures(
+                        &descriptor.path,
+                        descriptor.version(),
+                        metadata,
+                    ));
+                }
+                decision
+            }
         };
         stream::prepare_child(
             shared, work, descriptor, hint, generation, decision, &mut page,
         );
         match page.batch.children.get(index) {
             Some(Child::Filtered(failures)) => child_facts.record(failures.clone()),
-            Some(child) => register_child(consumer, child),
+            Some(child) => register_child(child_facts, child),
             None => {
                 let prior = pending.take(index);
                 if !prior.is_empty() {
@@ -539,12 +561,18 @@ async fn admit_page(
     Ok(page)
 }
 
-fn register_child(consumer: &ConsumerState, child: &Child) {
-    if let Child::Observe {
-        listed: Listed::Observed(result),
-        ..
-    } = child
-    {
-        super::diagnostics::record_observation(consumer, result.as_ref().map(Box::as_ref));
+fn register_child(facts: super::diagnostics::ChildFacts<'_>, child: &Child) {
+    let Child::Observe { listed, .. } = child else {
+        return;
+    };
+    match listed {
+        Listed::Observed(result) => {
+            super::diagnostics::record_observation(facts, result.as_ref().map(Box::as_ref));
+        }
+        Listed::Unobserved(pending) => {
+            if let Some(error) = &pending.rejection {
+                facts.record(error.observations.clone());
+            }
+        }
     }
 }

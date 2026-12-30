@@ -66,6 +66,7 @@ async fn mutation(storage: &Storage, path: &StoragePath, family: &str) -> Result
                 1_700_000_001_123_456_789,
                 TimePrecision::Nanoseconds,
             )?),
+            changed: None,
             created: None,
         }),
         "acl" => {

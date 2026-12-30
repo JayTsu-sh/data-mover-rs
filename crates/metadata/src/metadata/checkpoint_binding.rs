@@ -195,6 +195,7 @@ mod tests {
                 TimestampMetadata {
                     accessed: None,
                     modified: Some(StorageTimestamp::new(0, precision)?),
+                    changed: None,
                     created: None,
                 },
             )))

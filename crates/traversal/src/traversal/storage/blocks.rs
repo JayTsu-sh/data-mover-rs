@@ -299,12 +299,12 @@ pub(super) fn admit(
             state,
             (sequence, result, deferred, kind),
         ),
-        Listed::Unobserved(descriptor) => observations.start(
+        Listed::Unobserved(pending) => observations.start(
             runtime.shared,
             feed,
             Job {
                 sequence,
-                descriptor,
+                pending,
                 deferred,
             },
         ),

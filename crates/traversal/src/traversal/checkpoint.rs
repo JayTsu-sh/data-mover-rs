@@ -42,7 +42,9 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::{Checkpoint, DirectoryObjectMetadata, TraversalOrder, TraversalRequest, within};
-use crate::model::{BackendIdentity, ObservationMode, StoragePath};
+use crate::model::{
+    BackendIdentity, ObservationMode, StoragePath, TimestampField, TimestampFields,
+};
 
 /// Whether a traversal emits checkpoints (P7 §9.1). Off by default.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -208,11 +210,28 @@ pub(crate) fn fingerprint(
         Some(key) => {
             field(&[1]);
             field(key);
-            let requirements = request
-                .filter
-                .as_ref()
-                .map(|filter| filter.required_metadata())
-                .unwrap_or_default();
+            let (requirements, fields) = super::configuration::filter_dependencies(request);
+            // Keep the existing fingerprint when no time field affects selection. The
+            // four-byte field mask is distinct from every two-byte family/mode record.
+            if fields != TimestampFields::NONE {
+                // Optional observations can now retain atime and ctime alongside
+                // a missing-mtime failure. Version only affected dependencies.
+                let partial = matches!(
+                    request.observation_plan.timestamps(),
+                    ObservationMode::InlineOnly | ObservationMode::BestEffort
+                );
+                field(&TimestampField::ALL.map(|time| {
+                    if !fields.contains(time) {
+                        0
+                    } else if partial
+                        && matches!(time, TimestampField::Accessed | TimestampField::Changed)
+                    {
+                        2
+                    } else {
+                        1
+                    }
+                }));
+            }
             for family in requirements.iter() {
                 let mode = match request.observation_plan.mode(family) {
                     ObservationMode::Omit => 0,

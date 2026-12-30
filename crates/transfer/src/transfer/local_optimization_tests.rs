@@ -745,6 +745,7 @@ fn ownership_then_refused_xattr_plan(
                 REFUSAL_PLAN_MTIME_NANOS,
                 crate::model::TimePrecision::Nanoseconds,
             )?),
+            changed: None,
             created: None,
         }),
     )?;

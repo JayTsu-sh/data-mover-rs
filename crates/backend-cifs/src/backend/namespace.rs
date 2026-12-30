@@ -5,14 +5,13 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 
 use super::listing::{produce, read_whole};
-use super::metadata::{CifsInlineMetadata, timestamp};
+use super::metadata::{CifsInlineMetadata, inline_timestamps};
 use super::source::{
     CifsSourceFacts, classify, classify_namespace, descriptor_from_facts, entry_failure,
     is_directory_not_empty, is_not_found, smb_attributes_to_mode,
 };
 use crate::model::{
     BackendIdentity, EntryKind, FailureClass, Operation, StoragePath, SymlinkTarget,
-    TimestampMetadata,
 };
 use crate::storage::artifacts::is_artifact_path;
 use crate::storage::listing::child_path;
@@ -122,11 +121,7 @@ impl CifsNamespace {
     ) -> Result<SourceDescriptor, StorageRoleFailure> {
         let descriptor =
             descriptor_from_facts(&self.identity, child, &inline.facts, Operation::Traverse)?
-                .with_inline_timestamps(TimestampMetadata {
-                    accessed: timestamp(inline.accessed),
-                    modified: timestamp(inline.modified),
-                    created: timestamp(inline.created),
-                });
+                .with_inline_timestamps(inline_timestamps(inline));
         Ok(match inline.readonly {
             Some(readonly) => descriptor.with_inline_mode(smb_attributes_to_mode(
                 inline.facts.kind == EntryKind::Directory,

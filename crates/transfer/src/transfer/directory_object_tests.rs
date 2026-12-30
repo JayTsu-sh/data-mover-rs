@@ -196,7 +196,7 @@ async fn expert_destination_refuses_a_directory_object_on_a_filesystem() -> Test
         .ok_or("d/ is listed")?;
     let root = tempfile::tempdir()?;
     let local = test_destination_storage(root.path(), "expert-directory-object")?;
-    let prepared = ExpertDestinationSession::prepare(ExpertDestinationRequest::new(
+    let prepared = ExpertDestinationSession::prepare(ExpertDestinationRequest::generated(
         observation,
         1024,
         local,
@@ -685,7 +685,7 @@ async fn a_directory_object_one_request_cannot_carry_is_refused_at_preflight() -
         directory_object_action(&observation, &bucket(&protocol)?),
         DirectoryObjectAction::Skip(DIRECTORY_OBJECT_TOO_LARGE_REASON)
     );
-    let prepared = ExpertDestinationSession::prepare(ExpertDestinationRequest::new(
+    let prepared = ExpertDestinationSession::prepare(ExpertDestinationRequest::generated(
         observation,
         1024,
         bucket(&protocol)?,

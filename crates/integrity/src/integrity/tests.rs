@@ -461,6 +461,7 @@ impl crate::storage::ReadSource for TimelessBackend {
             Some(modified) => descriptor.with_inline_timestamps(crate::model::TimestampMetadata {
                 accessed: None,
                 modified: Some(modified),
+                changed: None,
                 created: None,
             }),
             None => descriptor,

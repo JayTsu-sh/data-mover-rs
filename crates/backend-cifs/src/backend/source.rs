@@ -9,6 +9,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use smb_domain::Error as SmbError;
 use smb_domain::error::NetworkFailure as SmbNetworkFailure;
 
+use super::metadata::{CifsInlineMetadata, inline_timestamps};
 use crate::model::{
     BackendIdentity, BackendSessionFailure, EntryKind, EntryOperationFailure, FailureClass,
     IdentityStrength, Operation, SourceIdentity, StoragePath, Transience,
@@ -43,7 +44,7 @@ pub(super) trait CifsReadCursor: Send + Sync {
 
 #[async_trait]
 pub(super) trait CifsSourceProtocol: Send + Sync {
-    async fn describe(&self, path: &StoragePath) -> smb_domain::Result<CifsSourceFacts>;
+    async fn describe(&self, path: &StoragePath) -> smb_domain::Result<CifsInlineMetadata>;
     async fn open(
         &self,
         path: &StoragePath,
@@ -83,14 +84,19 @@ impl CifsReadSource {
     }
 
     async fn descriptor(&self, path: &StoragePath) -> Result<SourceDescriptor, StorageRoleFailure> {
-        let facts = self
+        let inline = self
             .protocol
             .describe(path)
             .await
             .map_err(|error| classify(path, Operation::Observe, &error))?;
         self.maximum_read_chunk
-            .store(facts.maximum_read_chunk.max(1), Ordering::Relaxed);
-        descriptor_from_facts(&self.identity, path, &facts, Operation::Observe)
+            .store(inline.facts.maximum_read_chunk.max(1), Ordering::Relaxed);
+        // File IDs survive edits. Compare the timestamps from this same CREATE with
+        // the subsequent bound observation before adopting any saved prefix.
+        Ok(
+            descriptor_from_facts(&self.identity, path, &inline.facts, Operation::Observe)?
+                .with_inline_timestamps(inline_timestamps(&inline)),
+        )
     }
 
     async fn open_state(&self, mut request: ReadRequest) -> Result<ReadState, StorageRoleFailure> {

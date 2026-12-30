@@ -170,7 +170,7 @@ async fn expert_nonresumable_metadata_barrier_obeys_explicit_durability()
             test_destination_storage_with_role(target_root.path(), "required-expert")?;
         role.fail_metadata_sync();
         let prepared = ExpertDestinationSession::prepare(
-            ExpertDestinationRequest::new(
+            ExpertDestinationRequest::generated(
                 observation,
                 1024,
                 target,

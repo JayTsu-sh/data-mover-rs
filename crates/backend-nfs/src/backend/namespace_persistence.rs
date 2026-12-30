@@ -65,7 +65,7 @@ impl NfsNamespaceAdapter {
             || (expected.kind == EntryKind::File && expected.size.is_none())
             || expected
                 .inline_timestamps()
-                .is_none_or(|times| times.modified.is_none() || times.created.is_none())
+                .is_none_or(|times| times.modified.is_none() || times.changed.is_none())
         {
             return Err(rejected(
                 &expected.path,
@@ -106,8 +106,8 @@ impl NfsNamespaceAdapter {
         if actual.kind != expected.kind
             || actual.size != expected.size
             || actual.source_identity != expected.source_identity
-            || times.map(|times| (times.modified, times.created))
-                != current.map(|times| (times.modified, times.created))
+            || times.map(|times| (times.modified, times.changed))
+                != current.map(|times| (times.modified, times.changed))
             || actual.inline_mode() != expected.inline_mode()
             || actual.inline_ownership != expected.inline_ownership
             || actual.permissions != expected.permissions

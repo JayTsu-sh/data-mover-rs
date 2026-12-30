@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::model::{
     BackendSessionFailure, EntryKind, EntryOperationFailure, MetadataObservations,
-    MetadataRequirements, ObservationPlan, StoragePath, StorageTimestamp,
+    MetadataRequirements, ObservationPlan, StoragePath, StorageTimestamp, TimestampFields,
 };
 
 mod channel;
@@ -166,6 +166,16 @@ pub trait TraversalFilter: fmt::Debug + Send + Sync {
     /// Decisions wait until dependencies have settled, including unsupported, failed and
     /// not-applicable results; a settled dependency does not guarantee a value is present.
     fn required_metadata(&self) -> MetadataRequirements;
+
+    /// Individual timestamp fields read by [`Self::decide`]. A traversal checks these against
+    /// the backend's [`crate::model::MetadataCapabilities`] before listing and refuses the
+    /// traversal when a field is not `Supported`. Any field implies a dependency on the
+    /// timestamps family and participates in the resume fingerprint. The default is [`TimestampFields::NONE`] for
+    /// filters that never read timestamp fields; wrappers that compose another filter must
+    /// forward its dependencies explicitly so no traversal path can bypass the check.
+    fn required_timestamp_fields(&self) -> TimestampFields {
+        TimestampFields::NONE
+    }
 
     /// Decides one candidate. May be called in any order, concurrently from several tasks (each
     /// listing decides its own children as it arrives), before the entry is admitted, and for

@@ -171,6 +171,7 @@ async fn competing_checkpoint_owner_stops_the_entire_metadata_batch() -> TestRes
         MetadataMutation::Timestamps(TimestampMetadata {
             accessed: None,
             modified: None,
+            changed: None,
             created: None,
         }),
     ];

@@ -24,6 +24,7 @@ use tokio::sync::{OnceCell, mpsc};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+use super::controlled::diagnostics::ChildFacts;
 use super::{Deferred, Shared, entry_failure, throttling_scoped_to};
 use crate::model::{
     EntryKind, EntryOperationFailure, FailureClass, MAX_MODEL_FIELD_BYTES, MetadataObservation,
@@ -35,7 +36,7 @@ use crate::storage::{Metadata, Namespace, SourceDescriptor, StorageRoleFailure};
 use crate::traversal::{ObservationFailure, TraversalTerminalFailure};
 
 /// Facts obtained before a later operation failed, carried only on the internal result path.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct ObservationError {
     pub(super) failure: StorageRoleFailure,
     pub(super) observations: Vec<ObservationFailure>,
@@ -52,10 +53,33 @@ impl From<StorageRoleFailure> for ObservationError {
 
 mod marker;
 mod metadata;
-pub(super) use metadata::{dependency_without_io, without_io as metadata_without_io};
+pub(super) use metadata::{
+    dependency_without_io, listed_failures, without_io as metadata_without_io,
+};
+
+/// The role receives family modes. Only the current entry needs the filter's fields.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ReadPlan {
+    pub(super) plan: ObservationPlan,
+    pub(super) fields: crate::model::TimestampFields,
+}
+
+impl ReadPlan {
+    fn for_version(self, record: &VersionRecord) -> Self {
+        if record.is_latest() {
+            self
+        } else {
+            Self {
+                plan: self.plan,
+                ..Self::default()
+            }
+        }
+    }
+}
 
 /// Only modes authorizing additional calls require a version to be observed.
-fn record_needs_role(plan: ObservationPlan, record: &VersionRecord) -> bool {
+fn record_needs_role(read: ReadPlan, record: &VersionRecord) -> bool {
+    let plan = read.plan;
     !record.is_delete_marker()
         && ([
             plan.acl(),
@@ -65,7 +89,13 @@ fn record_needs_role(plan: ObservationPlan, record: &VersionRecord) -> bool {
         ]
         .into_iter()
         .any(ObservationMode::permits_io)
-            || (plan.timestamps().permits_io() && record.modified().is_none()))
+            || (plan.timestamps().permits_io()
+                && (record.modified().is_none()
+                    || read
+                        .for_version(record)
+                        .fields
+                        .iter()
+                        .any(|field| field != crate::model::TimestampField::Modified))))
 }
 
 /// What a record whose observation failed carries: the failure, in every family the plan asked
@@ -105,10 +135,12 @@ async fn observe_history(
     metadata_role: &dyn Metadata,
     mut descriptor: SourceDescriptor,
     mut history: Box<ObjectHistory>,
-    plan: ObservationPlan,
+    read: ReadPlan,
     latest_only: bool,
     cancel: &CancellationToken,
+    consumer: Option<ConsumerObservation<'_>>,
 ) -> Result<ObservedEntry, ObservationError> {
+    let plan = read.plan;
     let history_path =
         ObjectHistory::source_path(&descriptor.path, descriptor.kind).map_err(|_| {
             StorageRoleFailure::Entry(super::entry_failure(
@@ -119,12 +151,13 @@ async fn observe_history(
     let path = &history_path;
     let capabilities = metadata_role.observation_capabilities();
     let mut observations = Vec::new();
+    let register = consumer.map(|state| state.facts.history());
     for record in history.records_mut() {
         if record.is_delete_marker() || (latest_only && !record.is_latest()) {
             continue;
         }
         let inline = metadata::record_inline(record.modified(), plan, capabilities);
-        let requested = metadata::io_plan(plan, &inline, capabilities);
+        let requested = metadata::io_plan(read.for_version(record), &inline, capabilities);
         if !requested.permits_io() {
             record.set_metadata(inline);
             continue;
@@ -149,6 +182,7 @@ async fn observe_history(
                     metadata::merge(inline.clone(), observed.observations, requested),
                 )
             });
+        let listed = inline.timestamps().value().copied();
         let mut metadata = match observed {
             Ok(observed) => observed,
             Err(StorageRoleFailure::Entry(failure)) => metadata::merge(
@@ -165,8 +199,14 @@ async fn observe_history(
                 });
             }
         };
-        preserve_record_timestamp(&mut metadata, record, plan);
-        observations.extend(super::output::metadata_failures(path, &version, &metadata));
+        preserve_listed_time(&mut metadata, listed, plan);
+        let failures = super::output::metadata_failures(path, &version, &metadata);
+        if let Some(register) = &register {
+            // The page owns these facts even if the next read never returns.
+            register(failures);
+        } else {
+            observations.extend(failures);
+        }
         record.set_metadata(metadata);
     }
     let mut metadata = match history.current().and_then(VersionRecord::metadata) {
@@ -181,18 +221,7 @@ async fn observe_history(
             }
         },
     };
-    // The current version's time could not be observed: the key keeps the one its listing gave,
-    // as a key without a history would (its entry never goes without a time the listing had).
-    if metadata.timestamps().value().is_none()
-        && plan.timestamps() != ObservationMode::Omit
-        && let Some(value) = descriptor.inline_timestamps
-    {
-        metadata.retain_failure(crate::model::MetadataFamily::Timestamps);
-        metadata.set_timestamps(MetadataObservation::Value {
-            value,
-            provenance: MetadataProvenance::Inline,
-        });
-    }
+    preserve_listed_time(&mut metadata, descriptor.inline_timestamps, plan);
     descriptor.listing.history = Some(history);
     assemble(descriptor, metadata, None).map_err(|mut error| {
         for failure in error.observations {
@@ -205,22 +234,20 @@ async fn observe_history(
     })
 }
 
-fn preserve_record_timestamp(
+/// Keep listed times alongside a failed history observation, including the
+/// current key's fallback when no current record supplied a timestamp.
+fn preserve_listed_time(
     metadata: &mut MetadataObservations,
-    record: &VersionRecord,
+    listed: Option<TimestampMetadata>,
     plan: ObservationPlan,
 ) {
     if plan.timestamps() != ObservationMode::Omit
         && metadata.timestamps().value().is_none()
-        && let Some(modified) = record.modified()
+        && let Some(value) = listed
     {
         metadata.retain_failure(crate::model::MetadataFamily::Timestamps);
         metadata.set_timestamps(MetadataObservation::Value {
-            value: TimestampMetadata {
-                accessed: None,
-                modified: Some(modified),
-                created: None,
-            },
+            value,
             provenance: MetadataProvenance::Inline,
         });
     }
@@ -307,64 +334,15 @@ fn assemble_entry(
     }
 }
 
-/// What the listing's task made of one child.
-pub(super) enum Listed {
-    /// Observed already: nothing about it needed backend I/O.
-    Observed(Result<Box<ObservedEntry>, ObservationError>),
-    /// Needs backend I/O (a symlink's target, metadata the listing did not carry), which starts
-    /// once the child is admitted.
-    Unobserved(Box<SourceDescriptor>),
-}
+mod listed;
+pub(super) use listed::{Listed, Pending, observe_listed};
 
-impl Listed {
-    /// Bytes of the path the child is known by, for the residency probe.
-    #[cfg(test)]
-    pub(super) fn path_len(&self) -> usize {
-        match self {
-            Self::Observed(Ok(entry)) => entry.path().as_str().len(),
-            Self::Observed(Err(error)) => match &error.failure {
-                StorageRoleFailure::Entry(failure) => failure.path().as_str().len(),
-                StorageRoleFailure::Session(_) => 0,
-            },
-            Self::Unobserved(descriptor) => descriptor.path.as_str().len(),
-        }
-    }
-}
-
-/// Observes `descriptor` without I/O, inside the listing's task, when nothing about it needs
-/// any.
-pub(super) fn observe_listed(
-    metadata_role: &dyn Metadata,
-    mut descriptor: SourceDescriptor,
-    plan: ObservationPlan,
-) -> Listed {
-    if let Some(marker) = descriptor.listing.directory_marker.take() {
-        return marker::listed(metadata_role, descriptor, *marker, plan);
-    }
-    if descriptor.kind == EntryKind::Symlink {
-        return Listed::Unobserved(Box::new(descriptor));
-    }
-    match metadata_without_io(metadata_role, plan, &descriptor) {
-        Some(Ok(metadata)) => {
-            if plan != ObservationPlan::default()
-                && let Some(history) = descriptor.listing.history.as_deref_mut()
-            {
-                let capabilities = metadata_role.observation_capabilities();
-                for record in history.records_mut() {
-                    if !record.is_delete_marker() {
-                        record.set_metadata(metadata::record_inline(
-                            record.modified(),
-                            plan,
-                            capabilities,
-                        ));
-                    }
-                }
-            }
-            Listed::Observed(assemble(descriptor, metadata, None).map(Box::new))
-        }
-        Some(Err(failure)) => Listed::Observed(Err(failure.into())),
-        None => Listed::Unobserved(Box::new(descriptor)),
-    }
+/// The consumer owns diagnostics from the moment they are observed, even
+/// when the surrounding read is cancelled or retried without a result.
+#[derive(Clone, Copy)]
+pub(super) struct ConsumerObservation<'a> {
+    pub(super) requirements: MetadataRequirements,
+    pub(super) facts: ChildFacts<'a>,
 }
 
 /// Observes `descriptor`, asking the backend for whatever the listing did not carry. `cancel` is
@@ -372,47 +350,51 @@ pub(super) fn observe_listed(
 pub(super) async fn observe(
     namespace: &dyn Namespace,
     metadata_role: &dyn Metadata,
-    mut descriptor: SourceDescriptor,
-    plan: ObservationPlan,
+    pending: Pending,
+    read: ReadPlan,
     latest_only: bool,
     cancel: &CancellationToken,
-    consumer: Option<MetadataRequirements>,
+    consumer: Option<ConsumerObservation<'_>>,
 ) -> Result<ObservedEntry, ObservationError> {
+    let Pending {
+        mut descriptor,
+        rejection,
+    } = pending;
+    if let Some(mut error) = rejection {
+        error.failure = confirm_vanished(namespace, &descriptor.path, error.failure).await;
+        return Err(*error);
+    }
     if let Some(marker) = descriptor.listing.directory_marker.take() {
-        return marker::observe(namespace, metadata_role, descriptor, *marker, plan).await;
+        return marker::observe(namespace, metadata_role, descriptor, *marker, read).await;
     }
     if let Some(history) = descriptor.listing.history.take() {
         return observe_history(
             metadata_role,
             descriptor,
             history,
-            plan,
+            read,
             latest_only,
             cancel,
+            consumer,
         )
         .await;
     }
-    observe_entry(namespace, metadata_role, descriptor, plan, consumer, None).await
-}
-
-pub(super) struct LinkSnapshot<'a> {
-    pub(super) metadata: OnceCell<MetadataObservations>,
-    pub(super) register: &'a (dyn Fn(Vec<ObservationFailure>) + Sync),
+    observe_entry(namespace, metadata_role, descriptor, read, consumer, None).await
 }
 
 pub(super) async fn observe_entry(
     namespace: &dyn Namespace,
     metadata_role: &dyn Metadata,
     descriptor: SourceDescriptor,
-    plan: ObservationPlan,
-    consumer: Option<MetadataRequirements>,
-    cached: Option<&LinkSnapshot<'_>>,
+    read: ReadPlan,
+    consumer: Option<ConsumerObservation<'_>>,
+    cached: Option<&OnceCell<MetadataObservations>>,
 ) -> Result<ObservedEntry, ObservationError> {
     match observe_io(
         namespace,
         metadata_role,
         &descriptor,
-        plan,
+        read,
         consumer,
         cached,
     )
@@ -420,6 +402,9 @@ pub(super) async fn observe_entry(
     {
         Ok((metadata, target)) => assemble(descriptor, metadata, target),
         Err(mut error) => {
+            if let Some(state) = consumer {
+                state.facts.record(error.observations.clone());
+            }
             error.failure = confirm_vanished(namespace, &descriptor.path, error.failure).await;
             Err(error)
         }
@@ -431,28 +416,27 @@ async fn observe_io(
     namespace: &dyn Namespace,
     metadata_role: &dyn Metadata,
     descriptor: &SourceDescriptor,
-    plan: ObservationPlan,
-    consumer: Option<MetadataRequirements>,
-    cached: Option<&LinkSnapshot<'_>>,
+    read: ReadPlan,
+    consumer: Option<ConsumerObservation<'_>>,
+    cached: Option<&OnceCell<MetadataObservations>>,
 ) -> Result<(MetadataObservations, Option<SymlinkTarget>), ObservationError> {
-    let read = || observe_metadata(metadata_role, descriptor, plan, consumer);
+    let load = || async {
+        let values = observe_metadata(metadata_role, descriptor, read, consumer).await?;
+        if descriptor.kind == EntryKind::Symlink
+            && let Some(state) = consumer
+        {
+            // Cancellation can seal the ledger while read_link is still pending.
+            state.facts.record(super::output::metadata_failures(
+                &descriptor.path,
+                descriptor.version(),
+                &values,
+            ));
+        }
+        Ok::<_, ObservationError>(values)
+    };
     let metadata = match cached {
-        Some(snapshot) => snapshot
-            .metadata
-            .get_or_try_init(|| async {
-                let values = read().await?;
-                // Commit these facts once, before read_link or reconnect can suspend.
-                let failures = super::output::metadata_failures(
-                    &descriptor.path,
-                    descriptor.version(),
-                    &values,
-                );
-                (snapshot.register)(failures);
-                Ok::<_, ObservationError>(values)
-            })
-            .await?
-            .clone(),
-        None => read().await?,
+        Some(snapshot) => snapshot.get_or_try_init(load).await?.clone(),
+        None => load().await?,
     };
     let scoped = |failure| throttling_scoped_to(&descriptor.path, Operation::Observe, failure);
     let target = if descriptor.kind == EntryKind::Symlink {
@@ -533,7 +517,7 @@ fn not_vanished(path: &StoragePath, diagnostic: String) -> EntryOperationFailure
 /// One admitted child whose observation needs backend I/O.
 pub(super) struct Job {
     pub(super) sequence: u64,
-    pub(super) descriptor: Box<SourceDescriptor>,
+    pub(super) pending: Box<Pending>,
     pub(super) deferred: Option<Deferred>,
 }
 
@@ -671,12 +655,12 @@ async fn observe_block(
                 // The traversal is ending and discards every result: a child not started yet
                 // holds no handle, so it is simply not started.
                 Some(_) if shared.request.cancel.is_cancelled() => {}
-                Some(Job { sequence, descriptor, deferred }) => {
-                    let plan = shared.policy.observation_plan_for(&descriptor);
+                Some(Job { sequence, pending, deferred }) => {
+                    let plan = shared.policy.observation_plan_for(&pending.descriptor);
                     inflight.push(async move {
-                    let kind = descriptor.kind;
-                    let result = observe(namespace, metadata, *descriptor, plan, latest_only, cancel, None).await;
-                    (sequence, result.map(Box::new), deferred, kind)
+                        let kind = pending.descriptor.kind;
+                        let result = observe(namespace, metadata, *pending, plan, latest_only, cancel, None).await;
+                        (sequence, result.map(Box::new), deferred, kind)
                     });
                 },
                 None => open = false,
@@ -698,30 +682,37 @@ mod fact_ownership_tests;
 async fn observe_metadata(
     metadata_role: &dyn Metadata,
     descriptor: &SourceDescriptor,
-    plan: ObservationPlan,
-    consumer: Option<MetadataRequirements>,
+    read: ReadPlan,
+    consumer: Option<ConsumerObservation<'_>>,
 ) -> Result<MetadataObservations, ObservationError> {
     // A throttled request is this child's failure, never the traversal's end (P7 §8).
     let scoped = |failure| throttling_scoped_to(&descriptor.path, Operation::Observe, failure);
-    let metadata = if let Some(metadata) = metadata_without_io(metadata_role, plan, descriptor) {
+    let plan = read.plan;
+    let metadata = if let Some(metadata) = metadata_without_io(metadata_role, read, descriptor) {
         metadata?
     } else {
         let inline = metadata::inline(metadata_role, descriptor, plan)?;
-        let requested = metadata::io_plan(plan, &inline, metadata_role.observation_capabilities());
+        let requested = metadata::io_plan(read, &inline, metadata_role.observation_capabilities());
+        // The next await can fail, be cancelled, or lose its result when
+        // recovery replaces the lease. Record settled inline facts first.
+        if let Some(state) = consumer {
+            state
+                .facts
+                .record(metadata::optional_failures(descriptor, plan, &inline));
+        }
         let observed = match metadata_role
             .observe(&descriptor.path, requested)
             .await
             .map_err(scoped)
         {
-            Ok(observed) => observed,
             Err(StorageRoleFailure::Entry(failure))
                 if failure.class() == FailureClass::PermissionDenied
-                    && consumer.is_some_and(|dependencies| {
+                    && consumer.is_some_and(|state| {
                         requested.permits_io()
                             && crate::model::MetadataFamily::ALL.into_iter().all(|family| {
                                 requested.mode(family) == ObservationMode::Omit
                                     || (requested.mode(family) == ObservationMode::BestEffort
-                                        && !dependencies.contains(family))
+                                        && !state.requirements.contains(family))
                             })
                     }) =>
             {
@@ -734,10 +725,12 @@ async fn observe_metadata(
                     &descriptor.path,
                     failure.class(),
                     failure.transience(),
-                )?
+                )
             }
-            Err(failure) => return Err(failure.into()),
+            result => result,
         };
+        let observed =
+            observed.map_err(|failure| metadata::rejection(descriptor, plan, &inline, failure))?;
         metadata::validate(
             descriptor,
             plan,

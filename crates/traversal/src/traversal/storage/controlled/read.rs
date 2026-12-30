@@ -6,14 +6,12 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use super::super::observe::{
-    LinkSnapshot, ObservationError, dependency_without_io, observe, observe_entry,
+    ConsumerObservation, ObservationError, Pending, observe, observe_entry,
 };
 use super::super::output::metadata_failures;
-use super::super::{Shared, StorageTraversalSource, entry_failure};
+use super::super::{ListedDependencies, Shared, StorageTraversalSource, entry_failure};
 use super::diagnostics::ChildFacts;
-use crate::model::{
-    EntryKind, FailureClass, IdentityStrength, MetadataObservations, ObservedEntry, StoragePath,
-};
+use crate::model::{EntryKind, FailureClass, IdentityStrength, ObservedEntry, StoragePath};
 use crate::storage::{Namespace, SourceDescriptor, StorageRoleFailure};
 use crate::traversal::ScanFailureSignal;
 use crate::traversal::recovery::controlled_connection::{Connection, LeaseGeneration, Retry};
@@ -37,36 +35,38 @@ pub(super) async fn root_stat(
 pub(in crate::traversal::storage) async fn observation(
     connection: &Connection,
     shared: &Shared,
-    descriptor: SourceDescriptor,
+    pending: Pending,
     origin: Option<&LeaseGeneration>,
     facts: ChildFacts<'_>,
 ) -> Result<ObservedEntry, ObservationError> {
+    let descriptor = &pending.descriptor;
     let consumer = facts.consumer;
     let cancel = &consumer.stopped;
+    let state = ConsumerObservation {
+        requirements: shared.policy.requirements,
+        facts,
+    };
     // Link data and metadata are separate reads. A failed read_link must not
     // overwrite an already observed ACL or ask the metadata role a second time.
-    let snapshot = LinkSnapshot {
-        metadata: OnceCell::new(),
-        register: &|failures| facts.record(failures),
-    };
+    let snapshot = OnceCell::new();
     let mut result = run(
         connection,
         &descriptor.path,
-        Some((&descriptor, origin, facts)),
+        Some((descriptor, origin, facts)),
         cancel,
         |error: &ObservationError| &error.failure,
         |source| {
             let metadata = &snapshot;
-            let plan = shared.policy.observation_plan_for(&descriptor);
-            let descriptor = descriptor.clone();
+            let plan = shared.policy.observation_plan_for(descriptor);
+            let pending = pending.clone();
             async move {
-                if descriptor.kind == EntryKind::Symlink {
+                if pending.descriptor.kind == EntryKind::Symlink && pending.rejection.is_none() {
                     return observe_entry(
                         source.namespace.as_ref(),
                         source.metadata.as_ref(),
-                        descriptor,
+                        pending.descriptor,
                         plan,
-                        Some(shared.policy.requirements),
+                        Some(state),
                         Some(metadata),
                     )
                     .await;
@@ -74,11 +74,11 @@ pub(in crate::traversal::storage) async fn observation(
                 observe(
                     source.namespace.as_ref(),
                     source.metadata.as_ref(),
-                    descriptor,
+                    pending,
                     plan,
                     shared.request.latest_metadata_only,
                     cancel,
-                    Some(shared.policy.requirements),
+                    Some(state),
                 )
                 .await
                 .inspect(|entry| {
@@ -91,7 +91,7 @@ pub(in crate::traversal::storage) async fn observation(
     )
     .await
     .map(|(entry, _)| entry);
-    if let (Err(error), Some(snapshot)) = (&mut result, snapshot.metadata.get())
+    if let (Err(error), Some(snapshot)) = (&mut result, snapshot.get())
         && error.observations.is_empty()
     {
         error.observations = metadata_failures(&descriptor.path, descriptor.version(), snapshot);
@@ -105,8 +105,7 @@ pub(in crate::traversal::storage) async fn observation(
         consumer.record_failure(super::source_failure(error.failure.clone()));
     }
     if let Err(error) = &result {
-        facts.record(error.observations.clone());
-        super::diagnostics::record_role_failure(consumer, &error.failure, Vec::new());
+        super::diagnostics::record_observation(facts, Err(error));
     }
     result
 }
@@ -117,11 +116,7 @@ pub(in crate::traversal::storage) async fn dependencies(
     descriptor: &SourceDescriptor,
     origin: &LeaseGeneration,
     facts: ChildFacts<'_>,
-) -> Result<Option<MetadataObservations>, StorageRoleFailure> {
-    let plan = shared
-        .policy
-        .observation_plan
-        .only(shared.policy.requirements);
+) -> Result<ListedDependencies, StorageRoleFailure> {
     run(
         connection,
         &descriptor.path,
@@ -129,9 +124,19 @@ pub(in crate::traversal::storage) async fn dependencies(
         &facts.consumer.stopped,
         |error| error,
         |source| async move {
-            let data =
-                dependency_without_io(source.metadata.as_ref(), plan, descriptor).transpose()?;
-            if let Some(values) = &data {
+            let data = shared
+                .policy
+                .listed_dependencies(source.metadata.as_ref(), descriptor);
+            if let Err(error) = data {
+                facts.record(error.observations.clone());
+                // Only the observation worker can confirm disappearance. Keep
+                // lease verification failures on the outer terminal path.
+                if error.needs_confirmation() {
+                    return Ok(Err(error));
+                }
+                return Err(error.failure);
+            }
+            if let Ok(Some(values)) = &data {
                 facts.record(metadata_failures(
                     &descriptor.path,
                     descriptor.version(),

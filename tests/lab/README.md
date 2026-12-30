@@ -1081,8 +1081,13 @@ rpcbind, exports or firewall rules. `LAB_NFS_PURGE_BACKUP_DIR` must name the
 owned persistent Local backup directory. Prepare and independently inspect the
 source and backup before exact-prefix cleanup.
 
-`direct::purge::real_nfs_protected_source_purge_contract` passed Linux v3/v4.1:
-ordinary files and repeated absence, equal-length rewrite with restored mtime,
+Run `direct::purge::real_nfs_protected_source_purge_contract` separately on the prepared
+prefix. For the equal-length rewrite, preserve the original observation for purge and send
+only its mtime to SETATTR. Verify the same identity, size and mtime with a different ctime,
+then require Conflict and confirm the rewritten file remains.
+
+Earlier Linux v3/v4.1 runs of this functional contract covered ordinary files and repeated
+absence, equal-length rewrite with restored mtime,
 leaf and cached-parent replacement (using a separate UID cache namespace),
 child-then-empty-directory removal, hidden nonempty children, broken symlinks,
 readonly-parent refusal and endpoint-root refusal. Independent reads verified

@@ -333,7 +333,7 @@ pub(super) fn prepare_child(
     descriptor: SourceDescriptor,
     hint: Option<DescentHint>,
     generation: Option<&LeaseGeneration>,
-    decision: Option<(TraversalDecision, crate::model::MetadataObservations)>,
+    decision: super::ListedDecision,
     page: &mut Page,
 ) {
     let kind = descriptor.kind;
@@ -345,16 +345,28 @@ pub(super) fn prepare_child(
                 DirectoryOrigin::new(generation.clone(), &descriptor.source_identity)
             }),
     };
+    let decision = match decision {
+        Ok(decision) => decision,
+        Err(error) => {
+            return page.defer(
+                shared,
+                work,
+                kind,
+                Listed::rejected(descriptor, error),
+                descent,
+            );
+        }
+    };
     let plan = shared.policy.observation_plan_for(&descriptor);
     // Run metadata through the generation-scoped failure signal exactly once.
     // Name-only filters can still reject entries without an observation permit.
-    let recover = generation.is_some() && plan != crate::model::ObservationPlan::default();
+    let recover = generation.is_some() && plan.plan != crate::model::ObservationPlan::default();
     if let Some((decision, metadata)) = decision {
         let path = &descriptor.path;
         page.tally(shared, kind, path, work.child_depth, decision, descent);
         if decision.emit {
             let listed = if recover {
-                Listed::Unobserved(Box::new(descriptor))
+                Listed::pending(descriptor)
             } else {
                 observe_listed(shared.metadata.as_ref(), descriptor, plan)
             };
@@ -372,13 +384,7 @@ pub(super) fn prepare_child(
         return;
     }
     if recover {
-        return page.defer(
-            shared,
-            work,
-            kind,
-            Listed::Unobserved(Box::new(descriptor)),
-            descent,
-        );
+        return page.defer(shared, work, kind, Listed::pending(descriptor), descent);
     }
     let listed = observe_listed(shared.metadata.as_ref(), descriptor, plan);
     let Listed::Observed(Ok(entry)) = &listed else {
@@ -413,7 +419,7 @@ struct DescentEvidence {
 /// The path a child whose decision waits is known by.
 fn listed_path(listed: &Listed) -> Option<&StoragePath> {
     match listed {
-        Listed::Unobserved(descriptor) => Some(&descriptor.path),
+        Listed::Unobserved(pending) => Some(&pending.descriptor.path),
         Listed::Observed(Ok(entry)) => Some(entry.path()),
         Listed::Observed(Err(error)) => match &error.failure {
             StorageRoleFailure::Entry(failure) => Some(failure.path()),

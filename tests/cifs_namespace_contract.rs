@@ -2,14 +2,18 @@
 mod common;
 
 use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, resume_unwind};
 
-use data_mover::model::{EntryKind, FailureClass, IdentityStrength, ObservationPlan, StoragePath};
+use data_mover::model::{
+    EntryKind, FailureClass, IdentityStrength, ObservationMode, ObservationPlan, StoragePath,
+    StorageTimestamp, TimePrecision, TimestampMetadata,
+};
 use data_mover::storage::{
     BackendConfig, CifsBackendConfig, CifsGuestPolicy, CifsSigningPolicy, CollectLimits,
-    ListRequest, ListedChild, ListingPage, Namespace, SourceDescriptor, Storage,
-    StorageRoleFailure, collect_listing, connect_backend,
+    ListRequest, ListedChild, ListingPage, Metadata, MetadataMutation, Namespace, SourceDescriptor,
+    Storage, StorageRoleFailure, collect_listing, connect_backend,
 };
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use tokio_util::sync::CancellationToken;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -30,11 +34,50 @@ async fn real_share_namespace_verbs_roundtrip() -> Result {
     let storage = connect_remote(&server, &share_name).await?;
     let namespace = storage.namespace()?;
     let dir = format!("dm-cifs-ns-{}", uuid::Uuid::new_v4().simple());
-    let result = exercise(namespace.as_ref(), &share, &dir).await;
-    let cleanup = cleanup(namespace.as_ref(), &dir).await;
-    let _ = client.close().await;
-    result?;
-    cleanup
+    with_cleanup(
+        async {
+            exercise(
+                namespace.as_ref(),
+                storage.metadata()?.as_ref(),
+                &share,
+                &dir,
+            )
+            .await
+        },
+        async {
+            let result = cleanup(namespace.as_ref(), &dir).await;
+            let _ = client.close().await;
+            result
+        },
+    )
+    .await
+}
+
+// Preserve the original assertion failure after releasing the real share's fixtures.
+async fn with_cleanup(
+    exercise: impl Future<Output = Result>,
+    cleanup: impl Future<Output = Result>,
+) -> Result {
+    let result = AssertUnwindSafe(exercise).catch_unwind().await;
+    let cleaned = cleanup.await;
+    match result {
+        Ok(outcome) => outcome.and(cleaned),
+        Err(payload) => resume_unwind(payload),
+    }
+}
+
+#[tokio::test]
+async fn namespace_cleanup_runs_before_an_assertion_is_rethrown() {
+    let mut cleaned = false;
+    let run = with_cleanup(async { panic!("listing mismatch") }, async {
+        cleaned = true;
+        Ok(())
+    });
+    let failure = AssertUnwindSafe(run).catch_unwind().await;
+    assert!(cleaned);
+    assert!(
+        matches!(failure, Err(payload) if payload.downcast_ref::<&str>() == Some(&"listing mismatch"))
+    );
 }
 
 /// A root's identity must survive its first publication and reject a replacement,
@@ -223,13 +266,18 @@ async fn exercise_parked(
     Ok(())
 }
 
-async fn exercise(namespace: &dyn Namespace, share: &smb_domain::Share, dir: &str) -> Result {
+async fn exercise(
+    namespace: &dyn Namespace,
+    metadata: &dyn Metadata,
+    share: &smb_domain::Share,
+    dir: &str,
+) -> Result {
     let a = format!("{dir}/a.bin");
     let b = format!("{dir}/b.bin");
     let c = format!("{dir}/c.bin");
     exercise_directory(namespace, dir).await?;
     create_empty_file(share, &a).await?;
-    exercise_listing(namespace, dir, &a).await?;
+    exercise_listing(namespace, metadata, dir, &a).await?;
     exercise_rename(namespace, &a, &b).await?;
     create_empty_file(share, &c).await?;
     exercise_rename(namespace, &b, &c).await?;
@@ -254,16 +302,50 @@ async fn exercise_directory(namespace: &dyn Namespace, dir: &str) -> Result {
     )
 }
 
-async fn exercise_listing(namespace: &dyn Namespace, dir: &str, file: &str) -> Result {
+async fn exercise_listing(
+    namespace: &dyn Namespace,
+    metadata: &dyn Metadata,
+    dir: &str,
+    file: &str,
+) -> Result {
+    // Give the fixture a known birth time distinct from the server-managed ChangeTime.
+    let created =
+        StorageTimestamp::new(1_600_000_000_000_000_000, TimePrecision::HundredNanoseconds)?;
+    metadata
+        .apply(
+            &path(file)?,
+            MetadataMutation::Timestamps(TimestampMetadata {
+                accessed: None,
+                modified: None,
+                changed: None,
+                created: Some(created),
+            }),
+            CancellationToken::new(),
+        )
+        .await?;
     let listed = entries(namespace, dir).await?;
     assert_eq!(listed.len(), 1, "list returns exactly the one fixture file");
     assert_eq!(listed[0].path.as_str(), file);
     assert_eq!(listed[0].kind, EntryKind::File);
     assert_eq!(listed[0].size, Some(0));
-    assert!(
-        listed[0].inline_timestamps().is_some(),
-        "the listing carries the timestamps its QUERY_DIRECTORY records already returned"
-    );
+    let inline = listed[0]
+        .inline_timestamps()
+        .ok_or("missing directory timestamps")?;
+    let observed = metadata
+        .observe_bound(
+            &path(file)?,
+            &listed[0].source_identity,
+            ObservationPlan::default().with_timestamps(ObservationMode::Required),
+        )
+        .await?;
+    let fresh = observed
+        .timestamps()
+        .value()
+        .ok_or("missing file timestamps")?;
+    assert_eq!(inline.created, Some(created));
+    assert_eq!(fresh.created, inline.created);
+    assert_ne!(inline.changed.ok_or("missing ChangeTime")?, created);
+    assert_eq!(fresh.changed, inline.changed);
     // A transfer validates a traversal observation against a fresh describe, so the identity a
     // listing produces has to equal the identity stat produces for the same unchanged entry.
     let stat = namespace.stat(&path(file)?, false).await?;

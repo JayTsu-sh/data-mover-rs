@@ -1,6 +1,8 @@
 //! Filters, depth limits and the depth-first block order over a fixed tree.
 
 use super::*;
+use crate::model::{ObservationSupport, StorageTimestamp, TimePrecision, TimestampField};
+use crate::{AssertTestValue, DslTraversalFilter};
 
 /// Namespace over a fixed tree: `keep/{a,b/c}`, `drop/{x,y/z}`, `top`.
 pub(super) struct TreeNamespace {
@@ -70,6 +72,13 @@ impl CountingMetadata {
 
 #[async_trait]
 impl Metadata for CountingMetadata {
+    fn observation_capabilities(&self) -> crate::model::MetadataCapabilities {
+        crate::model::MetadataCapabilities::default().with_timestamp_field(
+            crate::model::TimestampField::Modified,
+            crate::model::ObservationSupport::Supported,
+        )
+    }
+
     async fn observe(
         &self,
         _path: &StoragePath,
@@ -89,6 +98,7 @@ impl Metadata for CountingMetadata {
                         )
                         .unwrap_or_else(|error| panic!("{error}")),
                     ),
+                    changed: None,
                     created: None,
                 },
                 provenance: MetadataProvenance::AdditionalCall,
@@ -129,6 +139,14 @@ impl crate::traversal::TraversalFilter for PathFilter {
             MetadataRequirements::NONE.with(MetadataFamily::Timestamps)
         } else {
             MetadataRequirements::NONE
+        }
+    }
+
+    fn required_timestamp_fields(&self) -> crate::model::TimestampFields {
+        if self.needs_modified {
+            crate::model::TimestampFields::MODIFIED
+        } else {
+            crate::model::TimestampFields::NONE
         }
     }
 
@@ -310,6 +328,7 @@ async fn inline_timestamps_replace_the_metadata_round_trip() {
                     descriptor("with", EntryKind::File).with_inline_timestamps(TimestampMetadata {
                         accessed: None,
                         modified: Some(stamp),
+                        changed: None,
                         created: None,
                     }),
                     descriptor("without", EntryKind::File),
@@ -354,6 +373,12 @@ struct FailingAt {
 
 #[async_trait]
 impl Metadata for FailingAt {
+    fn observation_capabilities(&self) -> crate::model::MetadataCapabilities {
+        self.inner
+            .observation_capabilities()
+            .with_timestamp_field(TimestampField::Accessed, ObservationSupport::Supported)
+    }
+
     async fn observe(
         &self,
         observed: &StoragePath,
@@ -528,4 +553,124 @@ async fn output_is_depth_first_in_listing_order_blocks() {
             "keep", "drop", "top", "drop/x", "drop/y", "drop/y/z", "keep/a", "keep/b", "keep/b/c"
         ]
     );
+}
+
+/// Only the parent needs a stat. The remaining directory and file have inline times.
+struct DatedTree;
+
+#[async_trait]
+impl Namespace for DatedTree {
+    fn list(&self, request: ListRequest) -> ListingStream {
+        let timed = |path, kind, seconds: i128| {
+            let stamp = StorageTimestamp::new(seconds * 1_000_000_000, TimePrecision::Seconds)
+                .assert_value("timestamp");
+            descriptor(path, kind).with_inline_timestamps(TimestampMetadata {
+                accessed: Some(stamp),
+                modified: Some(stamp),
+                changed: None,
+                created: None,
+            })
+        };
+        let children = match request.path.as_str() {
+            "" => vec![descriptor("20240501", EntryKind::Directory)],
+            "20240501" => vec![timed("20240501/x", EntryKind::Directory, -30 * 86400)],
+            "20240501/x" => vec![timed("20240501/x/recent", EntryKind::File, 7)],
+            _ => Vec::new(),
+        };
+        entries(&request.path, children)
+    }
+}
+
+#[tokio::test]
+async fn failed_parent_observation_does_not_bypass_include_dates() {
+    let source = StorageTraversalSource::with_roles(
+        Arc::new(DatedTree),
+        Arc::new(FailingAt {
+            path: "20240501",
+            inner: CountingMetadata::new(),
+        }),
+    );
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        for (rule, emitted) in [
+            ("(path == k or modified < 7d) and dir_date <= 20240301", 0),
+            ("(path == k or accessed < 7d) and dir_date <= 20240301", 0),
+            ("dir_date <= 20240301 and (path == k or accessed < 7d)", 0),
+            ("dir_date <= 20240301 and accessed < 7d", 0),
+            ("dir_date <= 20240301 or accessed < 7d", 1),
+        ] {
+            let filter = DslTraversalFilter::parse(Some(rule), None)
+                .assert_value("filter")
+                .with_time_anchor(10);
+            let req = TraversalRequest::new(StoragePath::root())
+                .order(order)
+                .observation_plan(
+                    ObservationPlan::default().with_timestamps(ObservationMode::Required),
+                )
+                .filter(Arc::new(filter));
+            let (items, outcome) = super::events::drain(source.traverse(req)).await;
+            let TraversalOutcome::Completed(done) = outcome else {
+                panic!("{outcome:?}")
+            };
+            assert_eq!(done.totals.failed_children, 1);
+            assert!(items.iter().any(
+                |item| matches!(item, TraversalItem::Failure(f) if f.path.as_str() == "20240501")
+            ));
+            assert_eq!(done.totals.emitted, emitted, "{order:?} {rule}");
+            assert_eq!(done.totals.pruned_dirs, 1 - emitted);
+            assert_eq!(items.iter().any(|item| matches!(item, TraversalItem::Entry(e) if e.path().as_str() == "20240501/x/recent")), emitted == 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn dated_exclusion_survives_failed_parent_observation() {
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        for failure_path in ["none", "20240501"] {
+            let source = StorageTraversalSource::with_roles(
+                Arc::new(DatedTree),
+                Arc::new(FailingAt {
+                    path: failure_path,
+                    inner: CountingMetadata::new(),
+                }),
+            );
+            for exclude in [
+                "dir_date == 20240501",
+                "path == 20240501",
+                "dir_date == 20240501 and type == dir",
+                "dir_date == 20240501 or name == other",
+            ] {
+                let filter = DslTraversalFilter::parse(Some("accessed < 7d"), Some(exclude))
+                    .assert_value("filter")
+                    .with_time_anchor(10);
+                let req = TraversalRequest::new(StoragePath::root())
+                    .order(order)
+                    .observation_plan(
+                        ObservationPlan::default().with_timestamps(ObservationMode::Required),
+                    )
+                    .filter(Arc::new(filter));
+                let (items, outcome) = super::events::drain(source.traverse(req)).await;
+                let TraversalOutcome::Completed(done) = outcome else {
+                    panic!("{outcome:?}")
+                };
+                let emitted: Vec<_> = items
+                    .iter()
+                    .filter_map(|item| {
+                        if let TraversalItem::Entry(e) = item {
+                            Some(e.path().as_str())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                assert_eq!(
+                    done.totals.failed_children,
+                    u64::from(failure_path != "none")
+                );
+                assert!(
+                    emitted.is_empty(),
+                    "{order:?} {failure_path} {exclude} {emitted:?}"
+                );
+            }
+        }
+    }
 }

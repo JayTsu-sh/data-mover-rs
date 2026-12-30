@@ -241,6 +241,7 @@ async fn bound_directory_metadata_updates_mode_and_time() -> io::Result<()> {
                 MetadataMutation::Timestamps(TimestampMetadata {
                     accessed: None,
                     modified: Some(stamp),
+                    changed: None,
                     created: None,
                 }),
             ],
@@ -251,6 +252,119 @@ async fn bound_directory_metadata_updates_mode_and_time() -> io::Result<()> {
     let after = fs::metadata(directory)?;
     assert_eq!(after.permissions().mode() & 0o7777, 0o750);
     assert_eq!(after.modified()?, modified);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bound_directory_refuses_first_unsupported_timestamp_before_any_write() -> io::Result<()> {
+    let root = TestRoot::new()?;
+    let directory = root.0.join("directory");
+    fs::create_dir(&directory)?;
+    let adapter = adapter(&root.0).map_err(io::Error::other)?;
+    let path = StoragePath::new("directory").map_err(io::Error::other)?;
+    let expected = adapter
+        .observe(path.clone())
+        .await
+        .map_err(io::Error::other)?
+        .identity_key();
+    fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o750))?;
+    let before = fs::metadata(&directory)?;
+    let epoch = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let stamp = system_time_to_timestamp(epoch).ok_or_else(|| io::Error::other("timestamp"))?;
+    let times = |changed, created| {
+        MetadataMutation::Timestamps(TimestampMetadata {
+            accessed: None,
+            modified: Some(stamp),
+            changed,
+            created,
+        })
+    };
+    let changed = times(Some(stamp), None);
+    let created = times(None, Some(stamp));
+    for batch in [
+        vec![changed.clone()],
+        vec![created.clone()],
+        vec![created.clone(), changed.clone()],
+        vec![changed, created],
+    ] {
+        let mut mutations = vec![MetadataMutation::Mode(0o700)];
+        mutations.extend(batch);
+        let Err(failure) = adapter
+            .apply_bound_entry(
+                EntryKind::Directory,
+                &path,
+                expected,
+                mutations,
+                CancellationToken::new(),
+            )
+            .await
+        else {
+            panic!("unsupported timestamps must be refused");
+        };
+        assert!(
+            matches!(failure.error, Some(StorageRoleFailure::Entry(error)) if error.class() == FailureClass::Unsupported)
+        );
+        assert_eq!(failure.failed_index, 1);
+        assert_eq!(failure.completed, 0);
+        assert!(!failure.write_unconfirmed);
+        let after = fs::metadata(&directory)?;
+        assert_eq!(after.permissions().mode(), before.permissions().mode());
+        assert_eq!(after.modified()?, before.modified()?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn timestamp_preflight_does_not_authorize_a_replaced_directory()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = TestRoot::new()?;
+    let directory = root.0.join("directory");
+    fs::create_dir(&directory)?;
+    let adapter = adapter(&root.0)?;
+    let path = StoragePath::new("directory")?;
+    let expected = adapter.observe(path.clone()).await?.identity_key();
+    fs::rename(&directory, root.0.join("original"))?;
+    fs::create_dir(&directory)?;
+    fs::set_permissions(&directory, Permissions::from_mode(0o750))?;
+    let unsupported = MetadataMutation::Timestamps(TimestampMetadata {
+        accessed: None,
+        modified: None,
+        changed: None,
+        created: Some(system_time_to_timestamp(UNIX_EPOCH).ok_or("timestamp")?),
+    });
+    let mode = MetadataMutation::Mode(0o700);
+    for (batch, class, index) in [
+        (
+            vec![mode.clone(), unsupported],
+            FailureClass::Unsupported,
+            1,
+        ),
+        (vec![mode], FailureClass::Conflict, 1),
+        (vec![], FailureClass::Conflict, 0),
+    ] {
+        let Err(failure) = adapter
+            .apply_bound_entry(
+                EntryKind::Directory,
+                &path,
+                expected,
+                batch,
+                CancellationToken::new(),
+            )
+            .await
+        else {
+            panic!("the replacement must never be authorized")
+        };
+        assert!(
+            matches!(failure.error, Some(StorageRoleFailure::Entry(error)) if error.class() == class)
+        );
+        assert_eq!(failure.failed_index, index);
+        assert_eq!(failure.completed, 0);
+        assert!(!failure.write_unconfirmed);
+        assert_eq!(
+            fs::metadata(&directory)?.permissions().mode() & 0o7777,
+            0o750
+        );
+    }
     Ok(())
 }
 
@@ -337,6 +451,7 @@ async fn bound_directory_metadata_refuses_replacement_and_symlink() -> io::Resul
         MetadataMutation::Timestamps(TimestampMetadata {
             accessed: None,
             modified: Some(attempted_time),
+            changed: None,
             created: None,
         }),
     ];
@@ -470,6 +585,7 @@ async fn bound_link_updates_only_the_observed_symlink() -> Result<(), Box<dyn st
             MetadataMutation::Timestamps(TimestampMetadata {
                 accessed: None,
                 modified: system_time_to_timestamp(modified),
+                changed: None,
                 created: None,
             }),
         ];

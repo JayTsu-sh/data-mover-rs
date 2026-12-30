@@ -39,6 +39,12 @@ jobs:
       - name: Windows Local ACL runtime contracts
         run: python tests/run_cargo_test.py backend::windows_acl --package data-mover-backend-local
 
+      - name: Windows Local change time capability and observation
+        run: python tests/run_cargo_test.py backend::observation::tests::changed_capability_agrees_with_local_observation --package data-mover-backend-local --exact
+
+      - name: Windows Local read-only change time
+        run: python tests/run_cargo_test.py backend::observation::tests::readonly_changed_timestamp_is_refused_without_touching_mtime --package data-mover-backend-local --exact
+
   ci:
     name: fmt + clippy + test + examples + e2e-local
     runs-on: ubuntu-latest

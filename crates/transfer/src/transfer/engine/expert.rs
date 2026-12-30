@@ -5,11 +5,11 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures::{StreamExt, stream};
 use tokio_util::sync::CancellationToken;
 
 use super::at_destination;
 use super::directory_object::{refuse_unholdable, refuse_unwritable};
+use super::expert_input::cancellable_input;
 use super::plan::expert_recovery;
 use super::producer::{PayloadReceiver, payload_channel};
 use super::{
@@ -18,15 +18,12 @@ use super::{
 };
 use crate::metadata::MetadataPlan;
 use crate::model::observation::PrivateBackendEntryFacts;
-use crate::model::{
-    EntryIdentityKey, EntryKind, EntryOperationFailure, FailureClass, ObservedEntry, Operation,
-    SourceVersion, StoragePath, Transience,
-};
+use crate::model::{EntryIdentityKey, EntryKind, ObservedEntry, SourceVersion, StoragePath};
 use crate::storage::{
     ByteStream, CheckpointObservation, FinalDestination, PrepareFact, PrepareRequest,
     PublicationEvidence, PublishRequest, ReadSource, SourceDescriptor, SourceQosBudget,
-    SourceQosGroup, SourceQosStats, StagedDestination, Storage, StorageRoleFailure,
-    VerificationPoint, VerifyRequest, WriteEvidence, WriteProgressObserver,
+    SourceQosGroup, SourceQosStats, StagedDestination, Storage, VerificationPoint, VerifyRequest,
+    WriteEvidence, WriteProgressObserver,
 };
 use crate::transfer::model::ObservedSource;
 use crate::transfer::{TransferIdentity, TransferPolicy, TransferValueError};
@@ -113,8 +110,11 @@ impl ExpertSourceRequest {
 }
 
 /// Source facts advertised to the destination before it prepares staged state.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExpertSourceOffer {
+    /// Opaque version from the same describe that validated the scan. Forward it
+    /// unchanged, including absence. A stable file identity alone cannot authorize resume.
+    pub content_version: Option<Bytes>,
     pub source_size: u64,
     pub maximum_chunk_bytes: usize,
     pub identity_key: EntryIdentityKey,
@@ -200,6 +200,7 @@ impl ExpertSourceSession {
         // The observation's key, which the destination half compares its evidence with; it
         // names the object the describe pinned (`validate_observation`).
         let offer = ExpertSourceOffer {
+            content_version: descriptor.content_version.clone(),
             source_size,
             maximum_chunk_bytes,
             identity_key,
@@ -213,9 +214,10 @@ impl ExpertSourceSession {
         })
     }
 
+    /// Returns the complete offer to forward unchanged to the destination for this session.
     #[must_use]
-    pub const fn offer(&self) -> ExpertSourceOffer {
-        self.offer
+    pub fn offer(&self) -> ExpertSourceOffer {
+        self.offer.clone()
     }
 
     /// Starts a full source hash while emitting only bytes at or after the destination's durable prefix.
@@ -327,7 +329,7 @@ impl ExpertSourcePayload {
 pub struct ExpertDestinationRequest {
     identity: TransferIdentity,
     source: ObservedEntry,
-    source_maximum_chunk_bytes: usize,
+    offer: ExpertSourceOffer,
     destination: Storage,
     final_path: StoragePath,
     cancel: tokio_util::sync::CancellationToken,
@@ -338,13 +340,33 @@ pub struct ExpertDestinationRequest {
 }
 
 impl ExpertDestinationRequest {
+    // Locally generated streams have no read-source descriptor. They still
+    // pass through the same prepare checks as a transported offer.
+    pub(crate) fn generated(
+        source: ObservedEntry,
+        maximum_chunk_bytes: usize,
+        destination: Storage,
+        final_path: StoragePath,
+        cancel: CancellationToken,
+    ) -> Self {
+        let offer = ExpertSourceOffer {
+            source_size: source.size().unwrap_or_default(),
+            identity_key: source.identity_key(),
+            maximum_chunk_bytes,
+            content_version: None,
+        };
+        Self::new(source, offer, destination, final_path, cancel)
+    }
+
     /// The transfer identity is derived, as for
     /// [`TransferRequest::new`](crate::transfer::TransferRequest::new), from the source endpoint
     /// and path the observation carries and from the destination endpoint and final path.
+    /// Pass the complete offer from the current source session. Before any
+    /// destination I/O, prepare checks its size, identity and recovery evidence.
     #[must_use]
     pub fn new(
         source: ObservedEntry,
-        source_maximum_chunk_bytes: usize,
+        offer: ExpertSourceOffer,
         destination: Storage,
         final_path: StoragePath,
         cancel: tokio_util::sync::CancellationToken,
@@ -360,7 +382,7 @@ impl ExpertDestinationRequest {
         Self {
             identity,
             source,
-            source_maximum_chunk_bytes,
+            offer,
             destination,
             final_path,
             cancel,
@@ -428,7 +450,9 @@ impl ExpertDestinationSession {
     /// is cleaned up and the stage starts from zero.
     ///
     /// # Errors
-    /// Returns a phase-attributed preflight or destination failure.
+    /// Returns a phase-attributed preflight, source or destination failure.
+    /// A mismatched offer fails in `Describe`. A stable source without a nonempty
+    /// version fails with source `Describe/Unsupported` when discovery is enabled.
     pub async fn prepare(request: ExpertDestinationRequest) -> Result<Self, TransferFailure> {
         Self::prepare_generated(request, None).await
     }
@@ -437,7 +461,7 @@ impl ExpertDestinationSession {
         request: ExpertDestinationRequest,
         inputs: Option<Box<dyn Iterator<Item = SourceDescriptor> + Send + '_>>,
     ) -> Result<Self, TransferFailure> {
-        if request.source_maximum_chunk_bytes == 0 {
+        if request.offer.maximum_chunk_bytes == 0 {
             return Err(TransferFailure::orchestration(
                 TransferPhase::Preflight,
                 "expert source chunk ceiling must be non-zero",
@@ -455,11 +479,20 @@ impl ExpertDestinationSession {
             &request.destination,
             TransferSide::Destination,
         )?;
-        let source = descriptor_from_observation(&request.source)?;
+        let mut source = descriptor_from_observation(&request.source)?;
         let source_size = source.size.ok_or_else(|| {
             TransferFailure::orchestration(TransferPhase::Describe, "source has no byte size")
         })?;
-        let maximum_chunk_bytes = request.source_maximum_chunk_bytes;
+        if request.offer.source_size != source_size
+            || request.offer.identity_key != request.source.identity_key()
+        {
+            return Err(TransferFailure::orchestration(
+                TransferPhase::Describe,
+                "source offer differs from prepared observation",
+            ));
+        }
+        source.content_version = request.offer.content_version.clone();
+        let maximum_chunk_bytes = request.offer.maximum_chunk_bytes;
         let destination = request.destination.staged_destination().map_err(|_| {
             TransferFailure::capability(
                 TransferSide::Destination,
@@ -637,6 +670,11 @@ async fn prepare_destination_stage(
     source: &SourceDescriptor,
     recovery_enabled: bool,
 ) -> Result<crate::storage::PreparedStage, TransferFailure> {
+    let discovery = at_destination::Discovery {
+        resumable: recovery_enabled,
+        checkpoint_hash: false,
+    };
+    discovery.validate_source(source)?;
     let binding = recovery_binding_for(
         &request.identity,
         &request.destination,
@@ -647,9 +685,8 @@ async fn prepare_destination_stage(
     let spec = at_destination::Spec {
         policy: request.transfer_policy,
         identity: request.identity,
-        resumable: request.transfer_policy == TransferPolicy::Checkpointed && recovery_enabled,
+        discovery,
         recoverable: recovery_enabled,
-        checkpoint_hash: false,
         cancel: request.cancel.clone(),
     };
     let prepare = PrepareRequest {
@@ -936,40 +973,6 @@ fn descriptor_from_observation(
         Some(fact) => descriptor.with_backend_fact(fact),
         None => descriptor,
     })
-}
-
-// Keep the backend write future alive to settle owned operations after input cancellation.
-fn cancellable_input(
-    input: ByteStream,
-    cancel: CancellationToken,
-    path: StoragePath,
-) -> ByteStream {
-    Box::pin(stream::unfold(
-        Some((input, cancel, path)),
-        |state| async move {
-            let (mut input, cancel, path) = state?;
-            let item = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Some((Err(cancelled_write(path)), None)),
-                item = input.next() => item?,
-            };
-            let next = item.is_ok().then_some((input, cancel, path));
-            Some((item, next))
-        },
-    ))
-}
-
-fn cancelled_write(path: StoragePath) -> StorageRoleFailure {
-    StorageRoleFailure::Entry(
-        EntryOperationFailure::new(
-            path,
-            Operation::Write,
-            FailureClass::Cancelled,
-            Transience::Transient,
-            "expert destination input cancelled",
-        )
-        .unwrap_or_else(|_| unreachable!("static diagnostic is valid")),
-    )
 }
 
 #[cfg(test)]

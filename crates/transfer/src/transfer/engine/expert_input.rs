@@ -1,9 +1,10 @@
-//! Sequential positioned input for an expert destination, including replayed recovery prefixes.
+//! Expert destination input, including cancellation and replayed recovery prefixes.
 use std::sync::{Arc, Mutex, PoisonError};
 
 use blake3::Hasher;
 use bytes::Buf;
 use futures::{StreamExt, stream};
+use tokio_util::sync::CancellationToken;
 
 use super::{ExpertDestinationSession, ExpertDestinationTransferred, TransferFailure};
 use crate::model::{EntryOperationFailure, FailureClass, Operation, StoragePath, Transience};
@@ -52,6 +53,40 @@ impl ExpertDestinationSession {
             outcome,
         }
     }
+}
+
+// Keep the backend write future alive to settle owned operations after input cancellation.
+pub(super) fn cancellable_input(
+    input: ByteStream,
+    cancel: CancellationToken,
+    path: StoragePath,
+) -> ByteStream {
+    Box::pin(stream::unfold(
+        Some((input, cancel, path)),
+        |state| async move {
+            let (mut input, cancel, path) = state?;
+            let item = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Some((Err(cancelled_write(path)), None)),
+                item = input.next() => item?,
+            };
+            let next = item.is_ok().then_some((input, cancel, path));
+            Some((item, next))
+        },
+    ))
+}
+
+fn cancelled_write(path: StoragePath) -> StorageRoleFailure {
+    StorageRoleFailure::Entry(
+        EntryOperationFailure::new(
+            path,
+            Operation::Write,
+            FailureClass::Cancelled,
+            Transience::Transient,
+            "expert destination input cancelled",
+        )
+        .unwrap_or_else(|_| unreachable!("static diagnostic is valid")),
+    )
 }
 
 fn positioned_bytes(

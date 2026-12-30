@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 
 use super::{
-    CompareOp, FilterASTNode, FilterCondition, FilterExpression, ModifiedValue,
-    parse_filter_expression,
+    CompareOp, FilterASTNode, FilterCondition, FilterExpression, TimeValue, parse_filter_expression,
 };
+use crate::model::TimestampField;
 use crate::{Result, error::StorageError};
 
 type NodeId = usize;
@@ -18,11 +18,24 @@ enum ConditionKey<'a> {
     Name(CompareOp, &'a str),
     Path(CompareOp, &'a str),
     Type(CompareOp, &'a str),
-    ModifiedRelative(CompareOp, u64),
-    ModifiedAbsolute(CompareOp, i64),
+    RelativeTime(TimestampField, CompareOp, u64),
+    AbsoluteTime(TimestampField, CompareOp, i64),
     Size(CompareOp, u64),
     Extension(CompareOp, &'a str),
     DirDate(CompareOp, i64),
+}
+
+impl ConditionKey<'_> {
+    fn time(field: TimestampField, operator: CompareOp, value: &TimeValue) -> Self {
+        match value {
+            TimeValue::RelativeDays(days) => {
+                // Numeric equality treats positive and negative zero alike.
+                let bits = if *days == 0.0 { 0 } else { days.to_bits() };
+                Self::RelativeTime(field, operator, bits)
+            }
+            TimeValue::AbsoluteEpoch(epoch) => Self::AbsoluteTime(field, operator, *epoch),
+        }
+    }
 }
 
 impl<'a> From<&'a FilterCondition> for ConditionKey<'a> {
@@ -35,14 +48,12 @@ impl<'a> From<&'a FilterCondition> for ConditionKey<'a> {
                 ..
             } => Self::Path(*operator, raw_value),
             FilterCondition::Type { operator, value } => Self::Type(*operator, value),
-            FilterCondition::Modified { operator, value } => match value {
-                ModifiedValue::RelativeDays(days) => {
-                    // Numeric equality treats positive and negative zero alike.
-                    let bits = if *days == 0.0 { 0 } else { days.to_bits() };
-                    Self::ModifiedRelative(*operator, bits)
-                }
-                ModifiedValue::AbsoluteEpoch(epoch) => Self::ModifiedAbsolute(*operator, *epoch),
-            },
+            FilterCondition::Modified { operator, value } => {
+                Self::time(TimestampField::Modified, *operator, value)
+            }
+            FilterCondition::Accessed { operator, value } => {
+                Self::time(TimestampField::Accessed, *operator, value)
+            }
             FilterCondition::Size { operator, value } => Self::Size(*operator, *value),
             FilterCondition::Extension { operator, pattern } => {
                 Self::Extension(*operator, pattern.as_str())
@@ -180,13 +191,13 @@ impl<'a> Bdd<'a> {
                 CompileTask::Visit(FilterASTNode::Condition(condition)) => {
                     result = self.condition(condition)?;
                 }
-                CompileTask::Visit(FilterASTNode::And(left, right)) => {
-                    pending.push(CompileTask::AfterLeft(Op::And, right));
-                    pending.push(CompileTask::Visit(left));
+                CompileTask::Visit(FilterASTNode::And(pair)) => {
+                    pending.push(CompileTask::AfterLeft(Op::And, &pair.right));
+                    pending.push(CompileTask::Visit(&pair.left));
                 }
-                CompileTask::Visit(FilterASTNode::Or(left, right)) => {
-                    pending.push(CompileTask::AfterLeft(Op::Or, right));
-                    pending.push(CompileTask::Visit(left));
+                CompileTask::Visit(FilterASTNode::Or(pair)) => {
+                    pending.push(CompileTask::AfterLeft(Op::Or, &pair.right));
+                    pending.push(CompileTask::Visit(&pair.left));
                 }
                 CompileTask::AfterLeft(op, right) => {
                     pending.push(CompileTask::AfterRight(op, result));
@@ -281,7 +292,7 @@ mod tests {
     use std::mem::discriminant;
 
     use super::*;
-    use crate::filter::{FilterInput, parse_filter_expression, should_skip};
+    use crate::filter::{FilterInput, Operands, parse_filter_expression, should_skip};
     use crate::{AssertTestError, AssertTestValue};
 
     fn assert_equivalence(left: &str, right: &str, expected: bool) {
@@ -417,11 +428,16 @@ mod tests {
             assert_equivalence(left, equal, true);
             assert_equivalence(left, different, false);
         }
-        assert_equivalence("modified < -0.0", "modified < 0d", true);
+        assert_equivalence("modified < 0.0", "modified < 0d", true);
         assert_equivalence("modified < 0.5", "modified < 0.5000000000000001", false);
         assert_equivalence("name == rs", "extension == rs", false);
         assert_equivalence("path == rs", "name == rs", false);
         assert_equivalence("modified > 3d", "modified > 20250115", false);
+        assert_equivalence("accessed < 3d", "accessed < 3.0", true);
+        assert_equivalence("accessed < 3d", "accessed <= 3d", false);
+        assert_equivalence("modified < 3d", "accessed < 3d", false);
+        assert_equivalence("modified == 20250115", "accessed == 20250115", false);
+        assert_equivalence("accessed == 20250115", "accessed == '2025-01-15'", true);
         assert_equivalence("size > 100", "size < 100", false);
     }
 
@@ -449,7 +465,7 @@ mod tests {
     }
 
     #[test]
-    fn boolean_equivalence_preserves_existing_order_sensitive_traversal() {
+    fn equivalent_conjunctions_prune_the_same_disjoint_directory() {
         let path_first =
             parse_filter_expression("path == src/child and name == keep").assert_value("parse");
         let name_first =
@@ -471,7 +487,7 @@ mod tests {
         );
         assert_eq!(
             should_skip(Some(&name_first), None, input, None),
-            (true, true, true)
+            (true, false, false)
         );
     }
 
@@ -545,19 +561,21 @@ mod tests {
                 assignment & (1 << value) != 0
             }
             FilterASTNode::Condition(_) => panic!("only size atoms in this truth-table test"),
-            FilterASTNode::And(left, right) => {
-                evaluate_boolean(left, assignment) && evaluate_boolean(right, assignment)
+            FilterASTNode::And(pair) => {
+                evaluate_boolean(&pair.left, assignment)
+                    && evaluate_boolean(&pair.right, assignment)
             }
-            FilterASTNode::Or(left, right) => {
-                evaluate_boolean(left, assignment) || evaluate_boolean(right, assignment)
+            FilterASTNode::Or(pair) => {
+                evaluate_boolean(&pair.left, assignment)
+                    || evaluate_boolean(&pair.right, assignment)
             }
         }
     }
 
     fn boolean_combinations(left: &FilterASTNode, right: &FilterASTNode) -> [FilterASTNode; 2] {
         [
-            FilterASTNode::And(Box::new(left.clone()), Box::new(right.clone())),
-            FilterASTNode::Or(Box::new(left.clone()), Box::new(right.clone())),
+            FilterASTNode::And(Box::new(Operands::new(left.clone(), right.clone()))),
+            FilterASTNode::Or(Box::new(Operands::new(left.clone(), right.clone()))),
         ]
     }
 

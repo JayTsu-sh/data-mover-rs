@@ -64,17 +64,25 @@ async fn files_directories_and_later_metadata_are_persisted_without_body_replay(
 async fn stale_data_and_replaced_inodes_are_refused() -> TestResult {
     let root = tempfile::tempdir()?;
     let namespace = namespace(root.path())?;
-    std::fs::write(root.path().join("file"), b"before")?;
+    let file = root.path().join("file");
+    std::fs::write(&file, b"before")?;
+    // Two immediate same-length writes can share both mtime and ctime.
+    // Give the stale descriptor observably different version evidence.
+    filetime::set_file_mtime(&file, filetime::FileTime::from_unix_time(1_700_000_000, 0))?;
     let path = crate::model::StoragePath::new("file")?;
     let before = namespace.stat(&path, false).await?;
-    std::fs::write(root.path().join("file"), b"after!")?;
+    std::fs::write(&file, b"after!")?;
+    filetime::set_file_mtime(&file, filetime::FileTime::from_unix_time(1_700_000_001, 0))?;
+    let current = namespace.stat(&path, false).await?;
+    assert_eq!(before.source_identity, current.source_identity);
+    assert_eq!(before.size, current.size);
+    assert_ne!(before.content_version, current.content_version);
     assert!(
         namespace
             .persist_observed(&before, CancellationToken::new())
             .await
             .is_err()
     );
-    let current = namespace.stat(&path, false).await?;
     std::fs::rename(root.path().join("file"), root.path().join("old"))?;
     std::fs::write(root.path().join("file"), b"after!")?;
     assert!(

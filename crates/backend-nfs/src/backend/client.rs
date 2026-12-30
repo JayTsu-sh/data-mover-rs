@@ -574,8 +574,9 @@ use crate::storage::backends::nfs::metadata::timestamp as nfs_timestamp;
 
 /// Builds the neutral timestamp record from one NFS attribute set.
 ///
-/// `created` carries the POSIX change time: `NFSv3` has no birth time, and this is the mapping
-/// the NFS metadata role already uses, so both roles report the same three values.
+/// `changed` carries the POSIX change time (`ctime`), which is change evidence rather than a
+/// creation time. NFS reports no birth time at all: `created` stays empty and the capability
+/// declares it `NotApplicable`, so ctime is never presented as one.
 fn attrs_timestamps(attrs: &Attr) -> crate::model::TimestampMetadata {
     crate::model::TimestampMetadata {
         accessed: attributes::present(attrs, 47)
@@ -584,9 +585,10 @@ fn attrs_timestamps(attrs: &Attr) -> crate::model::TimestampMetadata {
         modified: attributes::present(attrs, 53)
             .then(|| nfs_timestamp(time_to_i64(attrs.mtime)))
             .flatten(),
-        created: attributes::present(attrs, 52)
+        changed: attributes::present(attrs, 52)
             .then(|| nfs_timestamp(time_to_i64(attrs.ctime)))
             .flatten(),
+        created: None,
     }
 }
 

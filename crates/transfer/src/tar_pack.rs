@@ -181,7 +181,7 @@ async fn prepare_archive<E: Borrow<ObservedEntry> + Send + Sync>(
         )
     });
     let prepared = ExpertDestinationSession::prepare_generated(
-        ExpertDestinationRequest::new(
+        ExpertDestinationRequest::generated(
             observed,
             maximum,
             request.destination.clone(),

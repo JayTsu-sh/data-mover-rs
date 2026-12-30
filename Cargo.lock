@@ -1675,6 +1675,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "bytes 1.11.1",
+ "chrono",
  "data-mover-backend-cifs",
  "data-mover-backend-hdfs",
  "data-mover-backend-local",

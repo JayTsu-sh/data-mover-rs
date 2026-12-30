@@ -9,6 +9,8 @@ use std::{collections::HashMap, time::Duration};
 
 use async_trait::async_trait;
 use cap_std::ambient_authority;
+#[cfg(unix)]
+use cap_std::fs::MetadataExt as _;
 use cap_std::fs::{Dir, Metadata};
 #[cfg(unix)]
 use tokio_util::sync::CancellationToken;
@@ -30,6 +32,8 @@ use crate::storage::MetadataBatchFailure;
 use crate::storage::{
     Metadata as MetadataRole, MetadataMutation, SourceDescriptor, StorageRoleFailure,
 };
+#[cfg(unix)]
+use crate::time_util::NANOS_PER_SEC;
 
 #[cfg(unix)]
 mod bound_entry;
@@ -537,6 +541,18 @@ impl MetadataRole for LocalObservationAdapter {
                 (!cancel.is_cancelled()).then(|| metadata_failure(path, FailureClass::Unsupported)),
             ));
         }
+        if let Some(failed_index) = mutations.iter().position(|mutation| {
+            matches!(mutation, MetadataMutation::Timestamps(value)
+                    if !super::staged::local_timestamps_supported(value))
+        }) {
+            return Err(MetadataBatchFailure {
+                failed_index,
+                completed: 0,
+                write_unconfirmed: false,
+                error: (!cancel.is_cancelled())
+                    .then(|| metadata_failure(path, FailureClass::Unsupported)),
+            });
+        }
         bound_entry::apply(self, kind, path, expected, mutations, cancel).await
     }
 }
@@ -632,7 +648,6 @@ fn inline_ownership(
     mode: ObservationMode,
     metadata: &Metadata,
 ) -> MetadataObservation<OwnershipMode> {
-    use cap_std::fs::MetadataExt as _;
     inline_value(
         mode,
         OwnershipMode {
@@ -672,11 +687,27 @@ pub(super) fn timestamp_metadata(metadata: &Metadata) -> TimestampMetadata {
             .modified()
             .ok()
             .and_then(|value| system_time_to_timestamp(value.into_std())),
+        changed: changed_time(metadata),
         created: metadata
             .created()
             .ok()
             .and_then(|value| system_time_to_timestamp(value.into_std())),
     }
+}
+
+/// POSIX change time. It is change evidence (`ctime`), never a birth time, and only unix
+/// exposes it here.
+#[cfg(unix)]
+fn changed_time(metadata: &Metadata) -> Option<StorageTimestamp> {
+    let nanos = i128::from(metadata.ctime())
+        .checked_mul(i128::from(NANOS_PER_SEC))?
+        .checked_add(i128::from(metadata.ctime_nsec()))?;
+    StorageTimestamp::new(nanos, TimePrecision::Nanoseconds).ok()
+}
+
+#[cfg(not(unix))]
+const fn changed_time(_metadata: &Metadata) -> Option<StorageTimestamp> {
+    None
 }
 
 fn inline_value<T>(mode: ObservationMode, value: T) -> MetadataObservation<T> {
@@ -798,7 +829,6 @@ pub fn source_identity(
     _path: &StoragePath,
     metadata: &Metadata,
 ) -> Result<SourceIdentity, StorageRoleFailure> {
-    use cap_std::fs::MetadataExt as _;
     Ok(SourceIdentity::from_u64_pair_le(
         backend.clone(),
         IdentityStrength::StableWithinBackend,
@@ -922,7 +952,6 @@ pub(super) fn content_version(metadata: &Metadata) -> bytes::Bytes {
     let mut version = Vec::new();
     #[cfg(unix)]
     {
-        use cap_std::fs::MetadataExt as _;
         for value in [
             metadata.mtime(),
             metadata.mtime_nsec(),

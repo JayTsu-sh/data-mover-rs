@@ -251,9 +251,13 @@ fn fixture(
         listings: AtomicUsize::new(0),
         hints: AtomicUsize::new(0),
     });
+    (with_metadata(fixture.clone(), fixture.clone()), fixture)
+}
+
+fn with_metadata(namespace: Arc<Fixture>, metadata: Arc<dyn Metadata>) -> Storage {
     let no =
         CapabilityAvailability::Unsupported(UnsupportedReason::new("listing fixture").unwrap());
-    let storage = StorageBuilder::new(
+    StorageBuilder::new(
         backend(),
         BackendCapabilities::new(
             no.clone(),
@@ -262,11 +266,10 @@ fn fixture(
             CapabilityAvailability::Supported,
         ),
     )
-    .namespace(fixture.clone())
-    .metadata(fixture.clone())
+    .namespace(namespace)
+    .metadata(metadata)
     .build()
-    .unwrap();
-    (storage, fixture)
+    .unwrap()
 }
 
 fn page(names: &[&str]) -> ListingPage {
@@ -794,3 +797,6 @@ async fn a_metadata_timeout_does_not_hide_an_independent_permission_failure() {
 
 #[path = "session_tests.rs"]
 mod session_tests;
+
+#[path = "observation_tests.rs"]
+mod observation_tests;

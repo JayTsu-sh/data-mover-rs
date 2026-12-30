@@ -310,6 +310,7 @@ fn a_source_with_no_time_carries_no_timestamps() {
         timestamps: value(TimestampMetadata {
             accessed: None,
             modified: None,
+            changed: None,
             created: None,
         }),
         ..exact_observations().into()
@@ -334,4 +335,148 @@ fn a_source_with_no_time_carries_no_timestamps() {
             .any(|(family, _)| *family == MetadataFamily::Timestamps)
     );
     assert_eq!(plan.skipped(), []);
+}
+
+fn mtime_target() -> TimestampTargetCapability {
+    TimestampTargetCapability::Supported(TimestampTarget {
+        precision: TimePrecision::Nanoseconds,
+        accessed: false,
+        modified: true,
+        created: false,
+    })
+}
+
+fn compile_copy_times(
+    facts: &MetadataObservations,
+    timestamps: TimestampTargetCapability,
+    policy: MetadataPolicy,
+) -> Result<MetadataPlan, MetadataPlanError> {
+    compile_copied_metadata_plan(
+        &MetadataPlanRequest {
+            observations: facts,
+            target: MetadataTarget {
+                timestamps,
+                ..exact_target()
+            },
+            policies: MetadataPolicies::default().with_timestamps(policy),
+            principal_mapper: None,
+        },
+        None,
+        false,
+        false,
+        EntryKind::File,
+    )
+}
+
+#[test]
+fn copied_partial_times_require_mtime_only_when_the_target_stores_it() {
+    let stamp = StorageTimestamp::new(1_000_000_000, TimePrecision::Nanoseconds).unwrap();
+    let mut observations = MetadataObservations::default();
+    let stored = mtime_target();
+    for (accessed, changed) in [(Some(stamp), None), (None, Some(stamp))] {
+        observations.set_timestamps(value(TimestampMetadata {
+            accessed,
+            modified: None,
+            changed,
+            created: None,
+        }));
+        for policy in [MetadataPolicy::AllowKnownLoss, MetadataPolicy::RequireExact] {
+            let error = compile_copy_times(&observations, stored, policy).unwrap_err();
+            assert_eq!(error.family(), MetadataFamily::Timestamps);
+            assert_eq!(
+                error.cause(),
+                RefusalCause::SourceObservationFailed {
+                    class: FailureClass::Protocol,
+                    transience: Transience::Permanent,
+                }
+            );
+        }
+        let skipped = compile_copy_times(
+            &observations,
+            TimestampTargetCapability::Unsupported,
+            MetadataPolicy::BestEffort,
+        )
+        .unwrap();
+        assert!(!skipped.has_mutations());
+        assert_eq!(
+            skipped.skipped()[0].reason,
+            RefusalCause::DestinationCannotStore
+        );
+    }
+    observations.set_timestamps(value(TimestampMetadata {
+        accessed: None,
+        modified: Some(stamp),
+        changed: None,
+        created: None,
+    }));
+    let plan = compile_copy_times(&observations, stored, MetadataPolicy::AllowKnownLoss).unwrap();
+    assert!(plan.has_mutations());
+    assert_eq!(
+        decision_for(&plan, MetadataFamily::Timestamps),
+        MappingDecision::Exact
+    );
+}
+
+#[test]
+fn dropping_the_only_observed_time_never_queues_an_empty_write() {
+    let mut observations = MetadataObservations::default();
+    observations.set_timestamps(value(TimestampMetadata {
+        accessed: Some(StorageTimestamp::new(1_000_000_000, TimePrecision::Nanoseconds).unwrap()),
+        modified: None,
+        changed: None,
+        created: None,
+    }));
+    let mut target = exact_target();
+    target.timestamps = mtime_target();
+    let plan = compile_metadata_plan(&MetadataPlanRequest {
+        observations: &observations,
+        target,
+        policies: MetadataPolicies::default().with_timestamps(MetadataPolicy::BestEffort),
+        principal_mapper: None,
+    })
+    .unwrap();
+    assert!(!plan.has_mutations());
+    assert_eq!(
+        plan.loss_report().losses(),
+        &[(
+            MetadataFamily::Timestamps,
+            SemanticLoss::AccessedTimestampDropped
+        )]
+    );
+}
+
+#[test]
+fn copy_preserves_the_cause_of_failed_missing_mtime() {
+    let stamp = StorageTimestamp::new(1_000_000_000, TimePrecision::Nanoseconds).unwrap();
+    for (accessed, changed) in [(None, None), (Some(stamp), None), (None, Some(stamp))] {
+        let mut facts = MetadataObservations::default();
+        facts.set_timestamps(MetadataObservation::Failed {
+            class: FailureClass::PermissionDenied,
+            transience: Transience::Permanent,
+        });
+        if accessed.is_some() || changed.is_some() {
+            facts.retain_failure(MetadataFamily::Timestamps);
+            facts.set_timestamps(value(TimestampMetadata {
+                accessed,
+                changed,
+                modified: None,
+                created: None,
+            }));
+        }
+        for policy in [
+            MetadataPolicy::RequireExact,
+            MetadataPolicy::AllowKnownLoss,
+            MetadataPolicy::BestEffort,
+        ] {
+            let result = compile_copy_times(&facts, mtime_target(), policy);
+            assert_eq!(
+                result.unwrap_err().cause(),
+                RefusalCause::SourceObservationFailed {
+                    class: FailureClass::PermissionDenied,
+                    transience: Transience::Permanent
+                }
+            );
+        }
+        assert!(compile_copy_times(&facts, mtime_target(), MetadataPolicy::Omit).is_ok());
+    }
 }

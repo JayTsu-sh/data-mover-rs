@@ -24,6 +24,7 @@ pub(super) struct CifsInlineMetadata {
     pub(super) facts: CifsSourceFacts,
     pub(super) accessed: std::time::SystemTime,
     pub(super) modified: std::time::SystemTime,
+    pub(super) changed: std::time::SystemTime,
     pub(super) created: std::time::SystemTime,
     /// `FILE_ATTRIBUTE_READONLY`, when the operation that produced this record carried it.
     ///
@@ -153,11 +154,7 @@ impl CifsMetadata {
         let timestamps = match plan.timestamps() {
             ObservationMode::Omit => MetadataObservation::NotRequested,
             _ => MetadataObservation::Value {
-                value: TimestampMetadata {
-                    accessed: timestamp(inline.accessed),
-                    modified: timestamp(inline.modified),
-                    created: timestamp(inline.created),
-                },
+                value: inline_timestamps(&inline),
                 provenance: MetadataProvenance::Inline,
             },
         };
@@ -292,6 +289,13 @@ impl CifsMetadata {
                 path,
                 Operation::Metadata,
                 FailureClass::Cancelled,
+            )));
+        }
+        if mutation.has_read_only_fields() {
+            return Err(MetadataWriteFailure::Refused(entry_failure(
+                path,
+                Operation::Metadata,
+                FailureClass::Unsupported,
             )));
         }
         match mutation {
@@ -528,6 +532,17 @@ fn not_applicable<T>(mode: ObservationMode) -> MetadataObservation<T> {
     }
 }
 
+/// The four timestamps of one inline observation, preserving SMB `ChangeTime` as `changed`.
+pub(super) fn inline_timestamps(inline: &CifsInlineMetadata) -> TimestampMetadata {
+    TimestampMetadata {
+        accessed: timestamp(inline.accessed),
+        modified: timestamp(inline.modified),
+        // SMB ChangeTime is POSIX-like ctime (metadata change), not a creation time.
+        changed: timestamp(inline.changed),
+        created: timestamp(inline.created),
+    }
+}
+
 pub(super) fn timestamp(value: std::time::SystemTime) -> Option<StorageTimestamp> {
     let nanos = match value.duration_since(std::time::UNIX_EPOCH) {
         Ok(duration) => i128::try_from(duration.as_nanos()).ok()?,
@@ -575,7 +590,9 @@ mod tests {
 
     use smb_domain::error::NetworkFailure;
 
-    use crate::model::BackendKind;
+    use crate::backend::source::{CifsReadCursor, CifsReadSource, CifsSourceProtocol};
+    use crate::model::{BackendKind, IdentityStrength};
+    use crate::storage::ReadSource;
 
     use super::*;
 
@@ -584,7 +601,26 @@ mod tests {
         network_metadata: bool,
         network_acl: bool,
         acl_calls: AtomicUsize,
+        file_id: Option<u64>,
+        change_time: std::time::Duration,
         sets: std::sync::Mutex<Vec<TimestampMetadata>>,
+    }
+
+    #[async_trait]
+    impl CifsSourceProtocol for ProbeProtocol {
+        async fn describe(&self, path: &StoragePath) -> smb_domain::Result<CifsInlineMetadata> {
+            let mut first = self.metadata(path).await?;
+            first.changed = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+            first.facts.identity = bytes::Bytes::from_static(b"earlier-version");
+            Ok(first)
+        }
+
+        async fn open(
+            &self,
+            _path: &StoragePath,
+        ) -> smb_domain::Result<(Box<dyn CifsReadCursor>, CifsSourceFacts)> {
+            panic!("metadata observation must not open a read cursor")
+        }
     }
 
     #[async_trait]
@@ -600,11 +636,12 @@ mod tests {
                     kind: crate::model::EntryKind::File,
                     size: 4,
                     identity: bytes::Bytes::from_static(b"source-version"),
-                    file_id: None,
+                    file_id: self.file_id,
                     maximum_read_chunk: 1024,
                 },
                 accessed: std::time::UNIX_EPOCH,
                 modified: std::time::UNIX_EPOCH,
+                changed: std::time::UNIX_EPOCH + self.change_time,
                 created: std::time::UNIX_EPOCH,
                 readonly: None,
                 reparse_point: false,
@@ -710,6 +747,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stable_file_id_keeps_both_change_times_for_the_transfer_check()
+    -> Result<(), Box<dyn StdError>> {
+        let protocol = Arc::new(ProbeProtocol {
+            file_id: Some(42),
+            change_time: std::time::Duration::from_secs(2),
+            ..ProbeProtocol::default()
+        });
+        let identity = BackendIdentity::new(BackendKind::Cifs, "test")?;
+        let source = CifsReadSource::new(Arc::clone(&protocol), identity.clone());
+        let adapter = CifsMetadata::new(protocol, identity);
+        let path = StoragePath::new("source")?;
+        let descriptor = source.describe(&path).await?;
+        assert_eq!(
+            descriptor.source_identity.strength(),
+            IdentityStrength::StableWithinBackend
+        );
+        let before = descriptor
+            .inline_timestamps
+            .ok_or("missing CREATE timestamps")?;
+        let plan = adapter
+            .copied_metadata_observation_plan()
+            .ok_or("missing plan")?;
+        let observed = adapter
+            .observe_bound(&path, &descriptor.source_identity, plan)
+            .await?;
+        let after = observed
+            .timestamps()
+            .value()
+            .ok_or("missing bound timestamps")?;
+        assert_eq!(before.modified, timestamp(std::time::UNIX_EPOCH));
+        assert_eq!(after.modified, before.modified);
+        assert_eq!(
+            before.changed.map(StorageTimestamp::unix_nanos),
+            Some(1_000_000_000)
+        );
+        assert_eq!(
+            after.changed.map(StorageTimestamp::unix_nanos),
+            Some(2_000_000_000)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn copied_timestamps_are_bound_to_the_observed_source_version()
     -> Result<(), Box<dyn std::error::Error>> {
         let protocol = Arc::new(ProbeProtocol::default());
@@ -758,12 +838,21 @@ mod tests {
                 1_700_000_001_123_456_700,
                 TimePrecision::HundredNanoseconds,
             )?),
+            changed: None,
             created: None,
         };
         let cancel = tokio_util::sync::CancellationToken::new();
         adapter
             .apply(&path, MetadataMutation::Timestamps(value), cancel.clone())
             .await?;
+        let readonly = TimestampMetadata {
+            changed: value.modified,
+            ..value
+        };
+        assert!(
+            matches!(adapter.apply(&path, MetadataMutation::Timestamps(readonly), cancel.clone()).await,
+            Err(StorageRoleFailure::Entry(error)) if error.class() == FailureClass::Unsupported)
+        );
         let update = timestamp_update(value)?;
         assert_eq!(update.accessed, None);
         assert_eq!(update.created, None);
@@ -854,6 +943,45 @@ mod tests {
             }
         ));
         assert_eq!(protocol.acl_calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn change_time_is_observed_as_changed_not_created() -> Result<(), Box<dyn StdError>> {
+        let change_time = std::time::Duration::from_secs(1_700_000_000);
+        let protocol = Arc::new(ProbeProtocol {
+            change_time,
+            ..ProbeProtocol::default()
+        });
+        let adapter = CifsMetadata::new(
+            Arc::clone(&protocol),
+            BackendIdentity::new(crate::model::BackendKind::Cifs, "test")?,
+        );
+        assert_eq!(
+            adapter
+                .observation_capabilities()
+                .timestamp_field_support(crate::model::TimestampField::Changed),
+            crate::model::ObservationSupport::Supported
+        );
+        let path = StoragePath::new("file")?;
+        let inline = protocol.metadata(&path).await?;
+        let observed = adapter
+            .observe_inline(
+                &path,
+                ObservationPlan::default().with_timestamps(ObservationMode::Required),
+                inline,
+            )
+            .await?;
+        let times = observed
+            .timestamps()
+            .value()
+            .ok_or("timestamps were requested")?;
+        assert_eq!(
+            times.changed,
+            timestamp(std::time::UNIX_EPOCH + change_time)
+        );
+        assert_eq!(times.created, timestamp(std::time::UNIX_EPOCH));
+        assert_ne!(times.changed, times.created);
         Ok(())
     }
 }

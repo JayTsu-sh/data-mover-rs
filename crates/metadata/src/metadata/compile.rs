@@ -8,12 +8,14 @@ use super::{
     RefusalCause, SemanticLoss, SkippedFamily, TimestampTargetCapability, ValueTarget,
 };
 use crate::model::{
-    EntryKind, MetadataObservation, StorageTimestamp, TimePrecision, TimestampMetadata,
-    without_unowned_set_id,
+    EntryKind, FailureClass, MetadataObservation, StorageTimestamp, TimePrecision,
+    TimestampMetadata, Transience, without_unowned_set_id,
 };
 use crate::storage::MetadataMutation;
 
 /// Compiles captured copy facts without fabricating numeric owner/group IDs.
+/// A partial timestamp observation must include mtime when the copy requires it and the
+/// target stores it. Scans and explicit metadata updates may still use individual fields.
 /// Directory setgid controls inheritance; file set-id requires the corresponding owner.
 ///
 /// # Errors
@@ -25,6 +27,32 @@ pub fn compile_copied_metadata_plan(
     auto_acl_mapping: bool,
     entry_kind: EntryKind,
 ) -> Result<MetadataPlan, MetadataPlanError> {
+    let policy = request.policies.get(MetadataFamily::Timestamps);
+    if policy != MetadataPolicy::Omit
+        && let TimestampTargetCapability::Supported(target) = request.target.timestamps
+        && target.modified
+        && let Some(times) = request.observations.timestamps().value()
+        && times.modified.is_none()
+    {
+        // A usable atime/ctime can coexist with the failure to obtain mtime.
+        // Preserve its cause just as for a failed family without a partial value.
+        let failure = request
+            .observations
+            .failures()
+            .find(|failure| failure.family == MetadataFamily::Timestamps)
+            .map(|failure| (failure.class, failure.transience))
+            .or_else(|| {
+                (policy != MetadataPolicy::BestEffort && *times != NO_TIMES)
+                    .then_some((FailureClass::Protocol, Transience::Permanent))
+            });
+        if let Some((class, transience)) = failure {
+            return Err(MetadataPlanError::new(
+                MetadataFamily::Timestamps,
+                policy,
+                RefusalCause::SourceObservationFailed { class, transience },
+            ));
+        }
+    }
     let mut plan = compile_copied_observations(
         request,
         mode_without_ownership,
@@ -364,6 +392,7 @@ fn compile_ownership(
 const NO_TIMES: TimestampMetadata = TimestampMetadata {
     accessed: None,
     modified: None,
+    changed: None,
     created: None,
 };
 
@@ -442,6 +471,7 @@ fn compile_timestamps(
             SemanticLoss::ModifiedTimestampDropped,
             &mut losses,
         ),
+        changed: None,
         created: map_timestamp(
             value.created,
             target.created,
@@ -450,14 +480,8 @@ fn compile_timestamps(
             &mut losses,
         ),
     };
-    if losses.is_empty() && mapped == NO_TIMES {
-        // The source gave no time at all (an S3 server that sent no `Last-Modified`): nothing to
-        // carry, and nothing to report as applied.
-        plan.mappings.push(FamilyMapping {
-            family,
-            decision: MappingDecision::NotApplicable,
-        });
-        return Ok(());
+    if mapped == NO_TIMES {
+        return drop_with_losses(plan, family, policy, losses);
     }
     if losses.is_empty() {
         exact(plan, family, MetadataMutation::Timestamps(mapped));
@@ -584,6 +608,15 @@ fn drop_with_losses(
     losses: Vec<SemanticLoss>,
 ) -> Result<(), MetadataPlanError> {
     match policy {
+        // Nothing to lose — no value was there to drop — so nothing for a policy to refuse, and
+        // "lossy" or "omitted" would both misreport it.
+        _ if losses.is_empty() => {
+            plan.mappings.push(FamilyMapping {
+                family,
+                decision: MappingDecision::NotApplicable,
+            });
+            Ok(())
+        }
         MetadataPolicy::AllowKnownLoss | MetadataPolicy::BestEffort => {
             plan.losses
                 .0
@@ -591,15 +624,6 @@ fn drop_with_losses(
             plan.mappings.push(FamilyMapping {
                 family,
                 decision: MappingDecision::Lossy(losses),
-            });
-            Ok(())
-        }
-        // Nothing to lose — no value was there to drop — so nothing for a policy to refuse, and
-        // "lossy" or "omitted" would both misreport it.
-        _ if losses.is_empty() => {
-            plan.mappings.push(FamilyMapping {
-                family,
-                decision: MappingDecision::NotApplicable,
             });
             Ok(())
         }

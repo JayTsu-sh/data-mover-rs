@@ -106,16 +106,21 @@ pub(super) fn plan_request(
             plan.automatic_interval = Some(interval);
         }
     }
-    if request.transfer_policy == TransferPolicy::Checkpointed
-        && !destination.resumable_at_destination()
-    {
-        // Nothing is looked for or kept at the destination: the prepare restarts (`resumable` in
-        // `at_destination::prepare` follows from these two), every attempt starts from zero, and
-        // the outcome says why whatever the size or route.
-        plan.recovery_enabled = false;
-        plan.automatic_interval = None;
-        plan.effective_recovery = EffectiveRecovery::UnsupportedByDestination;
+    if request.transfer_policy == TransferPolicy::Checkpointed {
+        if destination.resumable_at_destination() {
+            plan.discovery = super::at_destination::Discovery {
+                resumable: native_pair.is_some()
+                    || plan.recovery_enabled
+                    || plan.automatic_interval.is_some(),
+                checkpoint_hash: destination.supports_hash_checkpoint(),
+            };
+        } else {
+            plan.recovery_enabled = false;
+            plan.automatic_interval = None;
+            plan.effective_recovery = EffectiveRecovery::UnsupportedByDestination;
+        }
     }
+    plan.discovery.validate_source(descriptor)?;
     Ok((plan, native_pair))
 }
 
@@ -227,6 +232,7 @@ pub(super) fn plan_transfer(
     })?;
     let chunk_bytes = backend_chunk_bytes.max(1);
     Ok(TransferPlan {
+        discovery: super::at_destination::Discovery::default(),
         data_path: if native {
             TransferDataPath::Native
         } else {

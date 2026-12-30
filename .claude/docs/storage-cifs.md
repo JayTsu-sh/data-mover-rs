@@ -99,11 +99,12 @@ legacy `CifsStorage` 的能力在 role-based backend 里的去向 —— 有对�
   根身份不随列举能力探测变化；替换根仍须通过原生 ID 比对被识别。
   **变更检测与身份分离，但 `expected_source` 只比身份**：身份跨 rename **和跨编辑**都稳定
   (`source_tests::a_file_id_makes_the_identity_rename_stable`)，这正是 rename 检测要的性质；
-  代价是 describe→open 之间源被原地编辑时 CIFS 不再报 `Conflict`
+  仅用 `expected_source` 打开文件时，describe→open 之间的原地编辑不会触发 `Conflict`
   (`source_tests::with_a_file_id_an_edited_source_still_opens_because_identity_is_the_file_id`)。
-  NFS / Local 用 fh / dev+ino 做身份，本来就是这个语义；CIFS 此前靠 `len+written+changed`
-  才有那道检查。`content_version` (= `identity_bytes`) 现在只进恢复绑定 (`engine.rs:1107`)；
-  把它接进 `ReadRequest::expected_source` / `observe_bound` 是跨后端的模型工作，未做。
+  自动传输的 `ReadSource::describe` 同时从 CREATE 响应提取 `content_version` 和内联时间戳。
+  在复用断点前，传输引擎核对描述符与绑定观测的 LastWriteTime 和 ChangeTime。
+  只要双方都提供的任一值不同，即使 File ID 相同也会返回源端 `Conflict`。
+  这项检查无法覆盖最后一次观测之后发生的改写。
   **仍未覆盖**：ONTAP share 经 junction 跨卷时两个卷的 file id 理论上可碰撞；QFid 同时回
   `volume_id`，`ResourceMetadata::volume_id()` 已暴露但列举侧 (`FileIdFull`) 没有，所以身份
   暂不掺 volume id。要验证请在含 junction 的 share 上比对 `volume_id`。
@@ -113,7 +114,7 @@ legacy `CifsStorage` 的能力在 role-based backend 里的去向 —— 有对�
   同步读取。快照是 open 时刻的，写后不刷新 —— staged `size()` 每次重新 open 所以仍然新鲜；
   需要写后新值的路径用 `metadata()` (保留两次查询)。`Metadata::observe` 的 inline 记录
   (`CifsInlineMetadata.readonly`) 因此在 metadata 路径也有值了；但 `Namespace::Stat` 走的是
-  `describe` → `CifsSourceFacts`，没有 readonly 字段，`inline_mode` 仍只在 list 路径有。
+  `opened_entry` → `CifsSourceFacts`，没有 readonly 字段，`inline_mode` 仍只在 list 路径有。
 - **升级影响 (一次性，必读)**：CIFS 身份的 `identity_key` 变了 (strength tag 与字节都不同)，
   `content_version` 从 `None` 变为 `Some`。
   (1) (历史，本地恢复存储已在 ADR-0006 C21 删除) 恢复记录按 recovery binding 的哈希做 key (当时 `engine.rs` `recovery_store::open_existing(binding)`)，
@@ -127,6 +128,9 @@ legacy `CifsStorage` 的能力在 role-based backend 里的去向 —— 有对�
 - 目录列举带回 `FILE_DIRECTORY_INFORMATION` 里已有的四个时间戳，挂在
   `SourceDescriptor::inline_timestamps` 上；`ObservationPlan` 只要时间戳时，遍历直接用它，
   不再对每个条目多发一次 `Metadata::observe` (N+1 → 1)。
+  `ChangeTime` 映射到只读 `changed`，`CreationTime` 映射到 `created`。
+  `make e2e-cifs` 的 `real_share_namespace_verbs_roundtrip` 写入独立创建时间，
+  核对列举、绑定观察的时间值和 stat 身份。断言失败时先尝试清理独占目录并关闭客户端，再继续抛出原始失败。
 - 无 `check_connectivity`：连接阶段 `connect_share` 已经做了认证 + tree connect，丢的只是
   会话建立之后的健康探测。`probe_server_time` 则**不是回归** —— legacy `CifsStorage` 从来没有
   这个方法 (旧 `src/cifs.rs` 零命中)，它是 D7 的要求项；真实环境证据那节也已论证不需要它。
@@ -291,7 +295,8 @@ result
 - timestamps 来自 inline metadata，精度为 SMB FILETIME 的 100ns。
 - 普通 `transfer()` 自动复制 mtime（Checkpointed / AtomicReplace 均支持），不自动复制
   atime、creation time 或 ChangeTime。跨协议纳秒时间向下对齐到 100ns，报告精度损失。
-- 元数据观察通过同次查询的 size/written/changed 绑定已描述的 source identity；源版本改变则拒绝。
+- 绑定观测先核对源身份。无 File ID 时身份包含路径和 size/written/changed。
+  有 File ID 时只按 ID 绑定，传输引擎在元数据规划成功后核对两次观测的 written/changed。
 - 先完成数据写入并关闭写句柄、执行可选读回校验，再在 stage 上应用 mtime，最后 rename。
   Checkpointed 在元数据应用后再次 FLUSH；AtomicReplace 不增加 FLUSH。
 - 文件和目录可显式调用 `Metadata::apply(Timestamps)`；目录不创建 stage、不自动递归修正时间。

@@ -278,6 +278,7 @@ impl<P: S3Protocol + 'static> ReadSource for S3ReadSource<P> {
             inline_timestamps: facts.last_modified.map(|modified| TimestampMetadata {
                 accessed: None,
                 modified: Some(modified),
+                changed: None,
                 created: None,
             }),
             inline_mode: None,

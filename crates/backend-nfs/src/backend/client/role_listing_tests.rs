@@ -101,7 +101,8 @@ fn a_listed_childs_ownership_and_times_are_what_a_getattr_reports() {
                 Some(TimestampMetadata {
                     accessed: getattr.atime.and_then(nfs_timestamp),
                     modified: getattr.mtime.and_then(nfs_timestamp),
-                    created: getattr.ctime.and_then(nfs_timestamp),
+                    changed: getattr.ctime.and_then(nfs_timestamp),
+                    created: None,
                 }),
                 "{context}"
             );
@@ -836,6 +837,7 @@ fn v4_listing_omissions_do_not_create_zero_permission_or_timestamp_evidence() {
         .timestamps
         .unwrap_or_else(|| panic!("missing timestamp projection"));
     assert_eq!(times.modified, None);
+    assert_eq!(times.changed, None);
     assert_eq!(times.created, None);
     let metadata = role_metadata::metadata_inline(Bytes::from_static(b"handle"), &attrs, false);
     assert_eq!(metadata.mode, None);
@@ -856,5 +858,6 @@ fn v4_listing_omissions_do_not_create_zero_permission_or_timestamp_evidence() {
         .timestamps
         .unwrap_or_else(|| panic!("missing timestamp projection"));
     assert_eq!(times.modified, nfs_timestamp(0));
-    assert_eq!(times.created, nfs_timestamp(0));
+    assert_eq!(times.changed, nfs_timestamp(0));
+    assert_eq!(times.created, None);
 }

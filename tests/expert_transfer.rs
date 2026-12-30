@@ -85,7 +85,7 @@ async fn expert_source_and_destination_share_verified_publication_lifecycle() ->
     let destination = ExpertDestinationSession::prepare(
         ExpertDestinationRequest::new(
             observation,
-            source.offer().maximum_chunk_bytes,
+            source.offer(),
             destination_storage,
             StoragePath::new("published.bin")?,
             CancellationToken::new(),
@@ -134,34 +134,32 @@ async fn expert_destination_checkpoints_only_multi_source_chunk_payloads() -> Te
     let source_storage = local_storage(source_root.path()).await?;
     let destination_storage = local_storage(destination_root.path()).await?;
 
-    let large = ExpertDestinationSession::prepare(
-        ExpertDestinationRequest::new(
-            observe(&source_storage, "large.bin").await?,
-            64 * 1024,
-            destination_storage.clone(),
-            StoragePath::new("large.bin")?,
-            CancellationToken::new(),
+    for (name, recoverable) in [("large.bin", true), ("small.bin", false)] {
+        let entry = observe(&source_storage, name).await?;
+        let offer = ExpertSourceSession::open(
+            ExpertSourceRequest::new(
+                source_storage.clone(),
+                entry.clone(),
+                CancellationToken::new(),
+            )
+            .with_maximum_chunk_bytes(NonZeroUsize::new(64 * 1024).ok_or("chunk")?),
         )
-        .with_identity_override(TransferIdentity::from_label("expert-recoverable")?)
-        .with_transfer_policy(TransferPolicy::Checkpointed),
-    )
-    .await?;
-    assert!(large.recovery_enabled());
-    large.discard().await?;
-
-    let small = ExpertDestinationSession::prepare(
-        ExpertDestinationRequest::new(
-            observe(&source_storage, "small.bin").await?,
-            64 * 1024,
-            destination_storage,
-            StoragePath::new("small.bin")?,
-            CancellationToken::new(),
+        .await?
+        .offer();
+        let session = ExpertDestinationSession::prepare(
+            ExpertDestinationRequest::new(
+                entry,
+                offer,
+                destination_storage.clone(),
+                StoragePath::new(name)?,
+                CancellationToken::new(),
+            )
+            .with_identity_override(TransferIdentity::from_label(name)?)
+            .with_transfer_policy(TransferPolicy::Checkpointed),
         )
-        .with_identity_override(TransferIdentity::from_label("expert-ephemeral")?)
-        .with_transfer_policy(TransferPolicy::Checkpointed),
-    )
-    .await?;
-    assert!(!small.recovery_enabled());
-    small.discard().await?;
+        .await?;
+        assert_eq!(session.recovery_enabled(), recoverable, "{name}");
+        session.discard().await?;
+    }
     Ok(())
 }
