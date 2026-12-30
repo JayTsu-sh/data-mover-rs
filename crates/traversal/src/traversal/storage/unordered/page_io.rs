@@ -90,34 +90,31 @@ async fn run(
             {
                 return None;
             }
-            let result = match &shared.controlled_recovery {
-                Some(connection) => {
-                    let state = controlled?;
-                    read::observation(
-                        connection,
-                        shared,
-                        *pending,
-                        state.generation.as_ref(),
-                        state.facts.child(place, &state.consumer),
-                    )
-                    .await
-                }
-                None => {
-                    let plan = shared.policy.observation_plan_for(&pending.descriptor);
-                    observe(
-                        shared.namespace.as_ref(),
-                        shared.metadata.as_ref(),
-                        *pending,
-                        plan,
-                        shared.request.latest_metadata_only,
-                        halt,
-                        controlled.map(|state| ConsumerObservation {
-                            requirements: shared.policy.requirements,
-                            facts: state.facts.child(place, &state.consumer),
-                        }),
-                    )
-                    .await
-                }
+            let result = if let Some(connection) = &shared.controlled_recovery {
+                let state = controlled?;
+                read::observation(
+                    connection,
+                    shared,
+                    *pending,
+                    state.generation.as_ref(),
+                    state.facts.child(place, &state.consumer),
+                )
+                .await
+            } else {
+                let plan = shared.policy.observation_plan_for(&pending.descriptor);
+                observe(
+                    shared.namespace.as_ref(),
+                    shared.metadata.as_ref(),
+                    *pending,
+                    plan,
+                    shared.request.latest_metadata_only,
+                    halt,
+                    controlled.map(|state| ConsumerObservation {
+                        requirements: shared.policy.requirements,
+                        facts: state.facts.child(place, &state.consumer),
+                    }),
+                )
+                .await
             };
             if let Some(controlled) = controlled {
                 if shared.controlled_recovery.is_none() {

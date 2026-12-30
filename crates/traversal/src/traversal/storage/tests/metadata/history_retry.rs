@@ -148,7 +148,7 @@ async fn reconnect_preserves_first_seen_order_for_overlapping_version_failures()
                 }
                 TraversalItem::ConsumerEntry(work) => {
                     feedback.push((work.0, true));
-                    got.push("entry".to_owned())
+                    got.push("entry".to_owned());
                 }
                 _ => panic!("unexpected {item:?}"),
             }

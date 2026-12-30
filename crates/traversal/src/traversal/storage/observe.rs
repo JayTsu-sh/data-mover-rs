@@ -182,6 +182,7 @@ async fn observe_history(
                     metadata::merge(inline.clone(), observed.observations, requested),
                 )
             });
+        let listed = inline.timestamps().value().copied();
         let mut metadata = match observed {
             Ok(observed) => observed,
             Err(StorageRoleFailure::Entry(failure)) => metadata::merge(
@@ -198,7 +199,7 @@ async fn observe_history(
                 });
             }
         };
-        preserve_record_timestamp(&mut metadata, record, plan);
+        preserve_listed_time(&mut metadata, listed, plan);
         let failures = super::output::metadata_failures(path, &version, &metadata);
         if let Some(register) = &register {
             // The page owns these facts even if the next read never returns.
@@ -220,18 +221,7 @@ async fn observe_history(
             }
         },
     };
-    // The current version's time could not be observed: the key keeps the one its listing gave,
-    // as a key without a history would (its entry never goes without a time the listing had).
-    if metadata.timestamps().value().is_none()
-        && plan.timestamps() != ObservationMode::Omit
-        && let Some(value) = descriptor.inline_timestamps
-    {
-        metadata.retain_failure(crate::model::MetadataFamily::Timestamps);
-        metadata.set_timestamps(MetadataObservation::Value {
-            value,
-            provenance: MetadataProvenance::Inline,
-        });
-    }
+    preserve_listed_time(&mut metadata, descriptor.inline_timestamps, plan);
     descriptor.listing.history = Some(history);
     assemble(descriptor, metadata, None).map_err(|mut error| {
         for failure in error.observations {
@@ -244,23 +234,20 @@ async fn observe_history(
     })
 }
 
-fn preserve_record_timestamp(
+/// Keep listed times alongside a failed history observation, including the
+/// current key's fallback when no current record supplied a timestamp.
+fn preserve_listed_time(
     metadata: &mut MetadataObservations,
-    record: &VersionRecord,
+    listed: Option<TimestampMetadata>,
     plan: ObservationPlan,
 ) {
     if plan.timestamps() != ObservationMode::Omit
         && metadata.timestamps().value().is_none()
-        && let Some(modified) = record.modified()
+        && let Some(value) = listed
     {
         metadata.retain_failure(crate::model::MetadataFamily::Timestamps);
         metadata.set_timestamps(MetadataObservation::Value {
-            value: TimestampMetadata {
-                accessed: None,
-                modified: Some(modified),
-                changed: None,
-                created: None,
-            },
+            value,
             provenance: MetadataProvenance::Inline,
         });
     }
