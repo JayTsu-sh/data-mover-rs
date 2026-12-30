@@ -67,15 +67,16 @@ impl Listed {
 pub(in crate::traversal::storage) fn observe_listed(
     metadata_role: &dyn Metadata,
     mut descriptor: SourceDescriptor,
-    plan: ObservationPlan,
+    read: super::ReadPlan,
 ) -> Listed {
     if let Some(marker) = descriptor.listing.directory_marker.take() {
-        return marker::listed(metadata_role, descriptor, *marker, plan);
+        return marker::listed(metadata_role, descriptor, *marker, read);
     }
     if descriptor.kind == EntryKind::Symlink {
         return Listed::pending(descriptor);
     }
-    match metadata_without_io(metadata_role, plan, &descriptor) {
+    let plan = read.plan;
+    match metadata_without_io(metadata_role, read, &descriptor) {
         Some(Ok(metadata)) => {
             if plan != ObservationPlan::default()
                 && let Some(history) = descriptor.listing.history.as_deref_mut()

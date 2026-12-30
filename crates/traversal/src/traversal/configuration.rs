@@ -75,7 +75,7 @@ pub(super) fn filter_dependencies(
 pub(super) fn validate(
     request: &TraversalRequest,
     capabilities: MetadataCapabilities,
-) -> Result<MetadataRequirements, TraversalConfigurationError> {
+) -> Result<(MetadataRequirements, TimestampFields), TraversalConfigurationError> {
     let (requirements, fields) = filter_dependencies(request);
     for family in requirements.iter() {
         if request.observation_plan.mode(family) == ObservationMode::Omit {
@@ -94,7 +94,7 @@ pub(super) fn validate(
             return Err(TraversalConfigurationError::UnsupportedMetadata(family));
         }
     }
-    Ok(requirements)
+    Ok((requirements, fields))
 }
 
 #[cfg(test)]
@@ -215,7 +215,7 @@ mod tests {
                         ))
                     );
                 } else {
-                    assert_eq!(result, Ok(family));
+                    assert_eq!(result, Ok((family, expected)));
                 }
             }
         }

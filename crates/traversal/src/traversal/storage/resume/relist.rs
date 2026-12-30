@@ -180,7 +180,7 @@ async fn decide_pending(
         Listed::Observed(result) => result,
         Listed::Unobserved(job) if hint.is_none() && job.rejection.is_none() => return Ok(None),
         Listed::Unobserved(pending) => {
-            let plan = shared.policy.observation_plan;
+            let plan = shared.policy.observation_plan_for(&pending.descriptor);
             observe(
                 shared.namespace.as_ref(),
                 shared.metadata.as_ref(),

@@ -1,12 +1,12 @@
 //! Reuse listed observations, authorize additional calls, and validate required results.
 
-use super::{ObservationError, ObservationFailure, entry_failure};
+use super::{ObservationError, ObservationFailure, ReadPlan, entry_failure};
 
 use crate::model::{
     EntryOperationFailure, FailureClass, MetadataCapabilities, MetadataFamily as F,
     MetadataObservation as O, MetadataObservationParts, MetadataObservations, MetadataProvenance,
     ObservationMode as M, ObservationPlan, ObservationSupport as S, Operation, StorageTimestamp,
-    TimestampMetadata, Transience,
+    TimestampField, TimestampFields, TimestampMetadata, Transience,
 };
 use crate::storage::{Metadata, SourceDescriptor, StorageRoleFailure};
 
@@ -121,19 +121,27 @@ fn reusable<T>(value: &O<T>) -> bool {
     matches!(value, O::Value { .. } | O::NotApplicable | O::Failed { .. })
 }
 
-fn family_reusable(metadata: &MetadataObservations, family: F) -> bool {
+fn family_reusable(metadata: &MetadataObservations, family: F, fields: TimestampFields) -> bool {
     match family {
         F::Acl => reusable(metadata.acl()),
         F::Xattrs => reusable(metadata.xattrs()),
         F::Tags => reusable(metadata.tags()),
         F::OwnershipMode => reusable(metadata.ownership_mode()),
-        F::Timestamps => reusable(metadata.timestamps()),
+        F::Timestamps => match metadata.timestamps() {
+            O::Value { value, .. } => fields.iter().all(|field| match field {
+                TimestampField::Modified => value.modified.is_some(),
+                TimestampField::Accessed => value.accessed.is_some(),
+                TimestampField::Created => value.created.is_some(),
+                TimestampField::Changed => value.changed.is_some(),
+            }),
+            other => reusable(other),
+        },
     }
 }
 
 /// Only requested, still missing, potentially supported families may cause I/O.
 pub(super) fn io_plan(
-    plan: ObservationPlan,
+    ReadPlan { plan, fields }: ReadPlan,
     metadata: &MetadataObservations,
     capabilities: MetadataCapabilities,
 ) -> ObservationPlan {
@@ -141,7 +149,7 @@ pub(super) fn io_plan(
         .into_iter()
         .fold(ObservationPlan::default(), |result, family| {
             if plan.mode(family).permits_io()
-                && !family_reusable(metadata, family)
+                && !family_reusable(metadata, family, fields)
                 && !matches!(
                     capabilities.support(family),
                     S::Unsupported | S::NotApplicable
@@ -179,7 +187,31 @@ pub(super) fn merge(
         inline.ownership_mode = observed.ownership_mode;
     }
     if requested.timestamps() != M::Omit {
-        inline.timestamps = observed.timestamps;
+        match (&inline.timestamps, observed.timestamps) {
+            (
+                O::Value { value: listed, .. },
+                O::Value {
+                    mut value,
+                    provenance,
+                },
+            ) => {
+                value.accessed = value.accessed.or(listed.accessed);
+                value.modified = value.modified.or(listed.modified);
+                value.changed = value.changed.or(listed.changed);
+                value.created = value.created.or(listed.created);
+                inline.timestamps = O::Value { value, provenance };
+            }
+            (O::Value { .. }, other) if requested.timestamps() == M::BestEffort => {
+                if let O::Failed { class, transience } = other {
+                    inline.retain_failure_summary(crate::model::MetadataObservationFailure {
+                        family: F::Timestamps,
+                        class,
+                        transience,
+                    });
+                }
+            }
+            (_, other) => inline.timestamps = other,
+        }
     }
     inline
 }
@@ -349,11 +381,12 @@ fn validate_required(
     Ok(())
 }
 
-pub(crate) fn without_io(
+pub(in crate::traversal::storage) fn without_io(
     role: &dyn Metadata,
-    plan: ObservationPlan,
+    read: ReadPlan,
     descriptor: &SourceDescriptor,
 ) -> Option<Result<MetadataObservations, ObservationError>> {
+    let plan = read.plan;
     if plan == ObservationPlan::default() {
         return Some(Ok(MetadataObservations::default()));
     }
@@ -365,12 +398,12 @@ pub(crate) fn without_io(
             history
                 .records()
                 .iter()
-                .any(|record| super::record_needs_role(plan, record))
+                .any(|record| super::record_needs_role(read, record))
         })
     {
         return None;
     }
-    listed_without_io(role, plan, descriptor, Purpose::Output)
+    listed_without_io(role, read, descriptor, Purpose::Output)
 }
 
 #[derive(Clone, Copy)]
@@ -381,20 +414,21 @@ enum Purpose {
 
 /// A filter reads the key's current metadata. Older versions needed only for output must not
 /// delay its decision when the listing already answers those dependencies.
-pub(crate) fn dependency_without_io(
+pub(in crate::traversal::storage) fn dependency_without_io(
     role: &dyn Metadata,
-    plan: ObservationPlan,
+    read: ReadPlan,
     descriptor: &SourceDescriptor,
 ) -> Option<Result<MetadataObservations, ObservationError>> {
-    listed_without_io(role, plan, descriptor, Purpose::Filter)
+    listed_without_io(role, read, descriptor, Purpose::Filter)
 }
 
 fn listed_without_io(
     role: &dyn Metadata,
-    plan: ObservationPlan,
+    read: ReadPlan,
     descriptor: &SourceDescriptor,
     purpose: Purpose,
 ) -> Option<Result<MetadataObservations, ObservationError>> {
+    let plan = read.plan;
     if plan == ObservationPlan::default() {
         return Some(Ok(MetadataObservations::default()));
     }
@@ -417,7 +451,7 @@ fn listed_without_io(
         Ok(metadata) => metadata,
         Err(error) => return Some(Err(listed_rejection(role, descriptor, plan, error))),
     };
-    let pending = io_plan(plan, &metadata, role.observation_capabilities());
+    let pending = io_plan(read, &metadata, role.observation_capabilities());
     if !descriptor.listing.listing_only && pending.permits_io() {
         // A settled required failure rejects the filter even if another dependency
         // needs I/O. Full output still collects independent lookup diagnostics.

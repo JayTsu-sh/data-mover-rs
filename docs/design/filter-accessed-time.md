@@ -122,7 +122,11 @@ missing timestamp into a decision. So the exclude case is decided at the leaf
 
 A pending observation is not a missing value: `DslTraversalFilter::required_metadata()` declares the
 `Timestamps` family whenever either expression references `modified` or `accessed`, so the traversal
-finishes the observation before deciding.
+finishes the observation before deciding. When the role cannot answer the plan from the
+listing, traversal checks the individual filter fields before reusing a partial timestamp value.
+An authorized point lookup fills missing fields and preserves other listed times. An explicit
+listed answer remains final, and `InlineOnly` never authorizes a lookup. For version histories
+only the current version needs the filter fields.
 
 ## Timestamp fields and backend assignments
 

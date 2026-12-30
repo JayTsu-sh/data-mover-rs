@@ -103,11 +103,12 @@ async fn run(
                     .await
                 }
                 None => {
+                    let plan = shared.policy.observation_plan_for(&pending.descriptor);
                     observe(
                         shared.namespace.as_ref(),
                         shared.metadata.as_ref(),
                         *pending,
-                        shared.policy.observation_plan,
+                        plan,
                         shared.request.latest_metadata_only,
                         halt,
                         controlled.map(|state| ConsumerObservation {

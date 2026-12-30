@@ -19,7 +19,7 @@ use super::{
 use crate::model::{
     BackendIdentity, EntryKind, EntryOperationFailure, FailureClass, MAX_HISTORY_RECORDS,
     MetadataFamily, MetadataObservations, MetadataRequirements, ObservationMode, ObservationPlan,
-    ObservationSupport, ObservedEntry, Operation, StoragePath, Transience,
+    ObservationSupport, ObservedEntry, Operation, StoragePath, TimestampFields, Transience,
 };
 use crate::storage::{
     CapabilityUnavailable, DescentHint, Metadata, Namespace, SourceDescriptor, Storage,
@@ -336,13 +336,14 @@ struct Policy {
     /// Families that must settle before a filtered child's decision.
     requirements: MetadataRequirements,
     observation_plan: ObservationPlan,
+    fields: TimestampFields,
     directory_object_metadata: DirectoryObjectMetadata,
 }
 
 impl Policy {
     fn new(
         request: &TraversalRequest,
-        requirements: MetadataRequirements,
+        requirements: (MetadataRequirements, TimestampFields),
         metadata: &dyn Metadata,
     ) -> Self {
         // Known unavailable families cannot justify a call. Keep their completed state in the
@@ -365,13 +366,21 @@ impl Policy {
                 });
         Self {
             filter: request.filter.clone(),
-            requirements,
+            requirements: requirements.0,
+            fields: requirements.1,
             observation_plan,
             directory_object_metadata: request.directory_object_metadata,
         }
     }
 
-    fn observation_plan_for(&self, descriptor: &SourceDescriptor) -> ObservationPlan {
+    fn observation_plan_for(&self, descriptor: &SourceDescriptor) -> observe::ReadPlan {
+        observe::ReadPlan {
+            plan: self.output_plan(descriptor),
+            fields: self.fields,
+        }
+    }
+
+    fn output_plan(&self, descriptor: &SourceDescriptor) -> ObservationPlan {
         if self.directory_object_metadata == DirectoryObjectMetadata::Requested
             || descriptor.kind != EntryKind::File
             || !descriptor.path.names_directory_object()
@@ -405,19 +414,26 @@ impl Policy {
         descriptor: &SourceDescriptor,
     ) -> ListedDependencies {
         let plan = self.observation_plan.only(self.requirements);
-        observe::dependency_without_io(role, plan, descriptor)
-            .transpose()
-            .map_err(|mut error| {
-                if matches!(error.failure, StorageRoleFailure::Entry(_)) {
-                    error.observations.extend(observe::listed_failures(
-                        role,
-                        descriptor,
-                        self.observation_plan_for(descriptor),
-                        plan,
-                    ));
-                }
-                error
-            })
+        observe::dependency_without_io(
+            role,
+            observe::ReadPlan {
+                plan,
+                fields: self.fields,
+            },
+            descriptor,
+        )
+        .transpose()
+        .map_err(|mut error| {
+            if matches!(error.failure, StorageRoleFailure::Entry(_)) {
+                error.observations.extend(observe::listed_failures(
+                    role,
+                    descriptor,
+                    self.output_plan(descriptor),
+                    plan,
+                ));
+            }
+            error
+        })
     }
 
     fn decide(
@@ -455,7 +471,7 @@ impl Shared {
         namespace: Arc<dyn Namespace>,
         metadata: Arc<dyn Metadata>,
         request: TraversalRequest,
-        requirements: MetadataRequirements,
+        requirements: (MetadataRequirements, TimestampFields),
         resume: Option<Resume>,
         probe: Probe,
     ) -> Self {

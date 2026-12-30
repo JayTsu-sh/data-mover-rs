@@ -57,8 +57,29 @@ pub(super) use metadata::{
     dependency_without_io, listed_failures, without_io as metadata_without_io,
 };
 
+/// The role receives family modes. Only the current entry needs the filter's fields.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ReadPlan {
+    pub(super) plan: ObservationPlan,
+    pub(super) fields: crate::model::TimestampFields,
+}
+
+impl ReadPlan {
+    fn for_version(self, record: &VersionRecord) -> Self {
+        if record.is_latest() {
+            self
+        } else {
+            Self {
+                plan: self.plan,
+                ..Self::default()
+            }
+        }
+    }
+}
+
 /// Only modes authorizing additional calls require a version to be observed.
-fn record_needs_role(plan: ObservationPlan, record: &VersionRecord) -> bool {
+fn record_needs_role(read: ReadPlan, record: &VersionRecord) -> bool {
+    let plan = read.plan;
     !record.is_delete_marker()
         && ([
             plan.acl(),
@@ -68,7 +89,13 @@ fn record_needs_role(plan: ObservationPlan, record: &VersionRecord) -> bool {
         ]
         .into_iter()
         .any(ObservationMode::permits_io)
-            || (plan.timestamps().permits_io() && record.modified().is_none()))
+            || (plan.timestamps().permits_io()
+                && (record.modified().is_none()
+                    || read
+                        .for_version(record)
+                        .fields
+                        .iter()
+                        .any(|field| field != crate::model::TimestampField::Modified))))
 }
 
 /// What a record whose observation failed carries: the failure, in every family the plan asked
@@ -108,11 +135,12 @@ async fn observe_history(
     metadata_role: &dyn Metadata,
     mut descriptor: SourceDescriptor,
     mut history: Box<ObjectHistory>,
-    plan: ObservationPlan,
+    read: ReadPlan,
     latest_only: bool,
     cancel: &CancellationToken,
     consumer: Option<ConsumerObservation<'_>>,
 ) -> Result<ObservedEntry, ObservationError> {
+    let plan = read.plan;
     let history_path =
         ObjectHistory::source_path(&descriptor.path, descriptor.kind).map_err(|_| {
             StorageRoleFailure::Entry(super::entry_failure(
@@ -129,7 +157,7 @@ async fn observe_history(
             continue;
         }
         let inline = metadata::record_inline(record.modified(), plan, capabilities);
-        let requested = metadata::io_plan(plan, &inline, capabilities);
+        let requested = metadata::io_plan(read.for_version(record), &inline, capabilities);
         if !requested.permits_io() {
             record.set_metadata(inline);
             continue;
@@ -336,7 +364,7 @@ pub(super) async fn observe(
     namespace: &dyn Namespace,
     metadata_role: &dyn Metadata,
     pending: Pending,
-    plan: ObservationPlan,
+    read: ReadPlan,
     latest_only: bool,
     cancel: &CancellationToken,
     consumer: Option<ConsumerObservation<'_>>,
@@ -350,28 +378,28 @@ pub(super) async fn observe(
         return Err(*error);
     }
     if let Some(marker) = descriptor.listing.directory_marker.take() {
-        return marker::observe(namespace, metadata_role, descriptor, *marker, plan).await;
+        return marker::observe(namespace, metadata_role, descriptor, *marker, read).await;
     }
     if let Some(history) = descriptor.listing.history.take() {
         return observe_history(
             metadata_role,
             descriptor,
             history,
-            plan,
+            read,
             latest_only,
             cancel,
             consumer,
         )
         .await;
     }
-    observe_entry(namespace, metadata_role, descriptor, plan, consumer, None).await
+    observe_entry(namespace, metadata_role, descriptor, read, consumer, None).await
 }
 
 pub(super) async fn observe_entry(
     namespace: &dyn Namespace,
     metadata_role: &dyn Metadata,
     descriptor: SourceDescriptor,
-    plan: ObservationPlan,
+    read: ReadPlan,
     consumer: Option<ConsumerObservation<'_>>,
     cached: Option<&OnceCell<MetadataObservations>>,
 ) -> Result<ObservedEntry, ObservationError> {
@@ -379,7 +407,7 @@ pub(super) async fn observe_entry(
         namespace,
         metadata_role,
         &descriptor,
-        plan,
+        read,
         consumer,
         cached,
     )
@@ -401,12 +429,12 @@ async fn observe_io(
     namespace: &dyn Namespace,
     metadata_role: &dyn Metadata,
     descriptor: &SourceDescriptor,
-    plan: ObservationPlan,
+    read: ReadPlan,
     consumer: Option<ConsumerObservation<'_>>,
     cached: Option<&OnceCell<MetadataObservations>>,
 ) -> Result<(MetadataObservations, Option<SymlinkTarget>), ObservationError> {
-    let read = || async {
-        let values = observe_metadata(metadata_role, descriptor, plan, consumer).await?;
+    let load = || async {
+        let values = observe_metadata(metadata_role, descriptor, read, consumer).await?;
         if descriptor.kind == EntryKind::Symlink
             && let Some(state) = consumer
         {
@@ -420,8 +448,8 @@ async fn observe_io(
         Ok::<_, ObservationError>(values)
     };
     let metadata = match cached {
-        Some(snapshot) => snapshot.get_or_try_init(read).await?.clone(),
-        None => read().await?,
+        Some(snapshot) => snapshot.get_or_try_init(load).await?.clone(),
+        None => load().await?,
     };
     let scoped = |failure| throttling_scoped_to(&descriptor.path, Operation::Observe, failure);
     let target = if descriptor.kind == EntryKind::Symlink {
@@ -667,16 +695,17 @@ mod fact_ownership_tests;
 async fn observe_metadata(
     metadata_role: &dyn Metadata,
     descriptor: &SourceDescriptor,
-    plan: ObservationPlan,
+    read: ReadPlan,
     consumer: Option<ConsumerObservation<'_>>,
 ) -> Result<MetadataObservations, ObservationError> {
     // A throttled request is this child's failure, never the traversal's end (P7 §8).
     let scoped = |failure| throttling_scoped_to(&descriptor.path, Operation::Observe, failure);
-    let metadata = if let Some(metadata) = metadata_without_io(metadata_role, plan, descriptor) {
+    let plan = read.plan;
+    let metadata = if let Some(metadata) = metadata_without_io(metadata_role, read, descriptor) {
         metadata?
     } else {
         let inline = metadata::inline(metadata_role, descriptor, plan)?;
-        let requested = metadata::io_plan(plan, &inline, metadata_role.observation_capabilities());
+        let requested = metadata::io_plan(read, &inline, metadata_role.observation_capabilities());
         // The next await can fail, be cancelled, or lose its result when
         // recovery replaces the lease. Record settled inline facts first.
         if let Some(state) = consumer {

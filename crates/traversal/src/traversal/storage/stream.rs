@@ -360,7 +360,7 @@ pub(super) fn prepare_child(
     let plan = shared.policy.observation_plan_for(&descriptor);
     // Run metadata through the generation-scoped failure signal exactly once.
     // Name-only filters can still reject entries without an observation permit.
-    let recover = generation.is_some() && plan != crate::model::ObservationPlan::default();
+    let recover = generation.is_some() && plan.plan != crate::model::ObservationPlan::default();
     if let Some((decision, metadata)) = decision {
         let path = &descriptor.path;
         page.tally(shared, kind, path, work.child_depth, decision, descent);
