@@ -145,10 +145,26 @@ impl MetadataCapabilities {
         self
     }
 
-    /// Returns support for one family; unspecified families default to `Unknown`.
+    /// Returns effective family support. A backend that can fetch any timestamp
+    /// field can observe the family. Other fields still inherit the declared default.
     #[must_use]
     pub const fn support(self, family: MetadataFamily) -> ObservationSupport {
-        self.families[family as usize]
+        let declared = self.families[family as usize];
+        if matches!(family, MetadataFamily::Timestamps)
+            && !matches!(declared, ObservationSupport::Supported)
+        {
+            let mut index = 0;
+            while index < self.timestamp_fields.len() {
+                if matches!(
+                    self.timestamp_fields[index],
+                    Some(ObservationSupport::Supported)
+                ) {
+                    return ObservationSupport::Supported;
+                }
+                index += 1;
+            }
+        }
+        declared
     }
 
     /// Records support for one timestamp field, e.g. a backend that reports mtime but no atime.
@@ -293,6 +309,35 @@ mod tests {
             capabilities.support(MetadataFamily::Timestamps),
             ObservationSupport::Supported
         );
+    }
+
+    #[test]
+    fn supported_field_enables_the_family_without_enabling_sibling_fields() {
+        use ObservationSupport::{NotApplicable, Supported, Unknown, Unsupported};
+        for default in [Unsupported, NotApplicable, Unknown] {
+            let capabilities = MetadataCapabilities::default()
+                .with_timestamp_field(TimestampField::Accessed, Supported)
+                .with(MetadataFamily::Timestamps, default);
+            assert_eq!(capabilities.support(MetadataFamily::Timestamps), Supported);
+            assert_eq!(
+                capabilities.validate_timestamp_fields(TimestampFields::ACCESSED),
+                Ok(())
+            );
+            assert_eq!(
+                capabilities.timestamp_field_support(TimestampField::Modified),
+                default
+            );
+            assert_eq!(
+                capabilities.validate_timestamp_fields(TimestampFields::MODIFIED),
+                Err(TimestampField::Modified)
+            );
+            assert_eq!(
+                capabilities
+                    .with_timestamp_field(TimestampField::Accessed, Unknown)
+                    .support(MetadataFamily::Timestamps),
+                default
+            );
+        }
     }
 
     #[test]

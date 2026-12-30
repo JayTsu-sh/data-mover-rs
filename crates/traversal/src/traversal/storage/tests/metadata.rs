@@ -53,6 +53,7 @@ enum Reply {
 struct Observed {
     calls: Arc<Mutex<Vec<ObservationPlan>>>,
     support: S,
+    timestamps: S,
     reply: Reply,
     /// When present, the inline-dependent decision must have happened before this call.
     decided: Option<Arc<AtomicUsize>>,
@@ -80,6 +81,7 @@ impl Metadata for Observed {
 
     fn observation_capabilities(&self) -> MetadataCapabilities {
         MetadataCapabilities::default()
+            .with(F::Timestamps, self.timestamps)
             .with(F::Tags, self.support)
             .with(F::OwnershipMode, self.support)
             .with_timestamp_field(crate::model::TimestampField::Modified, S::Supported)
@@ -293,6 +295,7 @@ fn fixture(
             Arc::new(Observed {
                 calls: observations.clone(),
                 support,
+                timestamps: S::Unknown,
                 reply,
                 decided,
             }),
@@ -325,6 +328,48 @@ fn depends(family: F, emit: bool) -> Depends {
         calls: Arc::new(AtomicUsize::new(0)),
         observed_state: Arc::new(Mutex::new(Vec::new())),
     }
+}
+
+#[tokio::test]
+async fn supported_time_field_allows_lookup_even_when_family_default_is_unavailable()
+-> Result<(), Box<dyn std::error::Error>> {
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        for timestamps in [S::Unsupported, S::NotApplicable] {
+            for mode in [M::BestEffort, M::Required, M::InlineOnly] {
+                let mut fixture = fixture(false, S::Supported, Reply::Value, None);
+                fixture.source.metadata = Arc::new(Observed {
+                    calls: fixture.observations.clone(),
+                    support: S::Supported,
+                    timestamps,
+                    reply: Reply::Value,
+                    decided: None,
+                });
+                let filter = crate::DslTraversalFilter::parse(Some("modified < 7d"), None)?
+                    .with_time_anchor(30 * 86400);
+                let request = TraversalRequest::new(StoragePath::root())
+                    .order(order)
+                    .filter(Arc::new(filter))
+                    .observation_plan(ObservationPlan::default().with_timestamps(mode));
+                let (_, outcome) = run(&fixture.source, request).await;
+                let Ok(TraversalOutcome::Completed(done)) = outcome else {
+                    panic!("{outcome:?}")
+                };
+                let calls = fixture
+                    .observations
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if mode == M::InlineOnly {
+                    assert!(calls.is_empty());
+                    assert_eq!(done.totals.emitted, 1);
+                } else {
+                    assert_eq!(*calls, [ObservationPlan::default().with_timestamps(mode)]);
+                    assert_eq!(done.totals.emitted, 0);
+                }
+                assert_eq!(done.totals.failed_children, 0);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]

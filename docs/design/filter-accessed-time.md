@@ -207,8 +207,12 @@ Snapshot format `VERSION` rises to 12 to encode `changed`; v11 snapshots are ref
 `MetadataCapabilities` records per-field support through
 `with_timestamp_field(TimestampField, ObservationSupport)` and
 `timestamp_field_support(TimestampField)` for all four fields. An undeclared field inherits the
-`Timestamps` family support, so existing family-wide declarations keep their meaning for these fields.
-An explicit `Unknown` overrides the family and fails validation. Custom roles that use the
+declared `Timestamps` default. When at least one field explicitly declares `Supported`,
+`support(Timestamps)` returns `Supported` for admission and I/O planning. For example, a
+role with an `Unsupported` default and a supported `Accessed` field may fetch atime in
+`BestEffort` or `Required` mode. `InlineOnly` still forbids a lookup and an undeclared
+`Modified` field still fails filter validation. An explicit `Unknown` overrides the
+default for that field and fails validation. Custom roles that use the
 default `Unknown` must declare support before a filter can depend on even `modified`. Field
 support describes backend capability. It does not guarantee a value on each entry.
 
@@ -233,7 +237,8 @@ The model owns the capability rule. Traversal and consumers share it at their re
   `TraversalConfigurationError::UnsupportedTimestampField(field)` before any listing or metadata I/O.
   Omission of a filter dependency takes precedence. Field validation then runs before the
   required-family check, so even an unsupported timestamp family names the offending filter
-  field. A required family with no field dependency still reports `UnsupportedMetadata`.
+  field. A required family whose effective support is `Unsupported` still reports
+  `UnsupportedMetadata` when no field dependency takes precedence.
 
 After opening the source, consumers must run
 `capabilities.validate_timestamp_fields(filter.required_timestamp_fields())` **before** any
