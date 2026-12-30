@@ -64,6 +64,9 @@ struct Probe {
     /// The clock a resumable traversal reads instead of the system's.
     #[cfg(test)]
     clock: Option<Arc<ManualClock>>,
+    /// Bundle items visited while merging earlier observation failures.
+    #[cfg(test)]
+    diagnostic_visits: Option<Arc<AtomicUsize>>,
     /// A smaller output segment limit so tests can exercise histories with few records.
     #[cfg(test)]
     history_segment: Option<usize>,

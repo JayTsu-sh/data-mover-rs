@@ -151,11 +151,17 @@ pub(super) async fn prepare(
         // If a later read succeeded, the final observation no longer carries
         // the earlier failure. Keep it in the same bundle, before the entry.
         if let Some(bundle) = preparation.items.get_mut(before) {
-            prior.retain(|fact| {
-                !bundle.iter().any(|item| {
-                    matches!(item, TraversalItem::ObservationFailure(other) if other.as_ref() == fact)
-                })
+            let current = bundle.iter().filter_map(|item| {
+                #[cfg(test)]
+                if let Some(visits) = &shared.probe.diagnostic_visits {
+                    visits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                match item {
+                    TraversalItem::ObservationFailure(failure) => Some(failure.as_ref()),
+                    _ => None,
+                }
             });
+            super::diagnostics::retain_new(&mut prior, current);
             if !prior.is_empty() {
                 let mut items: VecDeque<_> = prior
                     .into_iter()

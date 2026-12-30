@@ -161,31 +161,44 @@ struct HistoryListing;
 #[async_trait]
 impl Namespace for HistoryListing {
     fn list(&self, request: ListRequest) -> ListingStream {
-        let mut child = descriptor("file", EntryKind::File);
-        child.inline_timestamps = Some(times());
-        let records = [("old", false, None), ("current", true, times().modified)]
-            .into_iter()
-            .map(|(version, latest, modified)| {
-                VersionRecord::new(
-                    Some(version.to_owned()),
-                    latest,
-                    RecordKind::Object {
-                        size: 3,
-                        etag: version.to_owned(),
-                        modified,
-                    },
-                    child.source_identity.clone(),
-                    None,
-                )
-                .unwrap_or_else(|error| panic!("{error}"))
-            })
-            .collect();
-        child.listing.history = Some(Box::new(
-            ObjectHistory::whole(records, HistoryOrder::Inferred)
-                .unwrap_or_else(|error| panic!("{error}")),
-        ));
-        entries(&request.path, vec![child])
+        history_entries(
+            &request.path,
+            [
+                ("old".to_owned(), false, None),
+                ("current".to_owned(), true, times().modified),
+            ],
+        )
     }
+}
+
+fn history_entries(
+    path: &StoragePath,
+    versions: impl IntoIterator<Item = (String, bool, Option<StorageTimestamp>)>,
+) -> ListingStream {
+    let mut child = descriptor("file", EntryKind::File);
+    child.inline_timestamps = Some(times());
+    let records = versions
+        .into_iter()
+        .map(|(version, latest, modified)| {
+            VersionRecord::new(
+                Some(version.clone()),
+                latest,
+                RecordKind::Object {
+                    size: 3,
+                    etag: version,
+                    modified,
+                },
+                child.source_identity.clone(),
+                None,
+            )
+            .unwrap_or_else(|error| panic!("{error}"))
+        })
+        .collect();
+    child.listing.history = Some(Box::new(
+        ObjectHistory::whole(records, HistoryOrder::Inferred)
+            .unwrap_or_else(|error| panic!("{error}")),
+    ));
+    entries(path, vec![child])
 }
 
 #[tokio::test]
@@ -768,5 +781,6 @@ fn assert_owner_result(items: &[TraversalItem], mode: M, reply: Reply, failed: b
     assert_eq!(errors, expected.as_slice(), "{items:?}");
 }
 
+mod controlled_history;
 mod directory_objects;
 mod observation_failures;

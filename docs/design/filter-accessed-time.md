@@ -171,6 +171,12 @@ Cancellation or an exhausted reconnect window drains those facts. A successful
 retry emits each distinct failure once before the entry. Two children with the
 same failure class retain separate diagnostics.
 
+The consumer keeps a cancellation fallback for every observed failure. Only
+facts that a later read or identity check might replace need a second copy
+for page assembly. A final result carries its own diagnostics. When earlier
+and final observations overlap, traversal compares path, version, family,
+class and transience within that child. It preserves delivery order.
+
 When the destination stores mtime, an automatic or captured copy that requests
 timestamps and lacks mtime propagates any retained timestamp failure, including
 its original retry classification. This applies to BestEffort too. Without such a
@@ -395,6 +401,9 @@ See the [transfer recovery requirements](../architecture/storage-transfer-archit
   filter dependencies, interrupted ownership lookups, recovery and cancellation
   with two concurrent children. It checks the event order, terminal result and
   lookup counts.
+- `traversal/storage/tests/metadata/controlled_history.rs` checks 1,024 to 4,096
+  failed version reads. It counts merge visits without recovery, checks delivery
+  order, and cancels after the first diagnostic with recovery both on and off.
 - `filter/pruning.rs` checks prefix work by counting glob matches at several depths
   and tests inherited matches when short-circuiting skips an undated component.
 ## Acceptance and resource costs
@@ -405,6 +414,12 @@ attributes with the protocol fixture and validate publication and mtime on a rea
 Record device, consumer, nightly and performance evidence for the exact candidate following
 [the acceptance gates](../architecture/acceptance-gates.md). A compiled ignored test supplies
 no device evidence.
+
+For a child with no earlier failures, final diagnostics skip the page merge.
+For overlapping batches, a single failure needs at most one scan. Larger
+batches use a temporary hash set of borrowed keys. Each merge takes expected
+linear time in the two batches and temporary space proportional to the indexed
+batch. The index is discarded before processing the next child.
 
 The DSL collects dependencies once per expression tree at construction. Startup checks at most
 four fields. A bound write preflight scans at most the batch length, without adding locks or

@@ -1,7 +1,9 @@
 //! Register controlled observation facts before the session can seal its diagnostic ledger.
+use std::collections::HashSet;
+
 use super::super::observe::ObservationError;
 use super::super::output::observation_failures;
-use crate::model::{FailureClass, ObservedEntry};
+use crate::model::{FailureClass, MetadataFamily, ObservedEntry, SourceVersion, StoragePath};
 use crate::storage::StorageRoleFailure;
 use crate::traversal::consumer::ConsumerState;
 use crate::traversal::{ObservationFailure, ScanFailure, TraversalItem, TraversalTerminalFailure};
@@ -38,19 +40,57 @@ impl PageFacts {
 }
 
 impl ChildFacts<'_> {
-    pub(in crate::traversal::storage) fn record(self, failures: Vec<ObservationFailure>) {
-        record_metadata(self.consumer, self.unregistered(failures));
+    /// These facts can disappear on a later successful read. Keep a page copy
+    /// for publication as well as the consumer's cancellation fallback.
+    pub(in crate::traversal::storage) fn record(self, mut failures: Vec<ObservationFailure>) {
+        if failures.is_empty() {
+            return;
+        }
+        {
+            let mut page = self.page.0.lock();
+            let pending = page.entry(self.place).or_default();
+            retain_new(&mut failures, pending.iter());
+            pending.extend(failures.iter().cloned());
+        }
+        record_metadata(self.consumer, failures);
     }
 
+    /// The final result already owns its publication copy. Register only the
+    /// cancellation fallback, excluding facts registered during earlier reads.
     fn unregistered(self, mut failures: Vec<ObservationFailure>) -> Vec<ObservationFailure> {
-        if failures.is_empty() {
-            return failures;
+        if !failures.is_empty()
+            && let Some(pending) = self.page.0.lock().get(&self.place)
+        {
+            retain_new(&mut failures, pending.iter());
         }
-        let mut page = self.page.0.lock();
-        let pending = page.entry(self.place).or_default();
-        failures.retain(|failure| !pending.contains(failure));
-        pending.extend(failures.iter().cloned());
         failures
+    }
+}
+
+/// Keep the original order. A retry can overlap an entire version history,
+/// so index the borrowed facts once per merge, scoped to this child.
+pub(super) fn retain_new<'a>(
+    failures: &mut Vec<ObservationFailure>,
+    mut known: impl Iterator<Item = &'a ObservationFailure>,
+) {
+    fn key(f: &ObservationFailure) -> (&StoragePath, &SourceVersion, MetadataFamily, u8, u8) {
+        (
+            &f.path,
+            &f.version,
+            f.family,
+            f.class as u8,
+            f.transience as u8,
+        )
+    }
+    if let [only] = failures.as_slice() {
+        if known.any(|fact| fact == only) {
+            failures.clear();
+        }
+        return;
+    }
+    let seen: HashSet<_> = known.map(key).collect();
+    if !seen.is_empty() {
+        failures.retain(|fact| !seen.contains(&key(fact)));
     }
 }
 
@@ -72,7 +112,10 @@ pub(in crate::traversal::storage) fn record_observation(
     result: Result<&ObservedEntry, &ObservationError>,
 ) {
     match result {
-        Ok(entry) => facts.record(observation_failures(entry)),
+        Ok(entry) => record_metadata(
+            facts.consumer,
+            facts.unregistered(observation_failures(entry)),
+        ),
         Err(error) => {
             record_role_failure(
                 facts.consumer,
