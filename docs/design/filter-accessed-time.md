@@ -256,7 +256,10 @@ changes are accepted rather than bridged:
   snapshots from the source. NFS ctime now populates `changed` and leaves `created`
   empty. Rust callers constructing timestamp literals must supply `changed`,
   using `None` when unobserved. Never write the observed change time back.
-- The traversal checkpoint format stays unchanged. Its DSL selection key uses
+- The traversal checkpoint format stays unchanged. When upgrading from the v2-only
+  DSL implementation at `d59faa7`, restart every scan with a nonempty DSL filter,
+  including name-only and modified-only filters. Unfiltered scans keep the v2 key.
+  The current DSL selection key uses
   `data-mover DSL traversal filter v11` for date exclusions, because v10 could
   emit descendants after an observation failure. It uses v10 if only the include contains
   `dir_date`. Older scans could lose files under an exclude or accept invalid dates.
@@ -274,10 +277,15 @@ changes are accepted rather than bridged:
   rescanned. The mask uses 0 for absent fields and 1 for dependencies, except that
   `InlineOnly` and `BestEffort` use 2 for accessed and changed dependencies. This
   invalidates earlier optional-field scans on all backends because partial NFS timestamps
-  can now change selection. Modified-only scans keep their existing fingerprints.
+  can now change selection. A modified-only dependency keeps its mask value of 1.
+  This preserves neither a v2 filtered selection key nor a family-only fingerprint.
   Without timestamp dependencies this mask is omitted. The DSL version rule still applies.
-- The field list advertises six comparisons. Editors must restrict equality and
-  inequality to absolute dates.
+- The field list advertises six comparisons for both `accessed` and `modified`.
+  Editors must restrict equality and inequality to absolute dates.
+- Upgrade both remote transfer peers together. `ExpertDestinationRequest::new`
+  now takes the source session's complete `ExpertSourceOffer` as its second argument.
+  Forward the opaque `content_version` unchanged. A chunk limit alone cannot identify
+  the version that produced a saved prefix.
 - A reference to `accessed` on a backend without atime is now a hard failure for new jobs and scans
   instead of a silently ineffective condition.
 - Time values are parsed strictly. Previously a trailing unit was truncated away (`12h` meant 12 days,

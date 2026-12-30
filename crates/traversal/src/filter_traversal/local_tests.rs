@@ -673,11 +673,14 @@ async fn fixed_windows_select_real_files_and_refuse_checkpoints_from_another_win
 }
 
 #[tokio::test]
-async fn directory_pruning_refuses_checkpoints_with_the_old_selection_key() -> io::Result<()> {
+async fn traversal_refuses_checkpoints_with_old_dsl_selection_keys() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     std::fs::create_dir(root.path().join("k"))?;
     let anchor = now_secs();
     for (include, exclude, version) in [
+        (Some("name == k"), None, 2),
+        (Some("modified < 7d"), None, 2),
+        (Some("dir_date <= 20240229"), None, 2),
         (None, Some("dir_date == 20240501"), 4),
         (None, Some("dir_date == 20240501"), 10),
         (Some("dir_date <= 20240229 or name == pick"), None, 5),
