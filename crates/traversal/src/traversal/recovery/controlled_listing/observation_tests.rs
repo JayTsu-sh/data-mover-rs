@@ -13,7 +13,7 @@ use crate::traversal::{
 
 enum Owner {
     Complete,
-    Disconnected,
+    Disconnected(M),
     Unmapped,
     Pending(Arc<Barrier>),
 }
@@ -74,11 +74,14 @@ impl Metadata for PartialListing {
     ) -> Result<MetadataObservations, StorageRoleFailure> {
         assert_eq!(
             plan,
-            ObservationPlan::default().with_ownership_mode(M::Required)
+            ObservationPlan::default().with_ownership_mode(match self.owner {
+                Owner::Disconnected(mode) => mode,
+                _ => M::Required,
+            })
         );
         self.calls.fetch_add(1, Ordering::Relaxed);
         match &self.owner {
-            Owner::Disconnected => return Err(network_failure()),
+            Owner::Disconnected(_) => return Err(network_failure()),
             Owner::Pending(ready) => {
                 ready.wait().await;
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -176,9 +179,71 @@ async fn required_filter_failure_preserves_independent_inline_diagnostics() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn rejected_time_filter_never_starts_an_optional_owner_lookup() {
+    use crate::traversal::TraversalOrder::{Blocks, Unordered};
+
+    for expression in ["modified < 7d", "accessed < 7d"] {
+        for (order, controlled, recover) in [
+            (Unordered, true, false),
+            (Unordered, true, true),
+            (Blocks, false, false),
+            (Unordered, false, false),
+        ] {
+            let (initial, role) = partial(Owner::Disconnected(M::BestEffort));
+            let mut request = request(M::Required, M::BestEffort)
+                .order(order)
+                .filter(Arc::new(
+                    DslTraversalFilter::parse(Some(expression), None).unwrap(),
+                ));
+            if !controlled {
+                request.consumer_completion_budget = None;
+            }
+            let mut session = if recover {
+                recoverable_traversal(
+                    &initial,
+                    request,
+                    policy(),
+                    Arc::new(|| panic!("no reconnect")),
+                )
+                .unwrap()
+                .0
+            } else {
+                StorageTraversalSource::new(&initial)
+                    .unwrap()
+                    .traverse(request)
+            };
+            let mut feedback = Vec::new();
+            let first = session.next_item(&mut feedback).await;
+            assert_eq!(
+                role.calls.load(Ordering::Relaxed),
+                0,
+                "{order:?} {controlled} {recover}"
+            );
+            assert!(matches!(first, Some(TraversalItem::Failure(f))
+                if f.failure.class() == FailureClass::Protocol && f.failure.transience() == Transience::Permanent));
+            if order == Blocks {
+                assert!(matches!(session.next_item(&mut feedback).await,
+                    Some(TraversalItem::DirectoryListed(dir)) if dir.path == StoragePath::root()));
+            }
+            assert!(session.next_item(&mut feedback).await.is_none());
+            let outcome = session.finish().await;
+            if controlled {
+                assert!(
+                    matches!(outcome, Err(TraversalTerminalFailure::ConsumerSource(error))
+                    if error.class() == FailureClass::Protocol && error.transience() == Transience::Permanent)
+                );
+            } else {
+                assert!(matches!(outcome, Ok(TraversalOutcome::Completed(done))
+                    if done.totals.failed_children == 1 && done.totals.emitted == 0));
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn owner_reconnect_retains_one_inline_failure_on_timeout_cancel_and_retry() {
     for (cancel, retry) in [(false, false), (true, false), (false, true)] {
-        let (initial, before) = partial(Owner::Disconnected);
+        let (initial, before) = partial(Owner::Disconnected(M::Required));
         let (next, after) = partial(Owner::Complete);
         let request = request(M::BestEffort, M::Required);
         let token = request.cancel.clone();

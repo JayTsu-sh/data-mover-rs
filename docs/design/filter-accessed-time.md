@@ -157,9 +157,14 @@ that rejects required metadata before returning a snapshot can still supply inde
 inline failures without authorizing another lookup. Enabling I/O for timestamps alone
 does not authorize an ownership lookup.
 
-For consumer-completed traversals, a rejected filter dependency still reports
-independent optional failures already available from the listing. Before waiting
-for a point lookup, the traversal records settled inline failures for that child.
+When the listing establishes a required filter dependency failure, traversal reports
+that failure with its original class and transience. It also reports independent
+optional failures already available from the listing. It skips output-only lookups,
+including an optional owner lookup, in both traversal orders and with or without
+controlled recovery. A dependency that still needs I/O follows the observation plan.
+
+Before waiting for a point lookup, consumer-completed traversal records settled
+inline failures for that child.
 Cancellation or an exhausted reconnect window drains those facts. A successful
 retry emits each distinct failure once before the entry. Two children with the
 same failure class retain separate diagnostics.

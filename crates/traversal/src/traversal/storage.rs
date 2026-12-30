@@ -394,6 +394,29 @@ impl Policy {
             })
     }
 
+    /// A rejected dependency settles the child. Preserve other optional failures
+    /// already visible in the listing without starting any output-only lookup.
+    fn listed_dependencies(
+        &self,
+        role: &dyn Metadata,
+        descriptor: &SourceDescriptor,
+    ) -> Result<Option<MetadataObservations>, observe::ObservationError> {
+        let plan = self.observation_plan.only(self.requirements);
+        observe::dependency_without_io(role, plan, descriptor)
+            .transpose()
+            .map_err(|mut error| {
+                if matches!(error.failure, StorageRoleFailure::Entry(_)) {
+                    error.observations.extend(observe::listed_failures(
+                        role,
+                        descriptor,
+                        self.observation_plan_for(descriptor),
+                        plan,
+                    ));
+                }
+                error
+            })
+    }
+
     fn decide(
         &self,
         consult_filter: bool,
@@ -449,28 +472,24 @@ impl Shared {
     }
 }
 
-/// The admission decision for one listed child, when it can be made from the listing alone.
-///
-/// `None` means a filter dependency still needs observation, or that observation failed. The
-/// decision then follows the child's full observation. Made once per child, when its page arrives, so that a
-/// prefetched directory's subdirectories are known before the cursor reaches it.
+/// Only an unresolved dependency waits for the full observation. A listing
+/// failure is final even when unrelated output metadata would require I/O.
+type ListedDecision =
+    Result<Option<(TraversalDecision, MetadataObservations)>, observe::ObservationError>;
+
 fn immediate_decision(
     shared: &Shared,
     parent: &DirectoryWork,
     descriptor: &SourceDescriptor,
-) -> Option<(TraversalDecision, MetadataObservations)> {
-    let requirements = if parent.filter_children {
-        shared.policy.requirements
+) -> ListedDecision {
+    let metadata = if parent.filter_children {
+        shared
+            .policy
+            .listed_dependencies(shared.metadata.as_ref(), descriptor)?
     } else {
-        MetadataRequirements::NONE
+        Some(MetadataObservations::default())
     };
-    let metadata = observe::dependency_without_io(
-        shared.metadata.as_ref(),
-        shared.policy.observation_plan.only(requirements),
-        descriptor,
-    )?
-    .ok()?;
-    Some(decide_listed(shared, parent, descriptor, metadata))
+    Ok(metadata.map(|values| decide_listed(shared, parent, descriptor, values)))
 }
 
 fn decide_listed(

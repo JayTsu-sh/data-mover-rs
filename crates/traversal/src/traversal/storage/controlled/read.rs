@@ -6,8 +6,7 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use super::super::observe::{
-    ConsumerObservation, LinkSnapshot, ObservationError, dependency_without_io, listed_failures,
-    observe, observe_entry,
+    ConsumerObservation, LinkSnapshot, ObservationError, observe, observe_entry,
 };
 use super::super::output::metadata_failures;
 use super::super::{Shared, StorageTraversalSource, entry_failure};
@@ -122,10 +121,6 @@ pub(in crate::traversal::storage) async fn dependencies(
     origin: &LeaseGeneration,
     facts: ChildFacts<'_>,
 ) -> Result<Option<MetadataObservations>, StorageRoleFailure> {
-    let plan = shared
-        .policy
-        .observation_plan
-        .only(shared.policy.requirements);
     run(
         connection,
         &descriptor.path,
@@ -133,18 +128,11 @@ pub(in crate::traversal::storage) async fn dependencies(
         &facts.consumer.stopped,
         |error| error,
         |source| async move {
-            let data = dependency_without_io(source.metadata.as_ref(), plan, descriptor)
-                .transpose()
+            let data = shared
+                .policy
+                .listed_dependencies(source.metadata.as_ref(), descriptor)
                 .map_err(|error| {
                     facts.record(error.observations);
-                    if matches!(error.failure, StorageRoleFailure::Entry(_)) {
-                        facts.record(listed_failures(
-                            source.metadata.as_ref(),
-                            descriptor,
-                            shared.policy.observation_plan_for(descriptor),
-                            plan,
-                        ));
-                    }
                     error.failure
                 })?;
             if let Some(values) = &data {

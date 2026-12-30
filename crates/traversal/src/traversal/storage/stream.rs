@@ -333,7 +333,7 @@ pub(super) fn prepare_child(
     descriptor: SourceDescriptor,
     hint: Option<DescentHint>,
     generation: Option<&LeaseGeneration>,
-    decision: Option<(TraversalDecision, crate::model::MetadataObservations)>,
+    decision: super::ListedDecision,
     page: &mut Page,
 ) {
     let kind = descriptor.kind;
@@ -344,6 +344,10 @@ pub(super) fn prepare_child(
             .map(|generation| {
                 DirectoryOrigin::new(generation.clone(), &descriptor.source_identity)
             }),
+    };
+    let decision = match decision {
+        Ok(decision) => decision,
+        Err(error) => return page.defer(shared, work, kind, Listed::Observed(Err(error)), descent),
     };
     let plan = shared.policy.observation_plan_for(&descriptor);
     // Run metadata through the generation-scoped failure signal exactly once.

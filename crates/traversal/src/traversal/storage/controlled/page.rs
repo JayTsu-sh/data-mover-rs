@@ -510,18 +510,19 @@ async fn admit_page(
     for (descriptor, hint) in entries {
         let index = page.batch.children.len();
         let child_facts = pending.child(index, consumer);
-        let decision = match (&shared.controlled_recovery, generation) {
-            (Some(connection), Some(origin)) if needs_metadata => {
-                super::read::dependencies(connection, shared, &descriptor, origin, child_facts)
-                    .await
-                    .inspect_err(|error| {
-                        super::diagnostics::record_role_failure(consumer, error, Vec::new());
-                    })
-                    .map_err(super::source_failure)?
-                    .map(|metadata| decide_listed(shared, work, &descriptor, metadata))
-            }
-            _ => immediate_decision(shared, work, &descriptor),
-        };
+        let decision =
+            match (&shared.controlled_recovery, generation) {
+                (Some(connection), Some(origin)) if needs_metadata => Ok(
+                    super::read::dependencies(connection, shared, &descriptor, origin, child_facts)
+                        .await
+                        .inspect_err(|error| {
+                            super::diagnostics::record_role_failure(consumer, error, Vec::new());
+                        })
+                        .map_err(super::source_failure)?
+                        .map(|metadata| decide_listed(shared, work, &descriptor, metadata)),
+                ),
+                _ => immediate_decision(shared, work, &descriptor),
+            };
         stream::prepare_child(
             shared, work, descriptor, hint, generation, decision, &mut page,
         );
