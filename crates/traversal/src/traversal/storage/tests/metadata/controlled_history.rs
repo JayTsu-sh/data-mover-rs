@@ -141,6 +141,7 @@ async fn check_history(n: usize, recover: bool, cancel: bool) {
 }
 
 struct PausedRead {
+    links: &'static [&'static str],
     history: bool,
     ready: tokio_util::sync::CancellationToken,
 }
@@ -159,13 +160,20 @@ impl Namespace for PausedRead {
         if self.history {
             return Versions(2).list(req);
         }
-        let mut link = descriptor("link", EntryKind::Symlink);
-        link.inline_timestamps = Some(TimestampMetadata {
-            accessed: times().modified,
-            modified: None,
-            ..times()
-        });
-        entries(&req.path, vec![link])
+        let children = self
+            .links
+            .iter()
+            .map(|name| {
+                let mut link = descriptor(name, EntryKind::Symlink);
+                link.inline_timestamps = Some(TimestampMetadata {
+                    accessed: times().modified,
+                    modified: None,
+                    ..times()
+                });
+                link
+            })
+            .collect();
+        entries(&req.path, children)
     }
     async fn read_link(&self, _: &StoragePath) -> Result<SymlinkTarget, StorageRoleFailure> {
         self.ready.cancel();
@@ -245,19 +253,27 @@ impl Metadata for PausedRead {
 #[tokio::test]
 async fn cancelling_during_read_link_preserves_the_known_timestamp_failure() {
     for recover in [false, true] {
-        cancel_during_read(false, recover).await;
+        cancel_during_read(false, recover, &["link"]).await;
     }
 }
 
 #[tokio::test]
 async fn cancelling_during_read_of_next_version_preserves_earlier_failures() {
     for recover in [false, true] {
-        cancel_during_read(true, recover).await;
+        cancel_during_read(true, recover, &[]).await;
     }
 }
 
-async fn cancel_during_read(history: bool, recover: bool) {
+#[tokio::test]
+async fn cancelling_with_one_permit_drains_already_filtered_queued_links() {
+    for recover in [false, true] {
+        cancel_during_read(false, recover, &["a", "b"]).await;
+    }
+}
+
+async fn cancel_during_read(history: bool, recover: bool, links: &'static [&'static str]) {
     let role = Arc::new(PausedRead {
+        links,
         history,
         ready: tokio_util::sync::CancellationToken::new(),
     });
@@ -265,16 +281,17 @@ async fn cancel_during_read(history: bool, recover: bool) {
     let mut request = TraversalRequest::new(StoragePath::root())
         .order(TraversalOrder::Unordered)
         .latest_metadata_only(false);
-    let (child, version, family, class) = if history {
+    let (children, version, family, class) = if history {
         request = request.observation_plan(ObservationPlan::default().with_tags(M::BestEffort));
         (
-            "file",
+            &["file"][..],
             SourceVersion::Id("v00000".to_owned()),
             F::Tags,
             FailureClass::PermissionDenied,
         )
     } else {
         request = request
+            .max_inflight_operations(NonZeroUsize::MIN)
             .observation_plan(ObservationPlan::default().with_timestamps(M::BestEffort))
             .filter(Arc::new(
                 crate::DslTraversalFilter::parse(Some("accessed > 7d"), None)
@@ -282,7 +299,7 @@ async fn cancel_during_read(history: bool, recover: bool) {
                     .with_time_anchor(30 * 86400),
             ));
         (
-            "link",
+            links,
             SourceVersion::Current,
             F::Timestamps,
             FailureClass::Protocol,
@@ -300,16 +317,18 @@ async fn cancel_during_read(history: bool, recover: bool) {
         .unwrap_or_else(|_| panic!("did not reach next read"));
     cancel.cancel();
     let mut feedback = Vec::new();
-    let item = session.next_item(&mut feedback).await;
-    let Some(TraversalItem::ObservationFailure(failure)) = item else {
-        panic!("expected pending diagnostic, got {item:?}, recover={recover}")
-    };
-    assert_eq!(failure.path.as_str(), child);
-    assert_eq!(failure.version, version);
-    assert_eq!(
-        (failure.family, failure.class, failure.transience),
-        (family, class, Transience::Permanent)
-    );
+    for &child in children {
+        let item = session.next_item(&mut feedback).await;
+        let Some(TraversalItem::ObservationFailure(failure)) = item else {
+            panic!("expected pending diagnostic, got {item:?}, recover={recover}")
+        };
+        assert_eq!(failure.path.as_str(), child);
+        assert_eq!(failure.version, version);
+        assert_eq!(
+            (failure.family, failure.class, failure.transience),
+            (family, class, Transience::Permanent)
+        );
+    }
     assert!(session.next_item(&mut feedback).await.is_none());
     assert!(matches!(
         session.finish().await,

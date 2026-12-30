@@ -178,7 +178,8 @@ ownership as permanent Unsupported before an ACL or xattr lookup, just as
 GETATTR does. Missing ownership attributes can still require a lookup.
 
 Consumer-completed traversal records settled inline failures before a point
-lookup, symlink metadata failures before reading the link target, and each
+lookup, filter diagnostics before queuing a child for an observation permit,
+symlink metadata failures before reading the link target, and each
 version’s failures before observing the next version. This applies with and
 without controlled recovery.
 Cancellation or an exhausted reconnect window drains those facts. A successful

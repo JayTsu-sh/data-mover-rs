@@ -534,7 +534,19 @@ async fn admit_page(
                         data.map(|metadata| decide_listed(shared, work, &descriptor, metadata))
                     })
             }
-            _ => immediate_decision(shared, work, &descriptor),
+            _ => {
+                let decision = immediate_decision(shared, work, &descriptor);
+                // The filter has already seen these facts. A queued child may
+                // never acquire an observation permit before cancellation.
+                if let Ok(Some((_, metadata))) = &decision {
+                    child_facts.record(super::super::output::metadata_failures(
+                        &descriptor.path,
+                        descriptor.version(),
+                        metadata,
+                    ));
+                }
+                decision
+            }
         };
         stream::prepare_child(
             shared, work, descriptor, hint, generation, decision, &mut page,
