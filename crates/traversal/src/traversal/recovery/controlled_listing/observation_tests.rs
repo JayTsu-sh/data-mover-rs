@@ -5,7 +5,7 @@ use super::*;
 use crate::DslTraversalFilter;
 use crate::model::{
     MetadataCapabilities, MetadataFamily as F, MetadataObservation as O, MetadataObservationParts,
-    MetadataRequirements, ObservationMode as M, ObservationSupport,
+    MetadataRequirements, ObservationMode as M, ObservationSupport, TimestampFields,
 };
 use crate::traversal::{
     StorageTraversalSource, TraversalCandidate, TraversalDecision, TraversalFilter, TraversalSource,
@@ -29,6 +29,7 @@ impl Metadata for PartialListing {
         MetadataCapabilities::default()
             .with(F::Timestamps, ObservationSupport::Supported)
             .with(F::OwnershipMode, ObservationSupport::Supported)
+            .with(F::Acl, ObservationSupport::Supported)
     }
 
     fn observe_listed(
@@ -179,63 +180,91 @@ async fn required_filter_failure_preserves_independent_inline_diagnostics() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn rejected_time_filter_never_starts_an_optional_owner_lookup() {
+async fn rejected_time_filter_skips_pending_dependencies_and_output_lookups() {
+    for expression in ["modified < 7d", "accessed < 7d"] {
+        let time = DslTraversalFilter::parse(Some(expression), None).unwrap();
+        let both = Arc::new(TimeAndOwner(time.required_timestamp_fields()));
+        check_rejected_time(Arc::new(time), M::BestEffort, M::Omit).await;
+        for owner in [M::BestEffort, M::Required] {
+            check_rejected_time(both.clone(), owner, M::Omit).await;
+            check_rejected_time(both.clone(), owner, M::BestEffort).await;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct TimeAndOwner(TimestampFields);
+
+impl TraversalFilter for TimeAndOwner {
+    fn required_metadata(&self) -> MetadataRequirements {
+        MetadataRequirements::NONE
+            .with(F::Timestamps)
+            .with(F::OwnershipMode)
+    }
+
+    fn required_timestamp_fields(&self) -> TimestampFields {
+        self.0
+    }
+
+    fn decide(&self, _: &TraversalCandidate<'_>) -> TraversalDecision {
+        panic!("a rejected time dependency must prevent filter evaluation")
+    }
+}
+
+async fn check_rejected_time(filter: Arc<dyn TraversalFilter>, owner: M, acl: M) {
     use crate::traversal::TraversalOrder::{Blocks, Unordered};
 
-    for expression in ["modified < 7d", "accessed < 7d"] {
-        for (order, controlled, recover) in [
-            (Unordered, true, false),
-            (Unordered, true, true),
-            (Blocks, false, false),
-            (Unordered, false, false),
-        ] {
-            let (initial, role) = partial(Owner::Disconnected(M::BestEffort));
-            let mut request = request(M::Required, M::BestEffort)
-                .order(order)
-                .filter(Arc::new(
-                    DslTraversalFilter::parse(Some(expression), None).unwrap(),
-                ));
-            if !controlled {
-                request.consumer_completion_budget = None;
-            }
-            let mut session = if recover {
-                recoverable_traversal(
-                    &initial,
-                    request,
-                    policy(),
-                    Arc::new(|| panic!("no reconnect")),
-                )
+    for (order, controlled, recover) in [
+        (Unordered, true, false),
+        (Unordered, true, true),
+        (Blocks, false, false),
+        (Unordered, false, false),
+    ] {
+        let (initial, role) = partial(Owner::Disconnected(owner));
+        let mut request = request(M::Required, owner)
+            .order(order)
+            .filter(filter.clone());
+        request.observation_plan = request.observation_plan.with_acl(acl);
+        if !controlled {
+            request.consumer_completion_budget = None;
+        }
+        let mut session = if recover {
+            recoverable_traversal(
+                &initial,
+                request,
+                policy(),
+                Arc::new(|| panic!("no reconnect")),
+            )
+            .unwrap()
+            .0
+        } else {
+            StorageTraversalSource::new(&initial)
                 .unwrap()
-                .0
-            } else {
-                StorageTraversalSource::new(&initial)
-                    .unwrap()
-                    .traverse(request)
-            };
-            let mut feedback = Vec::new();
-            let first = session.next_item(&mut feedback).await;
-            assert_eq!(
-                role.calls.load(Ordering::Relaxed),
-                0,
-                "{order:?} {controlled} {recover}"
-            );
-            assert!(matches!(first, Some(TraversalItem::Failure(f))
+                .traverse(request)
+        };
+        let mut feedback = Vec::new();
+        let first = session.next_item(&mut feedback).await;
+        assert_eq!(
+            role.calls.load(Ordering::Relaxed),
+            0,
+            "{order:?} {controlled} {recover}"
+        );
+        assert!(matches!(first, Some(TraversalItem::Failure(f))
                 if f.failure.class() == FailureClass::Protocol && f.failure.transience() == Transience::Permanent));
-            if order == Blocks {
-                assert!(matches!(session.next_item(&mut feedback).await,
+        if order == Blocks {
+            assert!(matches!(session.next_item(&mut feedback).await,
                     Some(TraversalItem::DirectoryListed(dir)) if dir.path == StoragePath::root()));
-            }
-            assert!(session.next_item(&mut feedback).await.is_none());
-            let outcome = session.finish().await;
-            if controlled {
-                assert!(
-                    matches!(outcome, Err(TraversalTerminalFailure::ConsumerSource(error))
+        }
+        assert!(session.next_item(&mut feedback).await.is_none());
+        let outcome = session.finish().await;
+        if controlled {
+            assert!(
+                matches!(outcome, Err(TraversalTerminalFailure::ConsumerSource(error))
                     if error.class() == FailureClass::Protocol && error.transience() == Transience::Permanent)
-                );
-            } else {
-                assert!(matches!(outcome, Ok(TraversalOutcome::Completed(done))
+            );
+        } else {
+            assert!(matches!(outcome, Ok(TraversalOutcome::Completed(done))
                     if done.totals.failed_children == 1 && done.totals.emitted == 0));
-            }
         }
     }
 }

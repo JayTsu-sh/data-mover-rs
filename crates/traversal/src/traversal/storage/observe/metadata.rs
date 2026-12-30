@@ -307,8 +307,18 @@ pub(super) fn validate(
         .build()
         .map_err(|_| entry_failure(&descriptor.path, FailureClass::Protocol))
         .map_err(StorageRoleFailure::Entry)?;
+    validate_required(descriptor, plan, &metadata, ObservationPlan::default())?;
+    Ok(metadata)
+}
+
+fn validate_required(
+    descriptor: &SourceDescriptor,
+    plan: ObservationPlan,
+    metadata: &MetadataObservations,
+    pending: ObservationPlan,
+) -> Result<(), ObservationError> {
     for family in F::ALL {
-        if plan.mode(family) != M::Required {
+        if plan.mode(family) != M::Required || pending.mode(family).permits_io() {
             continue;
         }
         let failure = match family {
@@ -322,7 +332,7 @@ pub(super) fn validate(
             return Err(rejection(
                 descriptor,
                 plan,
-                &metadata,
+                metadata,
                 StorageRoleFailure::Entry(
                     EntryOperationFailure::new(
                         descriptor.path.clone(),
@@ -336,7 +346,7 @@ pub(super) fn validate(
             ));
         }
     }
-    Ok(metadata)
+    Ok(())
 }
 
 pub(crate) fn without_io(
@@ -360,7 +370,13 @@ pub(crate) fn without_io(
     {
         return None;
     }
-    dependency_without_io(role, plan, descriptor)
+    listed_without_io(role, plan, descriptor, Purpose::Output)
+}
+
+#[derive(Clone, Copy)]
+enum Purpose {
+    Filter,
+    Output,
 }
 
 /// A filter reads the key's current metadata. Older versions needed only for output must not
@@ -369,6 +385,15 @@ pub(crate) fn dependency_without_io(
     role: &dyn Metadata,
     plan: ObservationPlan,
     descriptor: &SourceDescriptor,
+) -> Option<Result<MetadataObservations, ObservationError>> {
+    listed_without_io(role, plan, descriptor, Purpose::Filter)
+}
+
+fn listed_without_io(
+    role: &dyn Metadata,
+    plan: ObservationPlan,
+    descriptor: &SourceDescriptor,
+    purpose: Purpose,
 ) -> Option<Result<MetadataObservations, ObservationError>> {
     if plan == ObservationPlan::default() {
         return Some(Ok(MetadataObservations::default()));
@@ -392,9 +417,15 @@ pub(crate) fn dependency_without_io(
         Ok(metadata) => metadata,
         Err(error) => return Some(Err(listed_rejection(role, descriptor, plan, error))),
     };
-    if !descriptor.listing.listing_only
-        && io_plan(plan, &metadata, role.observation_capabilities()).permits_io()
-    {
+    let pending = io_plan(plan, &metadata, role.observation_capabilities());
+    if !descriptor.listing.listing_only && pending.permits_io() {
+        // A settled required failure rejects the filter even if another dependency
+        // needs I/O. Full output still collects independent lookup diagnostics.
+        if matches!(purpose, Purpose::Filter)
+            && let Err(error) = validate_required(descriptor, plan, &metadata, pending)
+        {
+            return Some(Err(error));
+        }
         return None;
     }
     Some(validate(descriptor, plan, metadata))

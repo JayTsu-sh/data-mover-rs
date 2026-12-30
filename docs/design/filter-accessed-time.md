@@ -161,7 +161,9 @@ When the listing establishes a required filter dependency failure, traversal rep
 that failure with its original class and transience. It also reports independent
 optional failures already available from the listing. It skips output-only lookups,
 including an optional owner lookup, in both traversal orders and with or without
-controlled recovery. A dependency that still needs I/O follows the observation plan.
+controlled recovery. This also applies when another filter dependency still needs
+I/O. If no required dependency has failed, pending families follow the observation
+plan. Full output observation without a filter still collects independent failures.
 
 Before waiting for a point lookup, consumer-completed traversal records settled
 inline failures for that child.
