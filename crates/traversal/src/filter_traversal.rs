@@ -20,7 +20,7 @@
 //! semantics; an observation still pending must never be mistaken for a final missing value.
 
 use crate::filter::{FilterExpression, FilterInput, parse_filter_expression, should_skip};
-use crate::model::{EntryKind, MetadataFamily, MetadataRequirements};
+use crate::model::{EntryKind, MetadataFamily, MetadataRequirements, TimestampFields};
 use crate::time_util::unix_nanos_to_secs;
 use crate::traversal::{TraversalCandidate, TraversalDecision, TraversalFilter};
 
@@ -172,6 +172,14 @@ fn filter_input<'a>(candidate: &TraversalCandidate<'a>) -> FilterInput<'a> {
 impl TraversalFilter for DslTraversalFilter {
     fn required_metadata(&self) -> MetadataRequirements {
         self.requirements
+    }
+
+    fn required_timestamp_fields(&self) -> TimestampFields {
+        if self.requirements.contains(MetadataFamily::Timestamps) {
+            TimestampFields::MODIFIED
+        } else {
+            TimestampFields::NONE
+        }
     }
 
     fn resume_key(&self) -> Option<Vec<u8>> {

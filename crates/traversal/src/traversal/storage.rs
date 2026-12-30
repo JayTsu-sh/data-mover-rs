@@ -19,7 +19,7 @@ use super::{
 use crate::model::{
     BackendIdentity, EntryKind, EntryOperationFailure, FailureClass, MAX_HISTORY_RECORDS,
     MetadataFamily, MetadataObservations, MetadataRequirements, ObservationMode, ObservationPlan,
-    ObservationSupport, ObservedEntry, Operation, StoragePath, Transience,
+    ObservationSupport, ObservedEntry, Operation, StoragePath, TimestampFields, Transience,
 };
 use crate::storage::{
     CapabilityUnavailable, DescentHint, Metadata, Namespace, SourceDescriptor, Storage,
@@ -429,7 +429,7 @@ impl Shared {
         namespace: Arc<dyn Namespace>,
         metadata: Arc<dyn Metadata>,
         request: TraversalRequest,
-        requirements: MetadataRequirements,
+        (requirements, _): (MetadataRequirements, TimestampFields),
         resume: Option<Resume>,
         probe: Probe,
     ) -> Self {

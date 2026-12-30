@@ -702,6 +702,29 @@ async fn exclusive_stage_creation_preserves_existing_partial() {
     assert_eq!(storage.get("partial").await, Some(Bytes::new()));
 }
 
+/// HDFS reports mtime and atime only. `created` therefore must not inherit the timestamp
+/// family's `Supported`, or a consumer validating requested timestamps would be told an
+/// unobservable field is available.
+#[test]
+fn capabilities_declare_no_creation_time() {
+    use crate::model::{BackendIdentity, BackendKind, ObservationSupport, TimestampField};
+    use crate::storage::Metadata as _;
+
+    let identity = BackendIdentity::new(BackendKind::Hdfs, "capabilities")
+        .unwrap_or_else(|error| panic!("{error}"));
+    let metadata = super::metadata::HdfsMetadata::new(Arc::new(MemoryHdfs::default()), identity);
+    let capabilities = metadata.observation_capabilities();
+
+    assert_eq!(
+        capabilities.timestamp_field_support(TimestampField::Created),
+        ObservationSupport::NotApplicable
+    );
+    assert_eq!(
+        capabilities.timestamp_field_support(TimestampField::Modified),
+        ObservationSupport::Supported
+    );
+}
+
 struct ActiveRead<'a>(&'a MemoryHdfs);
 impl Drop for ActiveRead<'_> {
     fn drop(&mut self) {
