@@ -2,6 +2,7 @@ use super::*;
 use crate::model::observation::PrivateBackendEntryFacts;
 use crate::model::{
     BackendKind, MetadataObservation, MetadataProvenance, ObservationMode, ObservationPlan,
+    ObservationSupport, TimestampField,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,6 +35,43 @@ fn adapter(root: &Path) -> Result<LocalObservationAdapter, StorageRoleFailure> {
     let identity = BackendIdentity::new(BackendKind::Local, "local-observation-test")
         .unwrap_or_else(|_| unreachable!("static identity is valid"));
     LocalObservationAdapter::new(root, identity)
+}
+
+#[tokio::test]
+async fn timestamp_capabilities_match_local_stat() -> Result<(), Box<dyn std::error::Error>> {
+    let root = TestRoot::new()?;
+    std::fs::write(root.0.join("file"), b"value")?;
+    let adapter = adapter(&root.0)?;
+    let capabilities = adapter.observation_capabilities();
+    for field in [
+        TimestampField::Accessed,
+        TimestampField::Modified,
+        TimestampField::Created,
+    ] {
+        assert_eq!(
+            capabilities.timestamp_field_support(field),
+            ObservationSupport::Supported
+        );
+    }
+    let observed = adapter
+        .observe_with_plan(
+            StoragePath::new("file")?,
+            ObservationPlan::default().with_timestamps(ObservationMode::InlineOnly),
+        )
+        .await?;
+    let times = observed
+        .metadata()
+        .timestamps()
+        .value()
+        .ok_or("missing timestamps")?;
+    assert!(times.accessed.is_some());
+    assert_eq!(times.modified, observed.modified());
+    // Birth time is optional even when the platform exposes a creation time API.
+    assert_eq!(
+        times.created.is_some(),
+        std::fs::metadata(root.0.join("file"))?.created().is_ok()
+    );
+    Ok(())
 }
 
 #[tokio::test]

@@ -130,7 +130,7 @@ impl FromIterator<TimestampField> for TimestampFields {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MetadataCapabilities {
     families: [ObservationSupport; 5],
-    timestamp_fields: [Option<ObservationSupport>; 3],
+    timestamp_fields: [Option<ObservationSupport>; TimestampField::ALL.len()],
 }
 
 impl MetadataCapabilities {
@@ -165,7 +165,9 @@ impl MetadataCapabilities {
 
     /// Records support for one timestamp field, e.g. a backend that reports mtime but no atime.
     /// Explicitly declared `Unknown` is distinct from an undeclared field and does not inherit
-    /// the family support.
+    /// the family support. Prefer declaring individual fields on a default capability set:
+    /// fields added later then remain `Unknown` until the adapter opts in. Declaring
+    /// `Timestamps` as `Supported` opts into every field without an explicit override.
     #[must_use]
     pub const fn with_timestamp_field(
         mut self,
@@ -178,7 +180,8 @@ impl MetadataCapabilities {
 
     /// Returns support for one timestamp field. Only an undeclared field inherits the
     /// `Timestamps` family support, so a family-wide `Unsupported` covers every field unless a
-    /// field declares its own support.
+    /// field declares its own support. A supported field can still be missing on an entry.
+    /// Use [`TimestampField::ALL`] to enumerate the current backend's capabilities.
     #[must_use]
     pub const fn timestamp_field_support(self, field: TimestampField) -> ObservationSupport {
         match self.timestamp_fields[field as usize] {

@@ -34,8 +34,8 @@ impl Metadata for HdfsMetadata {
             .with(F::Xattrs, S::Unsupported)
             .with(F::Tags, S::NotApplicable)
             .with(F::OwnershipMode, S::Unsupported)
-            .with(F::Timestamps, S::Supported)
-            // HDFS 只报告 mtime 与 atime：`created` 永远为空，不能继承族级 Supported。
+            .with_timestamp_field(T::Accessed, S::Supported)
+            .with_timestamp_field(T::Modified, S::Supported)
             .with_timestamp_field(T::Created, S::NotApplicable)
     }
 

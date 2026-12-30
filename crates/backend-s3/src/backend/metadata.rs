@@ -254,7 +254,7 @@ impl<P: S3Protocol + 'static> Metadata for S3Metadata<P> {
                 },
             )
             .with(F::OwnershipMode, S::NotApplicable)
-            .with(F::Timestamps, S::Supported)
+            .with_timestamp_field(T::Modified, S::Supported)
             // 对象没有访问时间：`accessed` 条件在 S3 上永远拿不到值。
             .with_timestamp_field(T::Accessed, S::NotApplicable)
             // 对象也没有创建时间：`Last-Modified` 只是最后一次写入。

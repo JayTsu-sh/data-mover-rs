@@ -720,6 +720,10 @@ fn capabilities_declare_no_creation_time() {
         ObservationSupport::NotApplicable
     );
     assert_eq!(
+        capabilities.timestamp_field_support(TimestampField::Accessed),
+        ObservationSupport::Supported
+    );
+    assert_eq!(
         capabilities.timestamp_field_support(TimestampField::Modified),
         ObservationSupport::Supported
     );
