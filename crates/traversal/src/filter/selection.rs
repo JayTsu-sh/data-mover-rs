@@ -2,7 +2,7 @@
 use tracing::trace;
 
 use super::{
-    FilterExpression, FilterInput, evaluate_filter, excluded_entry_decision,
+    FilterExpression, FilterInput, FilterMode, evaluate_filter, excluded_entry_decision,
     included_entry_decision, pruning,
 };
 
@@ -57,7 +57,7 @@ fn exclude(
     is_dir: bool,
 ) -> Option<(bool, bool, bool)> {
     let expr = expression?;
-    let match_result = evaluate_filter(expr, input, now_epoch);
+    let match_result = expr.evaluate(input, now_epoch, FilterMode::Exclude);
     trace!(
         "[filter::should_skip:FILTER-EXCLUDE] 黑名单匹配结果: expr={:?}, result={:?}",
         expr, match_result

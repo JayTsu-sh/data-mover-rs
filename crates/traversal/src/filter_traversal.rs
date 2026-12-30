@@ -16,8 +16,8 @@
 //! Expressions referencing `modified` declare a timestamp dependency. The caller explicitly
 //! enables timestamps in its observation plan: `InlineOnly` uses listed times, while modes
 //! allowing additional calls can fill missing times. A decision waits for the observation to
-//! settle, not for a timestamp to exist. A final missing time retains the DSL's `LazyMatch`
-//! semantics; an observation still pending must never be mistaken for a final missing value.
+//! settle, not for a timestamp to exist. Missing mtime stays permissive for includes and cannot
+//! prove an exclusion. Never treat an observation pending I/O as a final missing value.
 
 use crate::filter::{FilterExpression, FilterInput, parse_filter_expression, should_skip};
 use crate::model::{EntryKind, MetadataFamily, MetadataRequirements};
@@ -55,7 +55,13 @@ fn selection_key(
     match_expressions: Option<&FilterExpression>,
     exclude_expressions: Option<&FilterExpression>,
 ) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new_derive_key("data-mover DSL traversal filter v2");
+    // Old exclusions could drop whole subtrees when the mtime was absent.
+    let version = if exclude_expressions.is_some_and(|expr| expr.referenced_fields().modified) {
+        "data-mover DSL traversal filter v3"
+    } else {
+        "data-mover DSL traversal filter v2"
+    };
+    let mut hasher = blake3::Hasher::new_derive_key(version);
     hasher.update(format!("{match_expressions:?}").as_bytes());
     hasher.update(&[0]);
     hasher.update(format!("{exclude_expressions:?}").as_bytes());
@@ -391,6 +397,23 @@ mod tests {
             decide(&filter, "d", EntryKind::Directory, None, None),
             (false, true, true)
         );
+    }
+
+    #[test]
+    fn only_modified_exclusions_invalidate_old_selection_keys() {
+        for (include, exclude, valid) in [
+            (None, None, true),
+            (Some("modified > 7d"), None, true),
+            (None, Some("size > 10"), true),
+            (None, Some(r#"modified > 7d and name == "*.tmp""#), false),
+        ] {
+            let f = filter(include, exclude);
+            let mut old = blake3::Hasher::new_derive_key("data-mover DSL traversal filter v2");
+            old.update(format!("{:?}", f.match_expressions).as_bytes());
+            old.update(&[0]);
+            old.update(format!("{:?}", f.exclude_expressions).as_bytes());
+            assert_eq!(f.selection_key() == old.finalize().as_bytes(), valid);
+        }
     }
 
     /// The resume key: the same expressions parsed twice give the same key, any other expression

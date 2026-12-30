@@ -53,7 +53,7 @@
 `dir_date` 因此会按嵌套日期目录自身的日期判断；文件和无日期目录仍透传。
 这个门控只改变被保留目录的 `check_children`，文件判定和停止下钻的判定保持原有语义。
 
-DSL 续扫指纹绑定解析后的表达式和过滤语义版本（当前为 v2）。升级前的 DSL 检查点
+DSL 续扫指纹绑定解析后的表达式和过滤语义版本（黑名单引用 modified 时使用 v3，其他情况沿用 v2）。升级前的 DSL 检查点
 可能已保存错误的 `filter_children = false`，升级后以 `ResumeRefusal::Mismatch` 拒绝续扫，
 调用方须从头扫描。检查点格式和没有 DSL filter 的扫描不受此语义版本变更影响。
 
@@ -88,10 +88,9 @@ DSL 续扫指纹绑定解析后的表达式和过滤语义版本（当前为 v2�
 依赖需要 I/O 时，完成一次选定计划的观察后再决策。候选的 `metadata` 和 `modified`
 来自同一份观察结果，两条路径一致。
 
-**最终缺失值保持 DSL 原有语义**：`Required` 要求元数据族可用，不保证其中每个字段存在。
+**最终缺失值按过滤方向处理**：`Required` 要求元数据族可用，不保证其中每个字段存在。
 `InlineOnly` 缺少列举时间、或已完成的 timestamps 没有 `modified` 时，过滤器收到最终 `None`，
-`Modified` 条件仍返回 `LazyMatch`。组合规则 (`Match & Lazy = Match`、`MisMatch | Lazy = MisMatch`)
-保持不变；调度层不会把尚待补取的时间当作最终缺失值提前评估。
+白名单 modified 条件返回 LazyMatch，黑名单叶子按不命中处理。AND 不能据此排除，OR 的独立分支仍可命中。
 
 ## 逻辑等价比较
 

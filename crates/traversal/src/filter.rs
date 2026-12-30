@@ -222,13 +222,19 @@ pub fn get_filter_field_definitions() -> Vec<FilterFieldDef> {
     ]
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilterMode {
+    Include,
+    Exclude,
+}
+
 /// 评估过滤表达式的辅助函数
 fn evaluate_filter(
     expr: &FilterExpression,
     input: &FilterInput<'_>,
     now_epoch: i64,
 ) -> MatchResult {
-    expr.evaluate(input, now_epoch)
+    expr.evaluate(input, now_epoch, FilterMode::Include)
 }
 
 /// Individual filter condition
@@ -1054,7 +1060,7 @@ impl FilterExpression {
     }
 
     /// 评估过滤表达式对文件的匹配情况
-    fn evaluate(&self, input: &FilterInput<'_>, now_epoch: i64) -> MatchResult {
+    fn evaluate(&self, input: &FilterInput<'_>, now_epoch: i64, mode: FilterMode) -> MatchResult {
         trace!(
             "[FilterExpression::evaluate] evaluating filter expression: {:?}, file_name: {:?}, file_path: {:?}, file_type: {:?}, modified_epoch: {:?}, size: {:?}, extension: {:?}",
             self.root,
@@ -1066,7 +1072,7 @@ impl FilterExpression {
             input.extension
         );
 
-        let result = Self::evaluate_recursive(&self.root, input, now_epoch);
+        let result = Self::evaluate_recursive(&self.root, input, now_epoch, mode);
 
         trace!(
             "[FilterExpression::evaluate] evaluated filter expression result: {:?}",
@@ -1080,13 +1086,20 @@ impl FilterExpression {
         ast_node: &FilterASTNode,
         input: &FilterInput<'_>,
         now_epoch: i64,
+        mode: FilterMode,
     ) -> MatchResult {
         match ast_node {
+            // 只在黑名单叶子处判为不命中，防止 AND 吸收缺值，同时保留独立的 OR 分支。
+            FilterASTNode::Condition(FilterCondition::Modified { .. })
+                if mode == FilterMode::Exclude && input.modified_epoch.is_none() =>
+            {
+                MatchResult::MisMatch(MisMatchAddon::Other)
+            }
             FilterASTNode::Condition(condition) => {
                 Self::evaluate_condition(condition, input, now_epoch)
             }
             FilterASTNode::And(left, right) => {
-                let left_result = Self::evaluate_recursive(left, input, now_epoch);
+                let left_result = Self::evaluate_recursive(left, input, now_epoch, mode);
 
                 // 短路求值：左侧 MisMatch 时直接返回
                 if let MatchResult::MisMatch(_) = &left_result {
@@ -1097,7 +1110,7 @@ impl FilterExpression {
                     return left_result;
                 }
 
-                let right_result = Self::evaluate_recursive(right, input, now_epoch);
+                let right_result = Self::evaluate_recursive(right, input, now_epoch, mode);
 
                 trace!(
                     "\n[FilterExpression::evaluate_recursive] and(left: {:?} => {:?}, right: {:?} => {:?}) => {:?}",
@@ -1111,7 +1124,7 @@ impl FilterExpression {
                 left_result & right_result
             }
             FilterASTNode::Or(left, right) => {
-                let left_result = Self::evaluate_recursive(left, input, now_epoch);
+                let left_result = Self::evaluate_recursive(left, input, now_epoch, mode);
 
                 // 短路求值：左侧 Match 时直接返回
                 if let MatchResult::Match(_) = &left_result {
@@ -1122,7 +1135,7 @@ impl FilterExpression {
                     return left_result;
                 }
 
-                let right_result = Self::evaluate_recursive(right, input, now_epoch);
+                let right_result = Self::evaluate_recursive(right, input, now_epoch, mode);
 
                 trace!(
                     "\n[FilterExpression::evaluate_recursive] or(left: {:?} => {:?}, right: {:?} => {:?}) => {:?}",
@@ -1303,7 +1316,7 @@ impl FilterExpression {
 
     /// 报告表达式引用了哪些需要额外元数据的字段。
     ///
-    /// `modified` 与 `size` 在 `FilterInput` 里缺失时会产生 `LazyMatch`，而 `LazyMatch`
+    /// 白名单中的 `modified` 与 `size` 在 `FilterInput` 里缺失时会产生 `LazyMatch`，而 `LazyMatch`
     /// 会被 `AND` / `OR` 吸收 (`Match & Lazy = Match`)，所以“字段缺失时先评估一次”得到的
     /// 三元组既不是上界也不是下界。调用方必须在拿到这些字段之前**完全不使用**评估结果。
     #[must_use]
@@ -1774,9 +1787,32 @@ mod tests {
     }
 
     #[test]
-    fn test_should_skip_lazy_absorbed_prunes_exclude() {
-        // `Match(Path) & Lazy = Match(Path)`：缺 modified 时会误剪枝；老目录 (不满足
-        // `modified < 30d`) 有 modified 时保留。
+    fn missing_mtime_never_proves_exclusion() {
+        for (rule, skip_file) in [
+            (r#"modified > 7d and name == "*.tmp""#, false),
+            (r#"name == "*.tmp" and modified > 7d"#, false),
+            (r#"modified > 7d or name == "*.tmp""#, true),
+        ] {
+            assert_eq!(
+                skip!(
+                    None::<&str>,
+                    Some(rule),
+                    Some("a.tmp"),
+                    Some("a.tmp"),
+                    Some("file"),
+                    None,
+                    None,
+                    Some("tmp")
+                )
+                .0,
+                skip_file,
+                "{rule}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_mtime_does_not_prune_a_matching_path() {
         let old = crate::time_util::now_secs() - 60 * 86_400;
         assert_eq!(
             skip!(
@@ -1789,7 +1825,7 @@ mod tests {
                 None,
                 Some("")
             ),
-            (true, false, false)
+            (false, true, true)
         );
         assert_eq!(
             skip!(
