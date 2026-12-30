@@ -164,6 +164,9 @@ including an optional owner lookup, in both traversal orders and with or without
 controlled recovery. This also applies when another filter dependency still needs
 I/O. If no required dependency has failed, pending families follow the observation
 plan. Full output observation without a filter still collects independent failures.
+For NFS, a listed owner or group known to be unmappable rejects required
+ownership as permanent Unsupported before an ACL or xattr lookup, just as
+GETATTR does. Missing ownership attributes can still require a lookup.
 
 Before waiting for a point lookup, consumer-completed traversal records settled
 inline failures for that child.

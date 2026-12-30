@@ -503,20 +503,21 @@ impl Metadata for NfsMetadataAdapter {
         descriptor: &SourceDescriptor,
         plan: ObservationPlan,
     ) -> Option<Result<MetadataObservations, StorageRoleFailure>> {
+        // Match GETATTR: a known owner refusal is final even if other families need I/O.
+        let path = &descriptor.path;
+        let owner = descriptor.inline_ownership;
+        if let Err(failure) = refuse_unmapped(path, plan, owner) {
+            return Some(Err(failure));
+        }
         let symlink = descriptor.kind == EntryKind::Symlink;
         let acl = listed_optional(plan.acl(), symlink, self.protocol.supports_acl())?;
         let xattrs = listed_optional(plan.xattrs(), symlink, self.protocol.supports_xattrs())?;
         let timestamps = descriptor.inline_timestamps?;
-        let owner = descriptor.inline_ownership;
         if owner.is_none() && plan.ownership_mode().permits_io() {
             return None;
         }
         // Preserve missing attributes as protocol failures, just like GETATTR.
-        let path = &descriptor.path;
-        Some(
-            refuse_unmapped(path, plan, owner)
-                .and_then(|()| observations(path, plan, owner, timestamps, (acl, xattrs))),
-        )
+        Some(observations(path, plan, owner, timestamps, (acl, xattrs)))
     }
 
     fn copied_metadata_observation_plan(&self) -> Option<ObservationPlan> {

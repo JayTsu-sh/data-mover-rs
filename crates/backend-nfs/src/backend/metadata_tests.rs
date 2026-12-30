@@ -503,7 +503,7 @@ async fn mode_only_apply_never_observes_or_rewrites_numeric_ownership()
 
 /// Every plan, answered from a listed child's READDIRPLUS attributes, is exactly what a GETATTR
 /// of the same attributes gives — values, provenance and the `Required`-ownership refusal — and
-/// it declines only when an ACL or xattrs the mount supports are really wanted.
+/// a known owner refusal takes precedence over any outstanding ACL or xattr read.
 #[tokio::test]
 async fn a_listed_child_is_observed_exactly_as_a_getattr_would() {
     let path = StoragePath::new("file").unwrap_or_else(|error| panic!("{error}"));
@@ -526,10 +526,19 @@ async fn a_listed_child_is_observed_exactly_as_a_getattr_would() {
                         ObservationMode::BestEffort | ObservationMode::Required
                     )
             };
-            let needs_call = wants(plan.acl(), true) || wants(plan.xattrs(), xattrs_supported);
+            let rejected = owner_unmapped && plan.ownership_mode() == ObservationMode::Required;
+            let needs_call =
+                !rejected && (wants(plan.acl(), true) || wants(plan.xattrs(), xattrs_supported));
             match adapter.observe_listed(&listed, plan) {
                 Some(from_listing) => {
                     assert!(!needs_call, "{plan:?} answered without its call");
+                    if rejected {
+                        assert!(
+                            matches!(&from_listing, Err(StorageRoleFailure::Entry(error))
+                            if error.class() == FailureClass::Unsupported
+                            && error.transience() == Transience::Permanent)
+                        );
+                    }
                     let from_getattr = adapter.observe(&path, plan).await;
                     assert_eq!(
                         format!("{from_listing:?}"),
