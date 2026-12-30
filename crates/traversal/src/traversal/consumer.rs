@@ -1,6 +1,6 @@
 //! Session-owned consumer work. Output backpressure never owns the feedback path.
 
-use std::collections::{HashMap, VecDeque, hash_map::RandomState};
+use std::collections::{HashMap, hash_map::RandomState};
 use std::hash::BuildHasher;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -8,6 +8,8 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
+
+mod diagnostics;
 
 use super::{TraversalItem, TraversalTerminalFailure, channel};
 use crate::model::ObservedEntry;
@@ -34,7 +36,7 @@ struct Ledger {
     failure: Option<TraversalTerminalFailure>,
     closed: bool,
     /// Only facts from admitted pages/output that have not reached the consumer yet.
-    diagnostics: VecDeque<TraversalItem>,
+    diagnostics: diagnostics::Diagnostics,
 }
 
 struct Work {
@@ -248,14 +250,12 @@ impl ConsumerState {
         if !is_diagnostic(item) {
             return;
         }
-        let mut ledger = self.ledger.lock();
-        if let Some(position) = ledger
-            .diagnostics
-            .iter()
-            .position(|pending| pending == item)
-        {
-            ledger.diagnostics.remove(position);
-        }
+        self.ledger.lock().diagnostics.delivered(item);
+    }
+
+    #[cfg(test)]
+    pub(super) fn delivery_visits(&self) -> usize {
+        self.ledger.lock().diagnostics.visits
     }
 
     pub(super) fn next_diagnostic(&self) -> Option<TraversalItem> {

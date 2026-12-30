@@ -70,6 +70,13 @@ the terminal. The pending set contains only undelivered admitted-page/output fac
 those page/window/output limits; it retains no delivered history. Direct Drop/crash does not
 claim delivery. Ordinary scans retain their original cancellation behavior.
 
+When child publication and registration orders diverge, the consumer indexes the pending
+slots by diagnostic hash and compares the full item before removal. Equal registrations
+remain distinct. Retired slots release their payload immediately. After half the slots
+retire, compaction restores the FIFO path. Expected delivery work is amortized constant per
+diagnostic, with a temporary index proportional to the pending set. Cancellation drains
+the remaining slots in registration order.
+
 Bounds are separate:
 
 - W (`consumer_max_inflight`) bounds issued phases across Native output, dispatch, workers,

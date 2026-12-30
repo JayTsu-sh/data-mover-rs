@@ -175,7 +175,14 @@ fn history_entries(
     path: &StoragePath,
     versions: impl IntoIterator<Item = (String, bool, Option<StorageTimestamp>)>,
 ) -> ListingStream {
-    let mut child = descriptor("file", EntryKind::File);
+    entries(path, vec![history_child("file", versions)])
+}
+
+fn history_child(
+    name: &str,
+    versions: impl IntoIterator<Item = (String, bool, Option<StorageTimestamp>)>,
+) -> SourceDescriptor {
+    let mut child = descriptor(name, EntryKind::File);
     child.inline_timestamps = Some(times());
     let records = versions
         .into_iter()
@@ -198,7 +205,7 @@ fn history_entries(
         ObjectHistory::whole(records, HistoryOrder::Inferred)
             .unwrap_or_else(|error| panic!("{error}")),
     ));
-    entries(path, vec![child])
+    child
 }
 
 #[tokio::test]
@@ -784,6 +791,7 @@ fn assert_owner_result(items: &[TraversalItem], mode: M, reply: Reply, failed: b
 mod controlled_history;
 mod directory_objects;
 mod history_retry;
+mod interleaved_history;
 mod listed_not_found;
 mod observation_failures;
 mod timestamp_lookup;

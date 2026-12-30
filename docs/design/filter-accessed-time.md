@@ -421,6 +421,12 @@ See the [transfer recovery requirements](../architecture/storage-transfer-archit
 - `traversal/storage/tests/metadata/controlled_history.rs` checks 1,024 to 4,096
   failed version reads. It counts merge visits without recovery, checks delivery
   order, and cancels after the first diagnostic with recovery both on and off.
+- `traversal/storage/tests/metadata/timestamp_lookup.rs` checks partial timestamp lookups
+  in both traversal orders and restricts history filter lookups to the current version.
+- `traversal/storage/tests/metadata/history_retry.rs` reconnects after overlapping failures
+  and verifies first-seen order through normal delivery and cancellation.
+- `traversal/storage/tests/metadata/interleaved_history.rs` forces alternating failures for
+  two histories, checks consumer queue visits and cancels midway through delivery.
 - `filter/pruning.rs` checks prefix work by counting glob matches at several depths
   and tests inherited matches when short-circuiting skips an undated component.
 ## Acceptance and resource costs
