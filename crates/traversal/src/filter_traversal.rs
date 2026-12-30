@@ -49,14 +49,17 @@ pub struct DslTraversalFilter {
 /// 此指纹不包含时钟；固定时钟模式的 checkpoint 在此基础上另绑定本轮时间。
 /// 实时模式继续在每次决策时读取时钟。
 ///
-/// Version 2 gates unfiltered subtree admission. Old checkpoints may contain unsafe
-/// `filter_children = false` frontiers and must be refused even when their expressions are identical.
+/// v2 binds subtree admission, v3 binds missing mtime in exclusions and v4 binds
+/// expressions affected by directory pruning. The checkpoint encoding is unchanged.
 fn selection_key(
     match_expressions: Option<&FilterExpression>,
     exclude_expressions: Option<&FilterExpression>,
 ) -> [u8; 32] {
-    // Old exclusions could drop whole subtrees when the mtime was absent.
-    let version = if exclude_expressions.is_some_and(|expr| expr.referenced_fields().modified) {
+    // An already confirmed prefix can be missing entire subtrees, even with a v3 key.
+    let version = if FilterExpression::uses_revised_pruning(match_expressions, exclude_expressions)
+    {
+        "data-mover DSL traversal filter v4"
+    } else if exclude_expressions.is_some_and(|expr| expr.referenced_fields().modified) {
         "data-mover DSL traversal filter v3"
     } else {
         "data-mover DSL traversal filter v2"
@@ -207,6 +210,16 @@ impl TraversalFilter for DslTraversalFilter {
             filter_children: check_children,
         }
     }
+}
+
+#[cfg(test)]
+fn key_for_version(filter: &DslTraversalFilter, version: u8) -> [u8; 32] {
+    let mut key =
+        blake3::Hasher::new_derive_key(&format!("data-mover DSL traversal filter v{version}"));
+    key.update(format!("{:?}", filter.match_expressions).as_bytes());
+    key.update(&[0]);
+    key.update(format!("{:?}", filter.exclude_expressions).as_bytes());
+    *key.finalize().as_bytes()
 }
 
 #[cfg(test)]
@@ -400,19 +413,28 @@ mod tests {
     }
 
     #[test]
-    fn only_modified_exclusions_invalidate_old_selection_keys() {
-        for (include, exclude, valid) in [
-            (None, None, true),
-            (Some("modified > 7d"), None, true),
-            (None, Some("size > 10"), true),
-            (None, Some(r#"modified > 7d and name == "*.tmp""#), false),
+    fn selection_keys_follow_the_affected_expression_shapes() {
+        for (include, exclude, version) in [
+            (None, None, 2),
+            (Some("modified > 7d"), None, 2),
+            (None, Some("size > 10"), 2),
+            (Some("name == a or type == file"), Some("path == tmp"), 2),
+            (Some("path == k and name == a"), None, 2),
+            (None, Some("modified > 7d and name == '*.tmp'"), 3),
+            (Some("path == k"), Some("modified > 7d"), 3),
+            (Some("path == other or name == a"), None, 4),
+            (Some("name == a or dir_date <= 20240301"), None, 4),
+            (None, Some("path != 'keep/**/c'"), 4),
+            (None, Some("type == dir and path == keep"), 4),
+            (Some("name == a or path == other"), Some("modified > 7d"), 4),
+            (None, Some("modified > 7d or (name == k and path == k)"), 4),
         ] {
             let f = filter(include, exclude);
-            let mut old = blake3::Hasher::new_derive_key("data-mover DSL traversal filter v2");
-            old.update(format!("{:?}", f.match_expressions).as_bytes());
-            old.update(&[0]);
-            old.update(format!("{:?}", f.exclude_expressions).as_bytes());
-            assert_eq!(f.selection_key() == old.finalize().as_bytes(), valid);
+            assert_eq!(
+                f.selection_key(),
+                &key_for_version(&f, version),
+                "{include:?} {exclude:?}"
+            );
         }
     }
 

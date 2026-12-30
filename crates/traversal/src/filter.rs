@@ -55,7 +55,9 @@ pub struct FilterInput<'a> {
 
 fn excluded_entry_decision(result: &MatchResult, is_dir: bool) -> Option<(bool, bool, bool)> {
     match result {
-        MatchResult::Match(MatchAddon::Path | MatchAddon::Mixed) => Some((true, false, false)),
+        // 目录级 AND 的名称、类型或时间条件不会被后代继承。
+        MatchResult::Match(MatchAddon::Path) => Some((true, false, false)),
+        MatchResult::Match(MatchAddon::Mixed) if !is_dir => Some((true, false, false)),
         MatchResult::Match(_) => Some((true, is_dir, true)),
         MatchResult::PartialMatch => Some((true, true, true)),
         MatchResult::MisMatch(_) | MatchResult::LazyMatch => None,
@@ -66,10 +68,8 @@ fn included_entry_decision(result: &MatchResult, is_dir: bool) -> Option<(bool, 
     match result {
         MatchResult::Match(MatchAddon::Path) => Some((false, is_dir, false)),
         MatchResult::Match(_) => Some((false, is_dir, true)),
-        MatchResult::PartialMatch | MatchResult::MisMatch(MisMatchAddon::Other) => {
-            Some((true, is_dir, true))
-        }
         MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch) => Some((true, false, false)),
+        MatchResult::PartialMatch | MatchResult::MisMatch(_) => Some((true, is_dir, true)),
         MatchResult::LazyMatch => None,
     }
 }
@@ -225,6 +225,7 @@ pub fn get_filter_field_definitions() -> Vec<FilterFieldDef> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FilterMode {
     Include,
+    IncludeOrBranch,
     Exclude,
 }
 
@@ -1096,7 +1097,7 @@ impl FilterExpression {
                 MatchResult::MisMatch(MisMatchAddon::Other)
             }
             FilterASTNode::Condition(condition) => {
-                Self::evaluate_condition(condition, input, now_epoch)
+                Self::evaluate_condition(condition, input, now_epoch, mode)
             }
             FilterASTNode::And(left, right) => {
                 let left_result = Self::evaluate_recursive(left, input, now_epoch, mode);
@@ -1124,6 +1125,12 @@ impl FilterExpression {
                 left_result & right_result
             }
             FilterASTNode::Or(left, right) => {
+                let mode = match mode {
+                    FilterMode::Exclude => FilterMode::Exclude,
+                    FilterMode::Include | FilterMode::IncludeOrBranch => {
+                        FilterMode::IncludeOrBranch
+                    }
+                };
                 let left_result = Self::evaluate_recursive(left, input, now_epoch, mode);
 
                 // 短路求值：左侧 Match 时直接返回
@@ -1156,6 +1163,7 @@ impl FilterExpression {
         condition: &FilterCondition,
         input: &FilterInput<'_>,
         now_epoch: i64,
+        mode: FilterMode,
     ) -> MatchResult {
         let FilterInput {
             file_name,
@@ -1207,6 +1215,10 @@ impl FilterExpression {
                         MatchResult::Match(_) | MatchResult::PartialMatch => {
                             MatchResult::MisMatch(MisMatchAddon::Other)
                         }
+                        // ** 之后的后缀可在更深一层命中，否定条件只在当前目录成立。
+                        MatchResult::MisMatch(MisMatchAddon::WildcardSuffix) => {
+                            MatchResult::Match(MatchAddon::NonPath)
+                        }
                         MatchResult::MisMatch(_) => MatchResult::Match(MatchAddon::Path),
                         MatchResult::LazyMatch => MatchResult::LazyMatch,
                     },
@@ -1248,7 +1260,7 @@ impl FilterExpression {
                 })
             }
             FilterCondition::DirDate { operator, epoch } => {
-                Self::evaluate_dir_date(*operator, *epoch, file_name, file_type)
+                Self::evaluate_dir_date(*operator, *epoch, input, mode)
             }
         }
     }
@@ -1290,16 +1302,10 @@ impl FilterExpression {
     fn evaluate_dir_date(
         operator: CompareOp,
         epoch: i64,
-        file_name: Option<&str>,
-        file_type: Option<&str>,
+        input: &FilterInput<'_>,
+        mode: FilterMode,
     ) -> MatchResult {
-        if file_type != Some("dir") {
-            return MatchResult::Match(MatchAddon::NonPath);
-        }
-        let Some(dir_epoch) = file_name.and_then(extract_date_from_dir_name) else {
-            return MatchResult::Match(MatchAddon::NonPath);
-        };
-        let matches = match operator {
+        let matches = |dir_epoch: i64| match operator {
             CompareOp::Eq => dir_epoch / 86_400 == epoch / 86_400,
             CompareOp::Ne => dir_epoch / 86_400 != epoch / 86_400,
             CompareOp::Lt => dir_epoch < epoch,
@@ -1307,10 +1313,26 @@ impl FilterExpression {
             CompareOp::Le => dir_epoch <= epoch,
             CompareOp::Ge => dir_epoch >= epoch,
         };
-        if matches {
-            MatchResult::Match(MatchAddon::Path)
-        } else {
-            MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch)
+        // OR 的其他分支可能保留了日期不符的目录。续扫也从相对路径恢复
+        // 当前分支的祖先约束，否则文件的默认透传会把整个目录重新放行。
+        if mode == FilterMode::IncludeOrBranch
+            && let Some((parent, _)) = input
+                .file_path
+                .and_then(|p| p.trim_end_matches('/').rsplit_once('/'))
+            && !parent
+                .split('/')
+                .filter_map(extract_date_from_dir_name)
+                .all(matches)
+        {
+            return MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch);
+        }
+        if input.file_type != Some("dir") {
+            return MatchResult::Match(MatchAddon::NonPath);
+        }
+        match input.file_name.and_then(extract_date_from_dir_name) {
+            None => MatchResult::Match(MatchAddon::NonPath),
+            Some(day) if matches(day) => MatchResult::Match(MatchAddon::Path),
+            Some(_) => MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch),
         }
     }
 
@@ -1361,7 +1383,7 @@ impl FilterExpression {
 enum MatchAddon {
     /// 只有路径条件的匹配
     Path,
-    /// 没有路径条件的匹配
+    /// 仅当前条目命中，包括无法向后代传递的否定路径。
     NonPath,
     /// 既有路径条件又有非路径条件的匹配
     Mixed,
@@ -1372,6 +1394,8 @@ enum MatchAddon {
 enum MisMatchAddon {
     /// 文件路径深度超过条件中指定的深度
     FullPathNotMatch,
+    /// ** 前的路径已命中，后缀仍可能在更深层命中。
+    WildcardSuffix,
     /// 其他导致不匹配的原因
     Other,
 }
@@ -1478,20 +1502,14 @@ impl BitOr for MatchResult {
             (MatchResult::PartialMatch, _) | (_, MatchResult::PartialMatch) => {
                 MatchResult::PartialMatch
             }
-            // 两个操作数均为 MisMatch 的情况
-            (MatchResult::MisMatch(addon1), MatchResult::MisMatch(addon2)) => {
-                // 优先保留 FullPathNotMatch 标记
-                let result_addon = match (addon1, addon2) {
-                    (MisMatchAddon::FullPathNotMatch, _) | (_, MisMatchAddon::FullPathNotMatch) => {
-                        MisMatchAddon::FullPathNotMatch
-                    }
-                    _ => MisMatchAddon::Other,
-                };
-                MatchResult::MisMatch(result_addon)
-            }
-            // 任一操作数为 MisMatch 的情况
-            (MatchResult::MisMatch(addon), _) | (_, MatchResult::MisMatch(addon)) => {
-                MatchResult::MisMatch(addon)
+            // OR 必须两支都能排除整棵子树。另一支只在本目录不匹配或缺值时，
+            // 仍然隐藏当前目录，但必须检查后代。
+            (
+                MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch),
+                MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch),
+            ) => MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch),
+            (MatchResult::MisMatch(_), _) | (_, MatchResult::MisMatch(_)) => {
+                MatchResult::MisMatch(MisMatchAddon::Other)
             }
             // 两个操作数为 LazyMatch 的情况
             (MatchResult::LazyMatch, MatchResult::LazyMatch) => MatchResult::LazyMatch,
@@ -1591,7 +1609,7 @@ fn match_directory_prefix(
         return if suffix_matches {
             MatchResult::PartialMatch
         } else {
-            MatchResult::MisMatch(MisMatchAddon::Other)
+            MatchResult::MisMatch(MisMatchAddon::WildcardSuffix)
         };
     }
     MatchResult::PartialMatch
@@ -3331,7 +3349,7 @@ mod tests {
         // MisMatch(Other) | MisMatch(Other) => MisMatch; but ** at start -> needs partial check
         // The path "src" doesn't match "**/test" fully; it's a dir, partial match check:
         // truncated pattern for depth 1 = "**", matches "src" -> but pattern_after_wildcard = ["test"],
-        // file_last = "src", "src" doesn't match "test" -> MisMatch(Other)
+        // file_last = "src", "src" doesn't match "test" -> MisMatch(WildcardSuffix)
         // So: MisMatch(Other) | MisMatch(Other) => MisMatch(Other)
         assert!(matches!(r, MatchResult::MisMatch(_)));
     }
@@ -3602,12 +3620,13 @@ mod tests {
             MatchResult::PartialMatch
         );
 
-        // MisMatch | MisMatch
-        assert_eq!(
-            MatchResult::MisMatch(MisMatchAddon::Other)
-                | MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch),
-            MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch)
-        );
+        let full = MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch);
+        let other = MatchResult::MisMatch(MisMatchAddon::Other);
+        assert_eq!(full.clone() | full.clone(), full);
+        for branch in [other.clone(), MatchResult::LazyMatch] {
+            assert_eq!(full.clone() | branch.clone(), other);
+            assert_eq!(branch | full.clone(), other);
+        }
 
         // LazyMatch | LazyMatch
         assert_eq!(

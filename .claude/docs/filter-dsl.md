@@ -50,12 +50,41 @@
 祖先匹配允许每个 `**` 匹配零段，例如 `path == "k/**/a"` 命中 `k/a` 后，
 `k/a/allowed` 仍继承路径命中；存在 exclude 时也不会因逐项评估而误排除它。
 存在 exclude 或白名单含 name / modified / dir_date 等条件时，被保留目录的子项仍逐项评估。
-`dir_date` 因此会按嵌套日期目录自身的日期判断；文件和无日期目录仍透传。
-这个门控只改变被保留目录的 `check_children`，文件判定和停止下钻的判定保持原有语义。
+### 目录剪枝与排除
 
-DSL 续扫指纹绑定解析后的表达式和过滤语义版本（黑名单引用 modified 时使用 v3，其他情况沿用 v2）。升级前的 DSL 检查点
-可能已保存错误的 `filter_children = false`，升级后以 `ResumeRefusal::Mismatch` 拒绝续扫，
-调用方须从头扫描。检查点格式和没有 DSL filter 的扫描不受此语义版本变更影响。
+命中黑名单可以隐藏当前目录。要停止下钻，还需排除所有后代。正向路径命中能向后代传递，
+与名称、类型、时间等逐项条件组合的 AND 需要继续检查子项。
+对于 `path != "keep/**/c"`，`drop` 与固定前缀不同，可以剪枝。
+`keep/b` 只是当前层未匹配后缀，必须继续访问 `keep/b/c`。
+
+白名单 OR 只有在两支都排除整棵子树时才能停止下钻。某支仅在本层不匹配或缺值时，仍需检查子项。
+当 OR 包含 `dir_date` 时，日期分支从相对路径检查祖先日期，防止其他分支保留目录后，
+普通文件因自身无日期被错误放行。例：`dir_date <= 20240301 or name == pick` 在
+`20240501` 下仍保留 `pick`，跳过 `plain`。续扫使用同一规则。
+
+下表按 `(should_skip, continue_scan, check_children)` 描述目录决策。示例均假定目录缺少 mtime。
+
+| 白名单 | 黑名单 | 目录 | 三元组 |
+|---|---|---|---|
+| 无 | `path == keep and modified < 7d` | `keep` | `(false,true,true)` |
+| 无 | `(modified > 7d and type == dir) or path != "keep/**/c"` | `keep/b` | `(true,true,true)` |
+| 无 | `(modified > 7d and type == dir) or path != "keep/**/c"` | `drop` | `(true,false,false)` |
+| 无 | `(modified > 7d and type == dir) or (path == keep and type == dir)` | `keep` | `(true,true,true)` |
+| `path == other or name == a` | `modified > 7d and type == dir` | `keep` | `(true,true,true)` |
+| `path == keep` | 无 | `keep` | `(false,true,false)` |
+
+### 续扫兼容性
+
+有序表达式和语义版本共同决定 DSL 续扫指纹。按下列优先级选择版本，包括嵌套和可能短路的分支。
+
+1. **v4** 覆盖白名单 OR 下的 `path` 或 `dir_date`、黑名单 AND 下的 `path` 或 `dir_date`，
+   以及黑名单中 `**` 后带后缀的否定路径。这些规则的 v2 或 v3 进度可能已越过错误剪掉的子树。
+2. **v3** 用于其余引用 `modified` 的黑名单。v2 在时间缺失时可能误排除文件或剪掉目录。
+3. **v2** 适用于其余规则。v2 解决了更早版本可能保存错误 `filter_children = false` 的问题。
+
+版本按表达式结构保守选取，与本轮是否实际缺时间、是否发生剪枝无关。
+指纹变化时返回 `ResumeRefusal::Mismatch`，调用方需从头扫描。升级和回退均不能复用不匹配的进度。
+检查点编码和没有 DSL filter 的扫描不变。
 
 被 filter 拦下的目录在遍历输出里是**可观测**的，`(emit, descend)` 两个分量各自对应不同的证据：
 

@@ -1,4 +1,37 @@
-use super::{CompareOp, FilterASTNode, FilterCondition};
+use super::{CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterMode};
+
+impl FilterExpression {
+    /// Only these expression shapes could have lost descendants under the old pruning rules.
+    pub(crate) fn uses_revised_pruning(include: Option<&Self>, exclude: Option<&Self>) -> bool {
+        fn visit(node: &FilterASTNode, mode: FilterMode, combined: bool) -> bool {
+            match node {
+                FilterASTNode::And(left, right) | FilterASTNode::Or(left, right) => {
+                    let combined = combined
+                        || matches!(
+                            (mode, node),
+                            (FilterMode::Include, FilterASTNode::Or(..))
+                                | (FilterMode::Exclude, FilterASTNode::And(..))
+                        );
+                    visit(left, mode, combined) || visit(right, mode, combined)
+                }
+                FilterASTNode::Condition(FilterCondition::Path {
+                    operator,
+                    pattern_after_wildcard,
+                    ..
+                }) => {
+                    combined
+                        || (mode == FilterMode::Exclude
+                            && *operator == CompareOp::Ne
+                            && !pattern_after_wildcard.is_empty())
+                }
+                FilterASTNode::Condition(FilterCondition::DirDate { .. }) => combined,
+                FilterASTNode::Condition(_) => false,
+            }
+        }
+        include.is_some_and(|expr| visit(&expr.root, FilterMode::Include, false))
+            || exclude.is_some_and(|expr| visit(&expr.root, FilterMode::Exclude, false))
+    }
+}
 
 /// Only positive path matches are inherited by every descendant of a matched directory.
 /// A negative path match can become false below it when `**` precedes another component.
@@ -79,6 +112,23 @@ mod tests {
         assert!(!decision(include, None, "k/plain.txt", "file", None).0);
         assert!(!decision(include, None, "outside.pdf", "file", None).0);
         assert!(decision(include, None, "outside.txt", "file", None).0);
+    }
+
+    #[test]
+    fn a_rejected_date_directory_still_blocks_transparent_files() {
+        // Files have no directory date and would otherwise satisfy the first branch.
+        for rule in [
+            "dir_date <= 20240301 or name == pick",
+            "name == pick or dir_date <= 20240301",
+        ] {
+            assert_eq!(
+                decision(rule, None, "20240501", "dir", None),
+                (true, true, true)
+            );
+            assert!(decision(rule, None, "20240501/misc/plain", "file", None).0);
+            assert!(!decision(rule, None, "20240501/misc/pick", "file", None).0);
+            assert!(!decision(rule, None, "20240101/plain", "file", None).0);
+        }
     }
 
     #[test]

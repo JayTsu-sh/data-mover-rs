@@ -12,9 +12,9 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    FailureScope, ScanTotals, StorageTraversalSource, TraversalCandidate, TraversalDecision,
-    TraversalFilter, TraversalItem, TraversalOrder, TraversalOutcome, TraversalRequest,
-    TraversalSource,
+    FailureScope, Resumable, ScanTotals, StorageTraversalSource, TraversalCandidate,
+    TraversalDecision, TraversalFilter, TraversalItem, TraversalOrder, TraversalOutcome,
+    TraversalRequest, TraversalSource,
 };
 use crate::model::{
     EntryKind, FailureClass, MetadataFamily, MetadataRequirements, ObservationMode,
@@ -418,4 +418,129 @@ async fn throttling_past_the_budget_fails_one_listing_not_the_traversal() -> Tes
     );
     assert_eq!(totals(&outcome).listing_failures, 1);
     Ok(())
+}
+
+async fn check_filter_with_missing_prefix_time(
+    protocol: &Arc<MemoryS3>,
+    include: Option<&str>,
+    exclude: &str,
+    expected: &[&str],
+    filtered: u64,
+    pruned: u64,
+) -> TestResult {
+    let filter = Arc::new(
+        crate::DslTraversalFilter::parse(include, Some(exclude))?.with_time_anchor(1_800_000_010),
+    );
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        let make = || {
+            request()
+                .order(order)
+                .filter(filter.clone())
+                .observation_plan(
+                    ObservationPlan::default().with_timestamps(ObservationMode::InlineOnly),
+                )
+        };
+        let (items, outcome) = traverse(
+            protocol,
+            make().resumable(Resumable::On {
+                every: Duration::ZERO,
+            }),
+        )
+        .await?;
+        let counts = totals(&outcome);
+        let paths = |items: &[TraversalItem]| {
+            entries(items)
+                .into_iter()
+                .map(|e| e.path().to_string())
+                .collect::<Vec<_>>()
+        };
+        let mut full = paths(&items);
+        full.sort();
+        assert_eq!(full, expected, "{order:?} {include:?} {exclude}");
+        assert_eq!((counts.filtered, counts.pruned_dirs), (filtered, pruned));
+        assert_eq!((counts.listing_failures, counts.failed_children), (0, 0));
+
+        let mut saved = 0;
+        for (index, item) in items.iter().enumerate() {
+            let TraversalItem::Checkpoint(checkpoint) = item else {
+                continue;
+            };
+            saved += 1;
+            let (suffix, outcome) =
+                traverse(protocol, make().resume_from((**checkpoint).clone())).await?;
+            totals(&outcome);
+            // A checkpoint may replay entries. It may never skip an undelivered file.
+            let mut delivered = paths(&items[..index]);
+            delivered.extend(paths(&suffix));
+            delivered.sort();
+            delivered.dedup();
+            assert_eq!(
+                delivered, expected,
+                "{order:?} at {index}: {include:?} {exclude}"
+            );
+        }
+        assert!(saved > 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn filter_keeps_matching_descendants_when_s3_prefixes_have_no_mtime() -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    for key in ["keep/a", "keep/b/c", "drop/x", "top"] {
+        put(&protocol, key, b"1").await?;
+    }
+    protocol.listing().page_size = 1;
+    *protocol.last_modified.lock().await = Some(StorageTimestamp::new(
+        1_800_000_000_000_000_000,
+        TimePrecision::Milliseconds,
+    )?);
+    let missing = "modified > 7d and type == dir";
+    for swapped in [false, true] {
+        let either = |a: &str, b: &str| {
+            if swapped {
+                format!("({b}) or ({a})")
+            } else {
+                format!("({a}) or ({b})")
+            }
+        };
+        // Only the disjoint prefix drop can be pruned. keep/b/c must survive.
+        check_filter_with_missing_prefix_time(
+            &protocol,
+            None,
+            &either(missing, "path != 'keep/**/c'"),
+            &["keep", "keep/b/c"],
+            4,
+            1,
+        )
+        .await?;
+        check_filter_with_missing_prefix_time(
+            &protocol,
+            None,
+            &either(missing, "path == keep and type == dir"),
+            &["drop", "drop/x", "keep/a", "keep/b/c", "top"],
+            2,
+            0,
+        )
+        .await?;
+        check_filter_with_missing_prefix_time(
+            &protocol,
+            Some(&either("path == other", "name == a")),
+            missing,
+            &["keep/a"],
+            6,
+            0,
+        )
+        .await?;
+    }
+    // The actual objects have timestamps, even though their prefixes do not.
+    check_filter_with_missing_prefix_time(
+        &protocol,
+        None,
+        "path == 'keep/**' and modified < 7d",
+        &["drop", "drop/x", "keep", "keep/b", "top"],
+        2,
+        0,
+    )
+    .await
 }

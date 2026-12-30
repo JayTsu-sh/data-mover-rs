@@ -355,3 +355,52 @@ async fn current_dsl_checkpoints_resume_without_losing_entries_or_bypassing_excl
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn old_checkpoints_cannot_skip_a_previously_pruned_subtree() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::create_dir(root.path().join("keep"))?;
+    std::fs::write(root.path().join("keep/a"), b"payload")?;
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        for (version, exclude) in [(2, None), (3, Some("modified > 7d and type == dir"))] {
+            let make = || {
+                DslTraversalFilter::parse(Some("path == other or name == a"), exclude)
+                    .assert_value("filter")
+                    .with_time_anchor(1_800_000_010)
+            };
+            let request = |filter| {
+                TraversalRequest::new(StoragePath::root())
+                    .order(order)
+                    .filter(Arc::new(filter))
+                    .observation_plan(
+                        ObservationPlan::default().with_timestamps(ObservationMode::InlineOnly),
+                    )
+            };
+            let mut old = make();
+            old.selection_key = super::key_for_version(&old, version);
+            let scan_before = scan(
+                root.path(),
+                request(old).resumable(Resumable::On {
+                    every: Duration::ZERO,
+                }),
+            )
+            .await?;
+            assert_completed(&scan_before);
+            let (_, checkpoint) = scan_before
+                .saved
+                .into_iter()
+                .next()
+                .ok_or_else(|| io::Error::other("missing checkpoint"))?;
+            let resumed = scan(root.path(), request(make()).resume_from(checkpoint)).await?;
+            assert_eq!(resumed.paths, [] as [String; 0]);
+            assert_eq!(
+                resumed.outcome,
+                Err(TraversalTerminalFailure::Resume(ResumeRefusal::Mismatch))
+            );
+            let fresh = scan(root.path(), request(make())).await?;
+            assert_completed(&fresh);
+            assert_eq!(fresh.paths, ["keep/a"]);
+        }
+    }
+    Ok(())
+}
