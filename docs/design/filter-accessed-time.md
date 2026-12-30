@@ -190,7 +190,9 @@ The consumer keeps a cancellation fallback for every observed failure. Only
 facts that a later read or identity check might replace need a second copy
 for page assembly. A final result carries its own diagnostics. When earlier
 and final observations overlap, traversal compares path, version, family,
-class and transience within that child. It preserves delivery order.
+class and transience within that child. The first occurrence fixes the delivery
+position even when the same failure recurs on a successful retry. New diagnostics
+follow the earlier ones, before the child entry.
 
 When the destination stores mtime, an automatic or captured copy that requests
 timestamps and lacks mtime propagates any retained timestamp failure, including

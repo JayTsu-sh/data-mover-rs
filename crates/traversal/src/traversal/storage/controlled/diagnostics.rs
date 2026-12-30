@@ -49,7 +49,7 @@ impl ChildFacts<'_> {
         {
             let mut page = self.page.0.lock();
             let pending = page.entry(self.place).or_default();
-            retain_new(&mut failures, pending.iter());
+            failures.retain(unseen(pending));
             pending.extend(failures.iter().cloned());
         }
         record_metadata(self.consumer, failures);
@@ -106,7 +106,7 @@ impl ChildFacts<'_> {
                 pending.clear();
                 failures.clear();
             } else {
-                retain_new(&mut failures, pending.iter());
+                failures.retain(unseen(pending));
             }
         }
         failures
@@ -115,10 +115,7 @@ impl ChildFacts<'_> {
 
 /// Keep the original order. A retry can overlap an entire version history,
 /// so index the borrowed facts once per merge, scoped to this child.
-pub(super) fn retain_new<'a>(
-    failures: &mut Vec<ObservationFailure>,
-    mut known: impl Iterator<Item = &'a ObservationFailure>,
-) {
+pub(super) fn unseen(known: &[ObservationFailure]) -> impl Fn(&ObservationFailure) -> bool + '_ {
     fn key(f: &ObservationFailure) -> (&StoragePath, &SourceVersion, MetadataFamily, u8, u8) {
         (
             &f.path,
@@ -128,15 +125,10 @@ pub(super) fn retain_new<'a>(
             f.transience as u8,
         )
     }
-    if let [only] = failures.as_slice() {
-        if known.any(|fact| fact == only) {
-            failures.clear();
-        }
-        return;
-    }
-    let seen: HashSet<_> = known.map(key).collect();
-    if !seen.is_empty() {
-        failures.retain(|fact| !seen.contains(&key(fact)));
+    let seen = (known.len() > 1).then(|| known.iter().map(key).collect::<HashSet<_>>());
+    move |fact| match &seen {
+        Some(index) => !index.contains(&key(fact)),
+        None => !known.contains(fact),
     }
 }
 

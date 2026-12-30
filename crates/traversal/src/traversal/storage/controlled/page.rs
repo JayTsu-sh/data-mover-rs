@@ -144,34 +144,30 @@ pub(super) async fn prepare(
     for (place, child) in settled.into_iter().enumerate() {
         let before = preparation.items.len();
         preparation.child(child, consumer)?;
-        let mut prior = pending.take(place);
+        let prior = pending.take(place);
         if prior.is_empty() {
             continue;
         }
-        // If a later read succeeded, the final observation no longer carries
-        // the earlier failure. Keep it in the same bundle, before the entry.
+        // Earlier attempts own the first position of every repeated fact.
+        // The final bundle contributes only previously unseen diagnostics.
         if let Some(bundle) = preparation.items.get_mut(before) {
-            let current = bundle.iter().filter_map(|item| {
+            let unseen = super::diagnostics::unseen(&prior);
+            let mut rest = VecDeque::new();
+            while let Some(item) = bundle.pop() {
                 #[cfg(test)]
                 if let Some(visits) = &shared.probe.diagnostic_visits {
                     visits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 match item {
-                    TraversalItem::ObservationFailure(failure) => Some(failure.as_ref()),
-                    _ => None,
+                    TraversalItem::ObservationFailure(ref failure) if !unseen(failure) => {}
+                    other => rest.push_back(other),
                 }
-            });
-            super::diagnostics::retain_new(&mut prior, current);
-            if !prior.is_empty() {
-                let mut items: VecDeque<_> = prior
-                    .into_iter()
-                    .map(|fact| TraversalItem::ObservationFailure(Box::new(fact)))
-                    .collect();
-                while let Some(item) = bundle.pop() {
-                    items.push_back(item);
-                }
-                *bundle = Bundle::Many(items);
             }
+            drop(unseen);
+            for fact in prior.into_iter().rev() {
+                rest.push_front(TraversalItem::ObservationFailure(Box::new(fact)));
+            }
+            *bundle = Bundle::Many(rest);
         } else {
             preparation.count(ChildItem::ObservationFailures(prior), None, None);
         }
