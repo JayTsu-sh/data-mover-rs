@@ -111,6 +111,7 @@ async fn observe_history(
     plan: ObservationPlan,
     latest_only: bool,
     cancel: &CancellationToken,
+    consumer: Option<ConsumerObservation<'_>>,
 ) -> Result<ObservedEntry, ObservationError> {
     let history_path =
         ObjectHistory::source_path(&descriptor.path, descriptor.kind).map_err(|_| {
@@ -122,6 +123,7 @@ async fn observe_history(
     let path = &history_path;
     let capabilities = metadata_role.observation_capabilities();
     let mut observations = Vec::new();
+    let register = consumer.map(|state| state.facts.history());
     for record in history.records_mut() {
         if record.is_delete_marker() || (latest_only && !record.is_latest()) {
             continue;
@@ -169,7 +171,13 @@ async fn observe_history(
             }
         };
         preserve_record_timestamp(&mut metadata, record, plan);
-        observations.extend(super::output::metadata_failures(path, &version, &metadata));
+        let failures = super::output::metadata_failures(path, &version, &metadata);
+        if let Some(register) = &register {
+            // The page owns these facts even if the next read never returns.
+            register(failures);
+        } else {
+            observations.extend(failures);
+        }
         record.set_metadata(metadata);
     }
     let mut metadata = match history.current().and_then(VersionRecord::metadata) {
@@ -352,15 +360,11 @@ pub(super) async fn observe(
             plan,
             latest_only,
             cancel,
+            consumer,
         )
         .await;
     }
     observe_entry(namespace, metadata_role, descriptor, plan, consumer, None).await
-}
-
-pub(super) struct LinkSnapshot<'a> {
-    pub(super) metadata: OnceCell<MetadataObservations>,
-    pub(super) register: &'a (dyn Fn(Vec<ObservationFailure>) + Sync),
 }
 
 pub(super) async fn observe_entry(
@@ -369,7 +373,7 @@ pub(super) async fn observe_entry(
     descriptor: SourceDescriptor,
     plan: ObservationPlan,
     consumer: Option<ConsumerObservation<'_>>,
-    cached: Option<&LinkSnapshot<'_>>,
+    cached: Option<&OnceCell<MetadataObservations>>,
 ) -> Result<ObservedEntry, ObservationError> {
     match observe_io(
         namespace,
@@ -399,25 +403,24 @@ async fn observe_io(
     descriptor: &SourceDescriptor,
     plan: ObservationPlan,
     consumer: Option<ConsumerObservation<'_>>,
-    cached: Option<&LinkSnapshot<'_>>,
+    cached: Option<&OnceCell<MetadataObservations>>,
 ) -> Result<(MetadataObservations, Option<SymlinkTarget>), ObservationError> {
-    let read = || observe_metadata(metadata_role, descriptor, plan, consumer);
+    let read = || async {
+        let values = observe_metadata(metadata_role, descriptor, plan, consumer).await?;
+        if descriptor.kind == EntryKind::Symlink
+            && let Some(state) = consumer
+        {
+            // Cancellation can seal the ledger while read_link is still pending.
+            state.facts.record(super::output::metadata_failures(
+                &descriptor.path,
+                descriptor.version(),
+                &values,
+            ));
+        }
+        Ok::<_, ObservationError>(values)
+    };
     let metadata = match cached {
-        Some(snapshot) => snapshot
-            .metadata
-            .get_or_try_init(|| async {
-                let values = read().await?;
-                // Commit these facts once, before read_link or reconnect can suspend.
-                let failures = super::output::metadata_failures(
-                    &descriptor.path,
-                    descriptor.version(),
-                    &values,
-                );
-                (snapshot.register)(failures);
-                Ok::<_, ObservationError>(values)
-            })
-            .await?
-            .clone(),
+        Some(snapshot) => snapshot.get_or_try_init(read).await?.clone(),
         None => read().await?,
     };
     let scoped = |failure| throttling_scoped_to(&descriptor.path, Operation::Observe, failure);

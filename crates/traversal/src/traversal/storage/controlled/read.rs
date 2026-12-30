@@ -6,7 +6,7 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use super::super::observe::{
-    ConsumerObservation, LinkSnapshot, ObservationError, Pending, observe, observe_entry,
+    ConsumerObservation, ObservationError, Pending, observe, observe_entry,
 };
 use super::super::output::metadata_failures;
 use super::super::{ListedDependencies, Shared, StorageTraversalSource, entry_failure};
@@ -48,10 +48,7 @@ pub(in crate::traversal::storage) async fn observation(
     };
     // Link data and metadata are separate reads. A failed read_link must not
     // overwrite an already observed ACL or ask the metadata role a second time.
-    let snapshot = LinkSnapshot {
-        metadata: OnceCell::new(),
-        register: &|failures| facts.record(failures),
-    };
+    let snapshot = OnceCell::new();
     let mut result = run(
         connection,
         &descriptor.path,
@@ -94,7 +91,7 @@ pub(in crate::traversal::storage) async fn observation(
     )
     .await
     .map(|(entry, _)| entry);
-    if let (Err(error), Some(snapshot)) = (&mut result, snapshot.metadata.get())
+    if let (Err(error), Some(snapshot)) = (&mut result, snapshot.get())
         && error.observations.is_empty()
     {
         error.observations = metadata_failures(&descriptor.path, descriptor.version(), snapshot);

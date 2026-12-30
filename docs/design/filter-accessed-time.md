@@ -173,8 +173,10 @@ For NFS, a listed owner or group known to be unmappable rejects required
 ownership as permanent Unsupported before an ACL or xattr lookup, just as
 GETATTR does. Missing ownership attributes can still require a lookup.
 
-Before waiting for a point lookup, consumer-completed traversal records settled
-inline failures for that child.
+Consumer-completed traversal records settled inline failures before a point
+lookup, symlink metadata failures before reading the link target, and each
+version’s failures before observing the next version. This applies with and
+without controlled recovery.
 Cancellation or an exhausted reconnect window drains those facts. A successful
 retry emits each distinct failure once before the entry. Two children with the
 same failure class retain separate diagnostics.

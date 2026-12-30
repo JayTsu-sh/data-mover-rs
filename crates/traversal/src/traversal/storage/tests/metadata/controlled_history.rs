@@ -1,4 +1,4 @@
-//! A long object history must not cause a full bundle scan per diagnostic.
+//! Preserve settled diagnostics across cancellation and recovery with linear history merges.
 use std::time::Duration;
 
 use super::*;
@@ -138,4 +138,181 @@ async fn check_history(n: usize, recover: bool, cancel: bool) {
         matches!(session.finish().await, Ok(TraversalOutcome::Completed(done))
             if done.totals.emitted == 1 && done.totals.failed_children == 0)
     );
+}
+
+struct PausedRead {
+    history: bool,
+    ready: tokio_util::sync::CancellationToken,
+}
+#[async_trait]
+impl Namespace for PausedRead {
+    async fn stat(
+        &self,
+        path: &StoragePath,
+        _: bool,
+    ) -> Result<SourceDescriptor, StorageRoleFailure> {
+        let mut root = descriptor("root", EntryKind::Directory);
+        root.path = path.clone();
+        Ok(root)
+    }
+    fn list(&self, req: ListRequest) -> ListingStream {
+        if self.history {
+            return Versions(2).list(req);
+        }
+        let mut link = descriptor("link", EntryKind::Symlink);
+        link.inline_timestamps = Some(TimestampMetadata {
+            accessed: times().modified,
+            modified: None,
+            ..times()
+        });
+        entries(&req.path, vec![link])
+    }
+    async fn read_link(&self, _: &StoragePath) -> Result<SymlinkTarget, StorageRoleFailure> {
+        self.ready.cancel();
+        std::future::pending().await
+    }
+}
+#[async_trait]
+impl Metadata for PausedRead {
+    fn observation_capabilities(&self) -> MetadataCapabilities {
+        MetadataCapabilities::default()
+            .with(F::Tags, S::Supported)
+            .with(F::Timestamps, S::Supported)
+    }
+    fn observe_listed(
+        &self,
+        child: &SourceDescriptor,
+        plan: ObservationPlan,
+    ) -> Option<Result<MetadataObservations, StorageRoleFailure>> {
+        if self.history {
+            return None;
+        }
+        let mut facts = crate::model::MetadataObservationParts::default();
+        if plan.timestamps() != M::Omit {
+            facts.timestamps = MetadataObservation::Value {
+                value: child.inline_timestamps?,
+                provenance: MetadataProvenance::Inline,
+            };
+            facts.retain_failure_summary(crate::model::MetadataObservationFailure {
+                family: F::Timestamps,
+                class: FailureClass::Protocol,
+                transience: Transience::Permanent,
+            });
+        }
+        Some(Ok(facts.build().unwrap_or_else(|e| panic!("{e}"))))
+    }
+    async fn observe_copy_bound_version(
+        &self,
+        _: &StoragePath,
+        _: &SourceIdentity,
+        version: &SourceVersion,
+        _: ObservationPlan,
+    ) -> Result<CopiedMetadataObservation, StorageRoleFailure> {
+        if version.version_id() == Some("v00001") {
+            self.ready.cancel();
+            return std::future::pending().await;
+        }
+        let facts = crate::model::MetadataObservationParts {
+            tags: MetadataObservation::Failed {
+                class: FailureClass::PermissionDenied,
+                transience: Transience::Permanent,
+            },
+            ..Default::default()
+        };
+        Ok(CopiedMetadataObservation {
+            observations: facts.build().unwrap_or_else(|e| panic!("{e}")),
+            mode_without_ownership: None,
+            owner_names_unmapped: false,
+        })
+    }
+    async fn observe(
+        &self,
+        _: &StoragePath,
+        _: ObservationPlan,
+    ) -> Result<MetadataObservations, StorageRoleFailure> {
+        unreachable!()
+    }
+    async fn apply(
+        &self,
+        _: &StoragePath,
+        _: MetadataMutation,
+        _: tokio_util::sync::CancellationToken,
+    ) -> Result<(), StorageRoleFailure> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn cancelling_during_read_link_preserves_the_known_timestamp_failure() {
+    for recover in [false, true] {
+        cancel_during_read(false, recover).await;
+    }
+}
+
+#[tokio::test]
+async fn cancelling_during_read_of_next_version_preserves_earlier_failures() {
+    for recover in [false, true] {
+        cancel_during_read(true, recover).await;
+    }
+}
+
+async fn cancel_during_read(history: bool, recover: bool) {
+    let role = Arc::new(PausedRead {
+        history,
+        ready: tokio_util::sync::CancellationToken::new(),
+    });
+    let source = StorageTraversalSource::with_roles(role.clone(), role.clone());
+    let mut request = TraversalRequest::new(StoragePath::root())
+        .order(TraversalOrder::Unordered)
+        .latest_metadata_only(false);
+    let (child, version, family, class) = if history {
+        request = request.observation_plan(ObservationPlan::default().with_tags(M::BestEffort));
+        (
+            "file",
+            SourceVersion::Id("v00000".to_owned()),
+            F::Tags,
+            FailureClass::PermissionDenied,
+        )
+    } else {
+        request = request
+            .observation_plan(ObservationPlan::default().with_timestamps(M::BestEffort))
+            .filter(Arc::new(
+                crate::DslTraversalFilter::parse(Some("accessed > 7d"), None)
+                    .unwrap_or_else(|e| panic!("{e}"))
+                    .with_time_anchor(30 * 86400),
+            ));
+        (
+            "link",
+            SourceVersion::Current,
+            F::Timestamps,
+            FailureClass::Protocol,
+        )
+    };
+    request.consumer_completion_budget = NonZeroUsize::new(1024 * 1024);
+    let cancel = request.cancel.clone();
+    let mut session = if recover {
+        recovering(&source, request)
+    } else {
+        source.traverse(request)
+    };
+    tokio::time::timeout(Duration::from_secs(3), role.ready.cancelled())
+        .await
+        .unwrap_or_else(|_| panic!("did not reach next read"));
+    cancel.cancel();
+    let mut feedback = Vec::new();
+    let item = session.next_item(&mut feedback).await;
+    let Some(TraversalItem::ObservationFailure(failure)) = item else {
+        panic!("expected pending diagnostic, got {item:?}, recover={recover}")
+    };
+    assert_eq!(failure.path.as_str(), child);
+    assert_eq!(failure.version, version);
+    assert_eq!(
+        (failure.family, failure.class, failure.transience),
+        (family, class, Transience::Permanent)
+    );
+    assert!(session.next_item(&mut feedback).await.is_none());
+    assert!(matches!(
+        session.finish().await,
+        Ok(TraversalOutcome::Cancelled)
+    ));
 }
