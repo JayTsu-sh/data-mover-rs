@@ -36,7 +36,7 @@ use crate::storage::{Metadata, Namespace, SourceDescriptor, StorageRoleFailure};
 use crate::traversal::{ObservationFailure, TraversalTerminalFailure};
 
 /// Facts obtained before a later operation failed, carried only on the internal result path.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct ObservationError {
     pub(super) failure: StorageRoleFailure,
     pub(super) observations: Vec<ObservationFailure>,
@@ -311,65 +311,8 @@ fn assemble_entry(
     }
 }
 
-/// What the listing's task made of one child.
-pub(super) enum Listed {
-    /// Observed already: nothing about it needed backend I/O.
-    Observed(Result<Box<ObservedEntry>, ObservationError>),
-    /// Needs backend I/O (a symlink's target, metadata the listing did not carry), which starts
-    /// once the child is admitted.
-    Unobserved(Box<SourceDescriptor>),
-}
-
-impl Listed {
-    /// Bytes of the path the child is known by, for the residency probe.
-    #[cfg(test)]
-    pub(super) fn path_len(&self) -> usize {
-        match self {
-            Self::Observed(Ok(entry)) => entry.path().as_str().len(),
-            Self::Observed(Err(error)) => match &error.failure {
-                StorageRoleFailure::Entry(failure) => failure.path().as_str().len(),
-                StorageRoleFailure::Session(_) => 0,
-            },
-            Self::Unobserved(descriptor) => descriptor.path.as_str().len(),
-        }
-    }
-}
-
-/// Observes `descriptor` without I/O, inside the listing's task, when nothing about it needs
-/// any.
-pub(super) fn observe_listed(
-    metadata_role: &dyn Metadata,
-    mut descriptor: SourceDescriptor,
-    plan: ObservationPlan,
-) -> Listed {
-    if let Some(marker) = descriptor.listing.directory_marker.take() {
-        return marker::listed(metadata_role, descriptor, *marker, plan);
-    }
-    if descriptor.kind == EntryKind::Symlink {
-        return Listed::Unobserved(Box::new(descriptor));
-    }
-    match metadata_without_io(metadata_role, plan, &descriptor) {
-        Some(Ok(metadata)) => {
-            if plan != ObservationPlan::default()
-                && let Some(history) = descriptor.listing.history.as_deref_mut()
-            {
-                let capabilities = metadata_role.observation_capabilities();
-                for record in history.records_mut() {
-                    if !record.is_delete_marker() {
-                        record.set_metadata(metadata::record_inline(
-                            record.modified(),
-                            plan,
-                            capabilities,
-                        ));
-                    }
-                }
-            }
-            Listed::Observed(assemble(descriptor, metadata, None).map(Box::new))
-        }
-        Some(Err(failure)) => Listed::Observed(Err(failure)),
-        None => Listed::Unobserved(Box::new(descriptor)),
-    }
-}
+mod listed;
+pub(super) use listed::{Listed, Pending, observe_listed};
 
 /// The consumer owns diagnostics from the moment they are observed, even
 /// when the surrounding read is cancelled or retried without a result.
@@ -384,12 +327,20 @@ pub(super) struct ConsumerObservation<'a> {
 pub(super) async fn observe(
     namespace: &dyn Namespace,
     metadata_role: &dyn Metadata,
-    mut descriptor: SourceDescriptor,
+    pending: Pending,
     plan: ObservationPlan,
     latest_only: bool,
     cancel: &CancellationToken,
     consumer: Option<ConsumerObservation<'_>>,
 ) -> Result<ObservedEntry, ObservationError> {
+    let Pending {
+        mut descriptor,
+        rejection,
+    } = pending;
+    if let Some(mut error) = rejection {
+        error.failure = confirm_vanished(namespace, &descriptor.path, error.failure).await;
+        return Err(*error);
+    }
     if let Some(marker) = descriptor.listing.directory_marker.take() {
         return marker::observe(namespace, metadata_role, descriptor, *marker, plan).await;
     }
@@ -548,7 +499,7 @@ fn not_vanished(path: &StoragePath, diagnostic: String) -> EntryOperationFailure
 /// One admitted child whose observation needs backend I/O.
 pub(super) struct Job {
     pub(super) sequence: u64,
-    pub(super) descriptor: Box<SourceDescriptor>,
+    pub(super) pending: Box<Pending>,
     pub(super) deferred: Option<Deferred>,
 }
 
@@ -686,12 +637,12 @@ async fn observe_block(
                 // The traversal is ending and discards every result: a child not started yet
                 // holds no handle, so it is simply not started.
                 Some(_) if shared.request.cancel.is_cancelled() => {}
-                Some(Job { sequence, descriptor, deferred }) => {
-                    let plan = shared.policy.observation_plan_for(&descriptor);
+                Some(Job { sequence, pending, deferred }) => {
+                    let plan = shared.policy.observation_plan_for(&pending.descriptor);
                     inflight.push(async move {
-                    let kind = descriptor.kind;
-                    let result = observe(namespace, metadata, *descriptor, plan, latest_only, cancel, None).await;
-                    (sequence, result.map(Box::new), deferred, kind)
+                        let kind = pending.descriptor.kind;
+                        let result = observe(namespace, metadata, *pending, plan, latest_only, cancel, None).await;
+                        (sequence, result.map(Box::new), deferred, kind)
                     });
                 },
                 None => open = false,

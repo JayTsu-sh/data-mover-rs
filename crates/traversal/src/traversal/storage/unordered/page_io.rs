@@ -19,15 +19,14 @@ use super::super::Shared;
 use super::super::controlled::diagnostics::{PageFacts, record_observation};
 use super::super::controlled::read;
 use super::super::controlled::resources::PageCharge;
-use super::super::observe::{ConsumerObservation, ObservationError, observe};
+use super::super::observe::{ConsumerObservation, ObservationError, Pending, observe};
 use crate::model::ObservedEntry;
-use crate::storage::SourceDescriptor;
 use crate::traversal::TraversalTerminalFailure;
 use crate::traversal::consumer::ConsumerState;
 use crate::traversal::recovery::controlled_connection::LeaseGeneration;
 
 /// One child to observe, by its place in the page.
-pub(super) type Job = (usize, Box<SourceDescriptor>);
+pub(super) type Job = (usize, Box<Pending>);
 
 /// One child's observation, by its place in the page.
 pub(super) type Done = (usize, Result<Box<ObservedEntry>, ObservationError>);
@@ -83,7 +82,7 @@ async fn run(
     let controlled = controlled.as_ref();
     let mut pending: FuturesUnordered<_> = jobs
         .into_iter()
-        .map(|(place, descriptor)| async move {
+        .map(|(place, pending)| async move {
             // A closed budget cannot happen (nothing closes it); treat it like a halt.
             let permit = budget.acquire().await.ok()?;
             if halt.is_cancelled()
@@ -97,7 +96,7 @@ async fn run(
                     read::observation(
                         connection,
                         shared,
-                        *descriptor,
+                        *pending,
                         state.generation.as_ref(),
                         state.facts.child(place, &state.consumer),
                     )
@@ -107,7 +106,7 @@ async fn run(
                     observe(
                         shared.namespace.as_ref(),
                         shared.metadata.as_ref(),
-                        *descriptor,
+                        *pending,
                         shared.policy.observation_plan,
                         shared.request.latest_metadata_only,
                         halt,

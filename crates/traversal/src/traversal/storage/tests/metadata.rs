@@ -783,4 +783,5 @@ fn assert_owner_result(items: &[TraversalItem], mode: M, reply: Reply, failed: b
 
 mod controlled_history;
 mod directory_objects;
+mod listed_not_found;
 mod observation_failures;

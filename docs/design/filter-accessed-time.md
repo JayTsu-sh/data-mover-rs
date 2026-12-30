@@ -158,8 +158,13 @@ inline failures without authorizing another lookup. Enabling I/O for timestamps 
 does not authorize an ownership lookup.
 
 When the listing establishes a required filter dependency failure, traversal reports
-that failure with its original class and transience. It also reports independent
-optional failures already available from the listing. It skips output-only lookups,
+that failure with its original class and transience, subject to the existing
+disappearance check. A metadata NotFound triggers only a non-following stat
+of the child. Only a confirmed absence counts as vanished. If the entry exists
+or a child-level error prevents confirmation, ordinary traversal reports a
+transient Conflict and still visits the directory. Session failures propagate.
+Traversal also reports independent optional failures already available from
+the listing. It skips output-only lookups,
 including an optional owner lookup, in both traversal orders and with or without
 controlled recovery. This also applies when another filter dependency still needs
 I/O. If no required dependency has failed, pending families follow the observation

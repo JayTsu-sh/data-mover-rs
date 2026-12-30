@@ -70,9 +70,14 @@ fn remember_child(shared: &Shared, child: Child, output: &mut Output) {
             ..
         } => result,
         Child::Observe {
-            listed: Listed::Unobserved(_),
+            listed: Listed::Unobserved(pending),
             ..
-        } => return,
+        } => {
+            if let Some(error) = pending.rejection {
+                output.remember_terminal_observations(error.observations);
+            }
+            return;
+        }
     };
     match resolve(shared, result, None) {
         Ok(resolved) => output.remember_terminal_item(resolved.item),

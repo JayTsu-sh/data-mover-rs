@@ -341,12 +341,12 @@ impl Worker {
                     kind,
                 } => settled.push(Settled::Observed(result, deferred, kind)),
                 Child::Observe {
-                    listed: Listed::Unobserved(descriptor),
+                    listed: Listed::Unobserved(pending),
                     deferred,
                     kind,
                 } => {
                     settled.push(Settled::Pending(deferred, kind));
-                    jobs.push((place, descriptor));
+                    jobs.push((place, pending));
                 }
             }
         }

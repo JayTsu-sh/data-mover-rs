@@ -403,7 +403,7 @@ impl Policy {
         &self,
         role: &dyn Metadata,
         descriptor: &SourceDescriptor,
-    ) -> Result<Option<MetadataObservations>, observe::ObservationError> {
+    ) -> ListedDependencies {
         let plan = self.observation_plan.only(self.requirements);
         observe::dependency_without_io(role, plan, descriptor)
             .transpose()
@@ -475,8 +475,10 @@ impl Shared {
     }
 }
 
-/// Only an unresolved dependency waits for the full observation. A listing
-/// failure is final even when unrelated output metadata would require I/O.
+/// A failed dependency is final except for confirming a child's disappearance.
+type ListedDependencies = Result<Option<MetadataObservations>, observe::ObservationError>;
+
+/// Only an unresolved dependency waits for the full observation.
 type ListedDecision =
     Result<Option<(TraversalDecision, MetadataObservations)>, observe::ObservationError>;
 

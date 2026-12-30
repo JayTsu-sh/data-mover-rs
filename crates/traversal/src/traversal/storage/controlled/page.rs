@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tokio::sync::Semaphore;
 
-use super::super::observe::{Listed, ObservationError};
+use super::super::observe::{Listed, ObservationError, Pending};
 use super::super::output::{ChildItem, tally_child};
 use super::super::stream::{self, Batch, Child, Page, Slot};
 use super::super::unordered::page_io;
@@ -14,7 +14,7 @@ use super::Node;
 use super::diagnostics::PageFacts;
 use super::resources::{self, Held, PageCharge};
 use crate::model::{EntryKind, ObservationPlan, ObservedEntry};
-use crate::storage::{ListingPage, SourceDescriptor};
+use crate::storage::ListingPage;
 use crate::traversal::consumer::ConsumerState;
 use crate::traversal::recovery::controlled_connection::LeaseGeneration;
 use crate::traversal::{ScanFailure, TraversalItem, TraversalTerminalFailure};
@@ -335,8 +335,7 @@ impl<'a> Preparation<'a> {
                     .saturating_mul(std::mem::size_of::<Child>()),
             )
             .saturating_add(children.len().saturating_mul(
-                std::mem::size_of::<Settled>()
-                    + std::mem::size_of::<(usize, Box<SourceDescriptor>)>(),
+                std::mem::size_of::<Settled>() + std::mem::size_of::<(usize, Box<Pending>)>(),
             ));
         let items = self.items.iter().map(Bundle::bytes);
         let below = self.prepared.below.iter().map(resources::work_bytes);
@@ -356,7 +355,14 @@ impl<'a> Preparation<'a> {
             Child::Observe {
                 listed: Listed::Unobserved(entry),
                 ..
-            } => resources::descriptor_bytes(entry),
+            } => resources::descriptor_bytes(&entry.descriptor)
+                .saturating_add(std::mem::size_of_val(&entry.rejection))
+                .saturating_add(
+                    entry
+                        .rejection
+                        .as_deref()
+                        .map_or(0, resources::observation_error_bytes),
+                ),
         });
         items
             .chain(below)
@@ -451,7 +457,7 @@ async fn observe(
                 kind,
             } => settled.push(Settled::Observed(result, deferred, kind)),
             Child::Observe {
-                listed: Listed::Unobserved(descriptor),
+                listed: Listed::Unobserved(pending),
                 deferred,
                 kind,
             } => {
@@ -459,7 +465,7 @@ async fn observe(
                     continue;
                 }
                 settled.push(Settled::Pending(deferred, kind));
-                jobs.push((place, descriptor));
+                jobs.push((place, pending));
             }
         }
     }
@@ -516,19 +522,20 @@ async fn admit_page(
     for (descriptor, hint) in entries {
         let index = page.batch.children.len();
         let child_facts = pending.child(index, consumer);
-        let decision =
-            match (&shared.controlled_recovery, generation) {
-                (Some(connection), Some(origin)) if needs_metadata => Ok(
-                    super::read::dependencies(connection, shared, &descriptor, origin, child_facts)
-                        .await
-                        .inspect_err(|error| {
-                            super::diagnostics::record_role_failure(consumer, error, Vec::new());
-                        })
-                        .map_err(super::source_failure)?
-                        .map(|metadata| decide_listed(shared, work, &descriptor, metadata)),
-                ),
-                _ => immediate_decision(shared, work, &descriptor),
-            };
+        let decision = match (&shared.controlled_recovery, generation) {
+            (Some(connection), Some(origin)) if needs_metadata => {
+                super::read::dependencies(connection, shared, &descriptor, origin, child_facts)
+                    .await
+                    .inspect_err(|error| {
+                        super::diagnostics::record_role_failure(consumer, error, Vec::new());
+                    })
+                    .map_err(super::source_failure)?
+                    .map(|data| {
+                        data.map(|metadata| decide_listed(shared, work, &descriptor, metadata))
+                    })
+            }
+            _ => immediate_decision(shared, work, &descriptor),
+        };
         stream::prepare_child(
             shared, work, descriptor, hint, generation, decision, &mut page,
         );
@@ -547,11 +554,17 @@ async fn admit_page(
 }
 
 fn register_child(facts: super::diagnostics::ChildFacts<'_>, child: &Child) {
-    if let Child::Observe {
-        listed: Listed::Observed(result),
-        ..
-    } = child
-    {
-        super::diagnostics::record_observation(facts, result.as_ref().map(Box::as_ref));
+    let Child::Observe { listed, .. } = child else {
+        return;
+    };
+    match listed {
+        Listed::Observed(result) => {
+            super::diagnostics::record_observation(facts, result.as_ref().map(Box::as_ref));
+        }
+        Listed::Unobserved(pending) => {
+            if let Some(error) = &pending.rejection {
+                facts.record(error.observations.clone());
+            }
+        }
     }
 }

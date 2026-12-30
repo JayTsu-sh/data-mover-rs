@@ -47,7 +47,10 @@ async fn restart_root_merges_facts_from_before_identity_verification_once() {
     check_history(4096, true, false).await;
 }
 
-fn recovering(source: &StorageTraversalSource, request: TraversalRequest) -> TraversalSession {
+pub(super) fn recovering(
+    source: &StorageTraversalSource,
+    request: TraversalRequest,
+) -> TraversalSession {
     let no = CapabilityAvailability::Unsupported(
         UnsupportedReason::new("history fixture").unwrap_or_else(|error| panic!("{error}")),
     );

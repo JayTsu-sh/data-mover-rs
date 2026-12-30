@@ -40,7 +40,7 @@ pub(super) fn listed(
         Some(Err(failure)) => Listed::Observed(Err(failure)),
         None => {
             directory.listing.directory_marker = Some(Box::new(marker));
-            Listed::Unobserved(Box::new(directory))
+            Listed::pending(directory)
         }
     }
 }

@@ -6,14 +6,12 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use super::super::observe::{
-    ConsumerObservation, LinkSnapshot, ObservationError, observe, observe_entry,
+    ConsumerObservation, LinkSnapshot, ObservationError, Pending, observe, observe_entry,
 };
 use super::super::output::metadata_failures;
-use super::super::{Shared, StorageTraversalSource, entry_failure};
+use super::super::{ListedDependencies, Shared, StorageTraversalSource, entry_failure};
 use super::diagnostics::ChildFacts;
-use crate::model::{
-    EntryKind, FailureClass, IdentityStrength, MetadataObservations, ObservedEntry, StoragePath,
-};
+use crate::model::{EntryKind, FailureClass, IdentityStrength, ObservedEntry, StoragePath};
 use crate::storage::{Namespace, SourceDescriptor, StorageRoleFailure};
 use crate::traversal::ScanFailureSignal;
 use crate::traversal::recovery::controlled_connection::{Connection, LeaseGeneration, Retry};
@@ -37,10 +35,11 @@ pub(super) async fn root_stat(
 pub(in crate::traversal::storage) async fn observation(
     connection: &Connection,
     shared: &Shared,
-    descriptor: SourceDescriptor,
+    pending: Pending,
     origin: Option<&LeaseGeneration>,
     facts: ChildFacts<'_>,
 ) -> Result<ObservedEntry, ObservationError> {
+    let descriptor = &pending.descriptor;
     let consumer = facts.consumer;
     let cancel = &consumer.stopped;
     let state = ConsumerObservation {
@@ -56,19 +55,19 @@ pub(in crate::traversal::storage) async fn observation(
     let mut result = run(
         connection,
         &descriptor.path,
-        Some((&descriptor, origin, facts)),
+        Some((descriptor, origin, facts)),
         cancel,
         |error: &ObservationError| &error.failure,
         |source| {
             let metadata = &snapshot;
-            let plan = shared.policy.observation_plan_for(&descriptor);
-            let descriptor = descriptor.clone();
+            let plan = shared.policy.observation_plan_for(descriptor);
+            let pending = pending.clone();
             async move {
-                if descriptor.kind == EntryKind::Symlink {
+                if pending.descriptor.kind == EntryKind::Symlink && pending.rejection.is_none() {
                     return observe_entry(
                         source.namespace.as_ref(),
                         source.metadata.as_ref(),
-                        descriptor,
+                        pending.descriptor,
                         plan,
                         Some(state),
                         Some(metadata),
@@ -78,7 +77,7 @@ pub(in crate::traversal::storage) async fn observation(
                 observe(
                     source.namespace.as_ref(),
                     source.metadata.as_ref(),
-                    descriptor,
+                    pending,
                     plan,
                     shared.request.latest_metadata_only,
                     cancel,
@@ -120,7 +119,7 @@ pub(in crate::traversal::storage) async fn dependencies(
     descriptor: &SourceDescriptor,
     origin: &LeaseGeneration,
     facts: ChildFacts<'_>,
-) -> Result<Option<MetadataObservations>, StorageRoleFailure> {
+) -> Result<ListedDependencies, StorageRoleFailure> {
     run(
         connection,
         &descriptor.path,
@@ -130,12 +129,17 @@ pub(in crate::traversal::storage) async fn dependencies(
         |source| async move {
             let data = shared
                 .policy
-                .listed_dependencies(source.metadata.as_ref(), descriptor)
-                .map_err(|error| {
-                    facts.record(error.observations);
-                    error.failure
-                })?;
-            if let Some(values) = &data {
+                .listed_dependencies(source.metadata.as_ref(), descriptor);
+            if let Err(error) = data {
+                facts.record(error.observations.clone());
+                // Only the observation worker can confirm disappearance. Keep
+                // lease verification failures on the outer terminal path.
+                if error.needs_confirmation() {
+                    return Ok(Err(error));
+                }
+                return Err(error.failure);
+            }
+            if let Ok(Some(values)) = &data {
                 facts.record(metadata_failures(
                     &descriptor.path,
                     descriptor.version(),
