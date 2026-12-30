@@ -529,3 +529,39 @@ async fn output_is_depth_first_in_listing_order_blocks() {
         ]
     );
 }
+
+#[tokio::test]
+async fn missing_mtime_keeps_the_directory_and_checks_each_descendant()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::traversal::TraversalOrder;
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        let metadata = Arc::new(CountingMetadata::new());
+        let source =
+            StorageTraversalSource::with_roles(Arc::new(TreeNamespace::new()), metadata.clone());
+        let filter = crate::DslTraversalFilter::parse(
+            None,
+            Some(r#"(path == "keep/**" and modified < 7d) or name == "c""#),
+        )?;
+        let request = TraversalRequest::new(StoragePath::root())
+            .order(order)
+            .filter(Arc::new(filter))
+            .observation_plan(
+                ObservationPlan::default().with_timestamps(ObservationMode::InlineOnly),
+            );
+        let (mut paths, outcome) = collect(source.traverse(request)).await;
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "drop", "drop/x", "drop/y", "drop/y/z", "keep", "keep/a", "keep/b", "top"
+            ],
+            "{order:?}"
+        );
+        let TraversalOutcome::Completed(done) = outcome else {
+            panic!("incomplete traversal")
+        };
+        assert_eq!((done.totals.filtered, done.totals.pruned_dirs), (1, 0));
+        assert_eq!(metadata.calls(), 0);
+    }
+    Ok(())
+}
