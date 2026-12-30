@@ -5,11 +5,11 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures::{StreamExt, stream};
 use tokio_util::sync::CancellationToken;
 
 use super::at_destination;
 use super::directory_object::{refuse_unholdable, refuse_unwritable};
+use super::expert_input::cancellable_input;
 use super::plan::expert_recovery;
 use super::producer::{PayloadReceiver, payload_channel};
 use super::{
@@ -18,15 +18,12 @@ use super::{
 };
 use crate::metadata::MetadataPlan;
 use crate::model::observation::PrivateBackendEntryFacts;
-use crate::model::{
-    EntryIdentityKey, EntryKind, EntryOperationFailure, FailureClass, ObservedEntry, Operation,
-    SourceVersion, StoragePath, Transience,
-};
+use crate::model::{EntryIdentityKey, EntryKind, ObservedEntry, SourceVersion, StoragePath};
 use crate::storage::{
     ByteStream, CheckpointObservation, FinalDestination, PrepareFact, PrepareRequest,
     PublicationEvidence, PublishRequest, ReadSource, SourceDescriptor, SourceQosBudget,
-    SourceQosGroup, SourceQosStats, StagedDestination, Storage, StorageRoleFailure,
-    VerificationPoint, VerifyRequest, WriteEvidence, WriteProgressObserver,
+    SourceQosGroup, SourceQosStats, StagedDestination, Storage, VerificationPoint, VerifyRequest,
+    WriteEvidence, WriteProgressObserver,
 };
 use crate::transfer::model::ObservedSource;
 use crate::transfer::{TransferIdentity, TransferPolicy, TransferValueError};
@@ -976,40 +973,6 @@ fn descriptor_from_observation(
         Some(fact) => descriptor.with_backend_fact(fact),
         None => descriptor,
     })
-}
-
-// Keep the backend write future alive to settle owned operations after input cancellation.
-fn cancellable_input(
-    input: ByteStream,
-    cancel: CancellationToken,
-    path: StoragePath,
-) -> ByteStream {
-    Box::pin(stream::unfold(
-        Some((input, cancel, path)),
-        |state| async move {
-            let (mut input, cancel, path) = state?;
-            let item = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Some((Err(cancelled_write(path)), None)),
-                item = input.next() => item?,
-            };
-            let next = item.is_ok().then_some((input, cancel, path));
-            Some((item, next))
-        },
-    ))
-}
-
-fn cancelled_write(path: StoragePath) -> StorageRoleFailure {
-    StorageRoleFailure::Entry(
-        EntryOperationFailure::new(
-            path,
-            Operation::Write,
-            FailureClass::Cancelled,
-            Transience::Transient,
-            "expert destination input cancelled",
-        )
-        .unwrap_or_else(|_| unreachable!("static diagnostic is valid")),
-    )
 }
 
 #[cfg(test)]
