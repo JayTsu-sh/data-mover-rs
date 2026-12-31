@@ -57,10 +57,10 @@ pub(in crate::traversal::storage) async fn observation(
         |error: &ObservationError| &error.failure,
         |source| {
             let metadata = &snapshot;
-            let plan = shared.policy.observation_plan_for(&descriptor);
             let descriptor = descriptor.clone();
             async move {
                 if descriptor.kind == EntryKind::Symlink {
+                    let plan = shared.policy.observation_plan_for(&descriptor);
                     return observe_entry(
                         source.namespace.as_ref(),
                         shared.policy.bind(source.metadata.as_ref()),
@@ -73,9 +73,9 @@ pub(in crate::traversal::storage) async fn observation(
                 }
                 observe(
                     source.namespace.as_ref(),
-                    shared.policy.bind(source.metadata.as_ref()),
+                    source.metadata.as_ref(),
                     descriptor,
-                    plan,
+                    &shared.policy,
                     shared.request.latest_metadata_only,
                     cancel,
                     Some(shared.policy.requirements),

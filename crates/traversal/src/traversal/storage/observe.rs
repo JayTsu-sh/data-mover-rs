@@ -24,14 +24,14 @@ use tokio::sync::{OnceCell, mpsc};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use super::{Deferred, MetadataView, Shared, entry_failure, throttling_scoped_to};
+use super::{Deferred, MetadataView, Policy, Shared, entry_failure, throttling_scoped_to};
 use crate::model::{
     EntryKind, EntryOperationFailure, FailureClass, MAX_MODEL_FIELD_BYTES, MetadataObservation,
     MetadataObservations, MetadataProvenance, MetadataRequirements, ObjectHistory, ObservationMode,
     ObservationPlan, ObservedEntry, Operation, StoragePath, SymlinkTarget, TimestampMetadata,
     Transience, VersionRecord,
 };
-use crate::storage::{Namespace, SourceDescriptor, StorageRoleFailure};
+use crate::storage::{Metadata, Namespace, SourceDescriptor, StorageRoleFailure};
 use crate::traversal::{ObservationFailure, TraversalTerminalFailure};
 
 /// Facts obtained before a later operation failed, carried only on the internal result path.
@@ -372,13 +372,17 @@ pub(super) fn observe_listed(
 /// the traversal's: a key's history stops being observed once it fires.
 pub(super) async fn observe(
     namespace: &dyn Namespace,
-    view: MetadataView<'_>,
+    role: &dyn Metadata,
     mut descriptor: SourceDescriptor,
-    plan: ObservationPlan,
+    policy: &Policy,
     latest_only: bool,
     cancel: &CancellationToken,
     consumer: Option<MetadataRequirements>,
 ) -> Result<ObservedEntry, ObservationError> {
+    // Deferred jobs carry the descriptor. Apply the same per-entry policy as inline
+    // observation before dispatching to any role, including after a reconnect.
+    let plan = policy.observation_plan_for(&descriptor);
+    let view = policy.bind(role);
     if let Some(marker) = descriptor.listing.directory_marker.take() {
         return marker::observe(namespace, view, descriptor, *marker, plan).await;
     }
@@ -645,7 +649,8 @@ async fn observe_block(
 ) {
     let latest_only = shared.request.latest_metadata_only;
     let namespace = shared.namespace.as_ref();
-    let metadata = shared.metadata();
+    let metadata = shared.metadata.as_ref();
+    let policy = &shared.policy;
     let cancel = &shared.request.cancel;
     let mut inflight = FuturesUnordered::new();
     let mut open = true;
@@ -656,11 +661,10 @@ async fn observe_block(
                 // holds no handle, so it is simply not started.
                 Some(_) if shared.request.cancel.is_cancelled() => {}
                 Some(Job { sequence, descriptor, deferred }) => {
-                    let plan = shared.policy.observation_plan_for(&descriptor);
                     inflight.push(async move {
-                    let kind = descriptor.kind;
-                    let result = observe(namespace, metadata, *descriptor, plan, latest_only, cancel, None).await;
-                    (sequence, result.map(Box::new), deferred, kind)
+                        let kind = descriptor.kind;
+                        let result = observe(namespace, metadata, *descriptor, policy, latest_only, cancel, None).await;
+                        (sequence, result.map(Box::new), deferred, kind)
                     });
                 },
                 None => open = false,

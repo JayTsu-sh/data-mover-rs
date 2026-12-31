@@ -1,5 +1,6 @@
 //! 不迁移的内容对象只省略输出属性，过滤依赖、空标记及子项保持原有观察契约。
 use super::*;
+use crate::model::TimestampFields;
 use crate::storage::NamespaceCapabilities;
 
 struct SlashListing {
@@ -206,4 +207,62 @@ async fn unknown_directory_object_size_does_not_authorize_omitting_metadata() {
             .len(),
         3
     );
+}
+
+#[derive(Debug)]
+struct HasModified;
+
+impl TraversalFilter for HasModified {
+    fn required_metadata(&self) -> MetadataRequirements {
+        MetadataRequirements::NONE
+    }
+
+    fn required_timestamp_fields(&self) -> TimestampFields {
+        TimestampFields::MODIFIED
+    }
+
+    fn decide(&self, candidate: &TraversalCandidate<'_>) -> TraversalDecision {
+        TraversalDecision {
+            emit: candidate.kind == EntryKind::Directory || candidate.modified.is_some(),
+            filter_children: true,
+            ..TraversalDecision::unfiltered(candidate.kind)
+        }
+    }
+}
+
+#[tokio::test]
+async fn deferred_directory_object_reads_only_filter_dependencies_in_a_mixed_page() {
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        for tags in [M::BestEffort, M::Required] {
+            let fixture = fixture(false, S::Supported, Reply::Value, None);
+            let source = StorageTraversalSource::with_roles(
+                Arc::new(SlashListing {
+                    history: false,
+                    size: Some(3),
+                }),
+                fixture.source.metadata.clone(),
+            );
+            let times_only = ObservationPlan::default().with_timestamps(M::BestEffort);
+            let full = times_only.with_tags(tags);
+            let request = TraversalRequest::new(StoragePath::root())
+                .order(order)
+                .filter(Arc::new(HasModified))
+                .observation_plan(full)
+                .directory_object_metadata(false);
+            let (items, outcome) = run(&source, request).await;
+            let Ok(TraversalOutcome::Completed(done)) = outcome else {
+                panic!("{outcome:?}");
+            };
+            assert_eq!((done.totals.emitted, done.totals.failed_children), (5, 0));
+            verify_content_entries(&items, false, false);
+            // The sibling and the empty marker still require the full plan, in either order.
+            let calls = fixture
+                .observations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(calls.len(), 3);
+            assert_eq!(calls.iter().filter(|&&plan| plan == times_only).count(), 1);
+            assert_eq!(calls.iter().filter(|&&plan| plan == full).count(), 2);
+        }
+    }
 }
