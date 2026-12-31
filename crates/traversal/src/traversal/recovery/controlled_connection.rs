@@ -17,9 +17,10 @@ use super::{
     final_failure,
 };
 use crate::model::{
-    BackendSessionFailure, FailureClass, MetadataFamily, Operation, TimestampField, Transience,
+    BackendSessionFailure, FailureClass, MetadataCapabilities, MetadataFamily, Operation,
+    TimestampField, Transience,
 };
-use crate::storage::{BackendConnectError, Storage, StorageRoleFailure};
+use crate::storage::{BackendConnectError, CapabilityUnavailable, Storage, StorageRoleFailure};
 use crate::traversal::scan::RetainedOperation;
 use crate::traversal::{RemoteScanFailure, ScanFailureSignal};
 
@@ -152,6 +153,9 @@ struct State {
 }
 
 struct Shared {
+    // A disconnected role can invalidate its capability cache. All generations
+    // must match the snapshot used to admit this session, including retries.
+    initial_metadata: MetadataCapabilities,
     policy: TraversalRecoveryPolicy,
     reconnect: TraversalReconnect,
     status: watch::Sender<TraversalRecoveryState>,
@@ -175,8 +179,9 @@ impl Connection {
         failure: ScanFailureSignal,
         counters: Arc<RecoveryCounters>,
         cancel: CancellationToken,
-    ) -> Self {
-        Self(Arc::new(Shared {
+    ) -> Result<Self, CapabilityUnavailable> {
+        Ok(Self(Arc::new(Shared {
+            initial_metadata: initial.metadata()?.observation_capabilities(),
             policy,
             reconnect,
             status,
@@ -190,7 +195,11 @@ impl Connection {
                 terminal: None,
             }),
             connecting: Arc::new(AsyncMutex::new(())),
-        }))
+        })))
+    }
+
+    pub(in crate::traversal) fn initial_metadata(&self) -> MetadataCapabilities {
+        self.0.initial_metadata
     }
 
     pub(in crate::traversal) fn lease(&self) -> Lease {
@@ -345,7 +354,9 @@ impl Connection {
             let (result, returned_guard) = self.wait(retry, operation.wait()).await?;
             guard = returned_guard;
             match result {
-                Ok(storage) if same_storage(&retry.lease.storage, &storage) => {
+                Ok(storage)
+                    if same_storage(&retry.lease.storage, &storage, self.0.initial_metadata) =>
+                {
                     return self.install(retry, storage);
                 }
                 Ok(_) => {
@@ -577,19 +588,18 @@ fn permanent_connect_failure(error: &BackendConnectError) -> Option<StorageRoleF
         .map(StorageRoleFailure::Session)
 }
 
-fn same_storage(initial: &Storage, other: &Storage) -> bool {
+fn same_storage(initial: &Storage, other: &Storage, before: MetadataCapabilities) -> bool {
     if initial.identity() != other.identity() {
         return false;
     }
     let (Ok(initial_ns), Ok(other_ns)) = (initial.namespace(), other.namespace()) else {
         return false;
     };
-    let (Ok(initial_meta), Ok(other_meta)) = (initial.metadata(), other.metadata()) else {
+    let Ok(other_meta) = other.metadata() else {
         return false;
     };
     // Compare what the roles can observe. A field may inherit the same support
     // that the replacement role declares explicitly (or vice versa).
-    let before = initial_meta.observation_capabilities();
     let after = other_meta.observation_capabilities();
     initial_ns.capabilities() == other_ns.capabilities()
         && initial_ns.listing_resume_key() == other_ns.listing_resume_key()

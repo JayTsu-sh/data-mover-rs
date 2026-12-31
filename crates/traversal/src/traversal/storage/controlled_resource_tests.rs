@@ -9,11 +9,9 @@ pub(super) fn manual_runner(
     source: &StorageTraversalSource,
     request: TraversalRequest,
 ) -> (Runner, TraversalSession) {
-    let requirements = crate::traversal::configuration::validate(
-        &request,
-        source.metadata.observation_capabilities(),
-    )
-    .assert_value("controlled resource fixture");
+    let admission = source
+        .validate_metadata(&request)
+        .assert_value("controlled resource fixture");
     let (output, receiver) = channel::channel(NonZeroUsize::MIN);
     let (_completion, result) = oneshot::channel();
     let (session, consumer) = TraversalSession::controlled(receiver, result, &request, 1);
@@ -21,7 +19,7 @@ pub(super) fn manual_runner(
         source.namespace.clone(),
         source.metadata.clone(),
         request,
-        requirements,
+        admission,
         None,
         source.probe.clone(),
     ));

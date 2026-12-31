@@ -2,6 +2,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use parking_lot::RwLock;
 use tokio::sync::watch;
 
 use super::*;
@@ -22,7 +23,7 @@ use crate::traversal::{
 };
 
 struct Fixture {
-    capabilities: MetadataCapabilities,
+    capabilities: RwLock<MetadataCapabilities>,
     pages: Vec<Result<ListingPage, StorageRoleFailure>>,
     replace_after: Option<usize>,
     replace_child: AtomicBool,
@@ -121,7 +122,7 @@ impl Namespace for Fixture {
 #[async_trait]
 impl Metadata for Fixture {
     fn observation_capabilities(&self) -> MetadataCapabilities {
-        self.capabilities
+        *self.capabilities.read()
     }
 
     fn observe_listed(
@@ -248,7 +249,7 @@ fn fixture_with_capabilities(
     capabilities: MetadataCapabilities,
 ) -> (Storage, Arc<Fixture>) {
     let fixture = Arc::new(Fixture {
-        capabilities,
+        capabilities: RwLock::new(capabilities),
         pages,
         replace_after,
         replace_child: AtomicBool::new(false),
@@ -327,7 +328,8 @@ fn setup(
         failure.clone(),
         counters.clone(),
         cancel.clone(),
-    );
+    )
+    .unwrap();
     let origin = DirectoryOrigin::new(connection.lease().generation(), &source("root"));
     let request = ListRequest::new(StoragePath::root(), cancel)
         .with_descent_hint(Some(DescentHint::copied_from(b"initial lease hint")));

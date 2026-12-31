@@ -72,10 +72,17 @@ pub(super) fn filter_dependencies(
     (families, fields)
 }
 
+/// Keep policy construction on the same capability snapshot that passed admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct MetadataAdmission {
+    pub(super) requirements: MetadataRequirements,
+    pub(super) capabilities: MetadataCapabilities,
+}
+
 pub(super) fn validate(
     request: &TraversalRequest,
     capabilities: MetadataCapabilities,
-) -> Result<MetadataRequirements, TraversalConfigurationError> {
+) -> Result<MetadataAdmission, TraversalConfigurationError> {
     let (requirements, fields) = filter_dependencies(request);
     for family in requirements.iter() {
         if request.observation_plan.mode(family) == ObservationMode::Omit {
@@ -94,7 +101,10 @@ pub(super) fn validate(
             return Err(TraversalConfigurationError::UnsupportedMetadata(family));
         }
     }
-    Ok(requirements)
+    Ok(MetadataAdmission {
+        requirements,
+        capabilities,
+    })
 }
 
 #[cfg(test)]

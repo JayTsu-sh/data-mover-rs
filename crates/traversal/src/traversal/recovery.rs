@@ -148,7 +148,7 @@ pub fn recoverable_traversal(
             failure,
             counters,
             request.cancel.clone(),
-        );
+        )?;
         return Ok((source.traverse_recovering(request, connection), status));
     }
     let (source, signal) = ScanFailureSignal::source(initial, policy.operation_timeout)?;

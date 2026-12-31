@@ -8,6 +8,7 @@ use std::time::Instant;
 use tokio::sync::oneshot;
 
 use super::channel;
+use super::configuration::MetadataAdmission;
 use super::recovery::controlled_connection::Connection;
 use super::recovery::controlled_listing::DirectoryOrigin;
 
@@ -155,7 +156,7 @@ impl StorageTraversalSource {
     pub(super) fn validate_metadata(
         &self,
         request: &TraversalRequest,
-    ) -> Result<MetadataRequirements, TraversalConfigurationError> {
+    ) -> Result<MetadataAdmission, TraversalConfigurationError> {
         super::configuration::validate(request, self.metadata.observation_capabilities())
     }
 
@@ -245,8 +246,8 @@ impl TraversalSource for StorageTraversalSource {
         if request.consumer_completion_budget.is_some() {
             return controlled::start(self, request);
         }
-        let requirements = match self.validate_metadata(&request) {
-            Ok(requirements) => requirements,
+        let admission = match self.validate_metadata(&request) {
+            Ok(admission) => admission,
             Err(error) => return refuse(&request, TraversalTerminalFailure::Configuration(error)),
         };
         let listing_resume_key = self.namespace.listing_resume_key();
@@ -267,7 +268,7 @@ impl TraversalSource for StorageTraversalSource {
             namespace,
             metadata,
             request,
-            requirements,
+            admission,
             resume,
             probe.clone(),
         ));
@@ -344,14 +345,13 @@ struct Policy {
 }
 
 impl Policy {
-    fn new(
-        request: &TraversalRequest,
-        requirements: MetadataRequirements,
-        metadata: &dyn Metadata,
-    ) -> Self {
+    fn new(request: &TraversalRequest, admission: MetadataAdmission) -> Self {
         // Known unavailable families cannot justify a call. Keep their completed state in the
         // result while preserving the caller's mode for request validation and checkpoints.
-        let capabilities = metadata.observation_capabilities();
+        let MetadataAdmission {
+            requirements,
+            capabilities,
+        } = admission;
         let observation_plan =
             MetadataFamily::ALL
                 .into_iter()
@@ -436,12 +436,12 @@ impl Shared {
         namespace: Arc<dyn Namespace>,
         metadata: Arc<dyn Metadata>,
         request: TraversalRequest,
-        requirements: MetadataRequirements,
+        admission: MetadataAdmission,
         resume: Option<Resume>,
         probe: Probe,
     ) -> Self {
         let parked_listing_limit = namespace.parked_listing_limit().map(NonZeroUsize::get);
-        let policy = Policy::new(&request, requirements, metadata.as_ref());
+        let policy = Policy::new(&request, admission);
         Self {
             namespace,
             metadata,
