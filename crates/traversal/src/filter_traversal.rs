@@ -483,6 +483,70 @@ mod tests {
     }
 
     #[test]
+    fn recursive_directory_effects_preserve_unaffected_checkpoints() {
+        for (include, exclude, version) in [
+            ("path == '**/keep'", "type == dir", 2),
+            ("path == '**/keep' or path == logs", "type == dir", 5),
+            ("path == keep", "path == '**/drop'", 2),
+            ("path == keep", "path == '**/drop' or type == symlink", 5),
+            ("path == keep", "path == '**/drop' and type == dir", 7),
+            ("path == keep", "path == '**/drop' or type == dir", 7),
+            ("path == keep", "path != '**/drop'", 7),
+            ("path != '*'", "path == '**/drop'", 7),
+            ("path == keep", "path == 'drop/**/other'", 8),
+        ] {
+            let f = filter(Some(include), Some(exclude));
+            assert_eq!(
+                f.selection_key(),
+                &key_for_version(&f, version),
+                "{include} {exclude}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefix_versions_require_a_live_directory_branch() {
+        for (include, exclude, version) in [
+            ("name != skip", "type == file and path != 'keep/5'", 8),
+            ("name != skip", "path != 'keep/5' and type == file", 8),
+            (
+                "name != skip",
+                "type == file and path == keep and dir_date == 20240101",
+                6,
+            ),
+            (
+                "name != skip",
+                "dir_date == 20240101 and path == keep and type != dir",
+                6,
+            ),
+            (
+                "name != skip",
+                "(path != 'keep/5' and type == file) or name == a",
+                8,
+            ),
+            (
+                "name != skip",
+                "(type == file or type == symlink) and path != 'keep/5'",
+                8,
+            ),
+            ("name != skip", "type == dir and path != 'keep/5'", 9),
+            ("name != skip", "type == file or path != 'keep/5'", 9),
+            (
+                "path == '/'",
+                "path == '/' and dir_date == 20240101 and type == file",
+                9,
+            ),
+        ] {
+            let f = filter(Some(include), Some(exclude));
+            assert_eq!(
+                f.selection_key(),
+                &key_for_version(&f, version),
+                "{include} {exclude}"
+            );
+        }
+    }
+
+    #[test]
     fn directory_effects_bind_only_progress_with_different_semantics() {
         for (include, exclude, version) in [
             ("path == keep", "path != keep", 2),

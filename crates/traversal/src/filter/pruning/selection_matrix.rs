@@ -237,3 +237,57 @@ fn named_prefix_proofs_agree_with_or_without_parent_observation() {
         }
     }
 }
+
+#[test]
+fn single_component_proofs_start_at_the_first_eligible_date() {
+    for (path, parent, prune) in [
+        ("path == '*'", "/keep/20240101", true),
+        ("path == keep", "//keep/b/20240101", true),
+        ("path == '?'", "///名//20240101", true),
+        ("path != drop", "//keep/20240101", true),
+        ("path != keep", "//keep/20240101", false),
+        ("path == '*'", "/20240101", false),
+        ("path == '*'", "20240101", true),
+        ("path != '*'", "/20240101", false),
+        ("path != keep", "/20240101", true),
+        ("path == keep", "/other/keep/20240101", false),
+        ("path == '*/keep'", "/keep/20240101", true),
+        ("path == '*/keep'", "//keep/20240101", false),
+    ] {
+        let date = "dir_date == 20240101";
+        for rule in [format!("{path} and {date}"), format!("{date} and {path}")] {
+            let exclude = parse_filter_expression(&rule).assert_value("exclude");
+            let child = format!("{parent}/20240501");
+            for key in [parent, child.as_str()] {
+                let input = FilterInput {
+                    file_path: Some(key),
+                    file_name: key.rsplit('/').next(),
+                    file_type: Some("dir"),
+                    ..Default::default()
+                };
+                let decision = should_skip(None, Some(&exclude), input, None);
+                assert_eq!(decision.1, !prune, "{rule} {key}");
+                if key == child {
+                    assert_eq!(decision, (prune, !prune, !prune), "{rule} {key}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn recursive_includes_only_need_hidden_directories_with_a_fixed_prefix() {
+    for (rule, expected) in [
+        ("path == '**/keep'", false),
+        ("path == '**/**/keep'", false),
+        ("path == '**/keep/f' or path == logs", false),
+        ("path == '**/keep' and name == a", false),
+        ("path == '**/keep' and path == logs", true),
+        ("path == 'keep/**/f'", true),
+        ("path != '**/keep'", true),
+        ("path == '**/keep' and dir_date >= 20240101", true),
+    ] {
+        let include = parse_filter_expression(rule).assert_value("include");
+        assert_eq!(include.can_prune, expected, "{rule}");
+    }
+}

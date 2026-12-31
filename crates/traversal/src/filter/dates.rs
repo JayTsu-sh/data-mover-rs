@@ -175,7 +175,7 @@ impl FilterASTNode {
                 operator: CompareOp::Ne,
                 pattern_parts,
                 ..
-            }) => dates
+            }) if pattern_parts.len() != 1 => dates
                 .prefixes
                 .entry(raw_value)
                 .or_default()
@@ -183,14 +183,22 @@ impl FilterASTNode {
             Self::Condition(
                 condition @ FilterCondition::Path {
                     raw_value,
-                    operator: CompareOp::Eq,
+                    operator,
                     ..
                 },
-            ) => dates
-                .starts
-                .entry(raw_value)
-                .or_insert_with(|| condition.first_subtree_match(dates.parent))
-                .is_some_and(|start| start <= end),
+            ) => {
+                let start = dates
+                    .starts
+                    .entry(raw_value)
+                    .or_insert_with(|| condition.first_subtree_match(dates.parent));
+                // A named single component that will match below the current
+                // boundary cannot establish a negative subtree proof here.
+                if *operator == CompareOp::Ne {
+                    start.is_none()
+                } else {
+                    start.is_some_and(|start| start <= end)
+                }
+            }
             Self::Condition(_) => false,
         }
     }

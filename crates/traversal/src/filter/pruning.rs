@@ -1,3 +1,4 @@
+use self::DirectoryExclusion::{AlwaysPrunes, MayHide, Never, SubtreeOnly};
 use super::{
     CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterMode, ModifiedValue,
     PathSegment,
@@ -13,15 +14,43 @@ impl CompareOp {
     }
 }
 
-// The root and an unrestricted recursive glob admit every key. A final
-// single star also admits every basename after recursive components.
-fn covers_every_path(parts: &[PathSegment]) -> bool {
-    match parts.split_last() {
-        None => true,
-        Some((PathSegment(last), parents)) => {
-            (last.as_str() == "**" || (!parents.is_empty() && last.as_str() == "*"))
-                && parents.iter().all(|part| part.0.as_str() == "**")
+// A leading globstar can always consume more directories. A single
+// trailing basename also tells us whether a named directory can be hidden
+// without excluding its subtree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathShape {
+    Universal,
+    Component,
+    RecursiveName,
+    RecursiveSuffix,
+    Anchored,
+}
+
+impl PathShape {
+    fn of(parts: &[PathSegment]) -> Self {
+        let Some((last, parents)) = parts.split_last() else {
+            return Self::Universal;
+        };
+        if parts[0].0.as_str() != "**" {
+            return if parents.is_empty() {
+                Self::Component
+            } else {
+                Self::Anchored
+            };
         }
+        if matches!(last.0.as_str(), "*" | "**")
+            && parents.iter().all(|part| part.0.as_str() == "**")
+        {
+            Self::Universal
+        } else if parents.len() == 1 {
+            Self::RecursiveName
+        } else {
+            Self::RecursiveSuffix
+        }
+    }
+
+    fn can_reject_descendants(self) -> bool {
+        matches!(self, Self::Component | Self::Anchored)
     }
 }
 
@@ -55,6 +84,32 @@ impl DirectoryExclusion {
     }
 }
 
+// Bind a changed proof only where it can affect a directory. Older
+// evaluators also shared root lookups with other branches, even when the
+// branch doing the lookup eventually failed its type test.
+#[derive(Clone, Copy)]
+struct DirectoryEffects {
+    exclusion: DirectoryExclusion,
+    changed_prefix: bool,
+    cached_root: bool,
+}
+
+impl DirectoryEffects {
+    fn combine(self, other: Self, conjunction: bool) -> Self {
+        let exclusion = if conjunction {
+            self.exclusion.and(other.exclusion)
+        } else {
+            self.exclusion.or(other.exclusion)
+        };
+        Self {
+            exclusion,
+            changed_prefix: !matches!(exclusion, DirectoryExclusion::Never)
+                && (self.changed_prefix || other.changed_prefix),
+            cached_root: self.cached_root || other.cached_root,
+        }
+    }
+}
+
 impl FilterASTNode {
     // An include OR must rule out both branches. An AND can be ruled out by either.
     // Cache this at parse time so hiding a directory never walks a name-only tree.
@@ -66,7 +121,9 @@ impl FilterASTNode {
                 operator,
                 pattern_parts,
                 ..
-            }) => *operator == CompareOp::Ne || !covers_every_path(pattern_parts),
+            }) => {
+                *operator == CompareOp::Ne || PathShape::of(pattern_parts).can_reject_descendants()
+            }
             Self::Condition(c) => matches!(c, FilterCondition::DirDate { .. }),
         }
     }
@@ -86,80 +143,26 @@ impl FilterASTNode {
         }
     }
 
-    fn directory_exclusion(&self, check_root: bool) -> DirectoryExclusion {
+    fn directory_effects(&self, check_root: bool, dated: bool) -> DirectoryEffects {
         match self {
-            Self::And(a, b) => a
-                .directory_exclusion(check_root)
-                .and(b.directory_exclusion(check_root)),
-            Self::Or(a, b) => a
-                .directory_exclusion(check_root)
-                .or(b.directory_exclusion(check_root)),
-            Self::Condition(FilterCondition::Type { operator, value }) => {
-                if operator.matches_type("dir", value) {
-                    DirectoryExclusion::MayHide
-                } else {
-                    DirectoryExclusion::Never
-                }
-            }
-            Self::Condition(FilterCondition::Path {
-                operator,
-                pattern_parts,
-                pattern,
-                ..
-            }) => {
-                if covers_every_path(pattern_parts) {
-                    return if *operator == CompareOp::Eq {
-                        DirectoryExclusion::AlwaysPrunes
-                    } else {
-                        DirectoryExclusion::Never
-                    };
-                }
-                if pattern_parts.len() == 1
-                    && (*operator == CompareOp::Ne
-                        || !check_root
-                        || pattern.matches_with("", super::GLOB_MATCH_OPTIONS))
-                {
-                    DirectoryExclusion::SubtreeOnly
-                } else {
-                    DirectoryExclusion::MayHide
-                }
-            }
-            Self::Condition(_) => DirectoryExclusion::MayHide,
+            Self::And(a, b) | Self::Or(a, b) => a.directory_effects(check_root, dated).combine(
+                b.directory_effects(check_root, dated),
+                matches!(self, Self::And(..)),
+            ),
+            Self::Condition(condition) => condition.directory_effects(check_root, dated),
         }
     }
 
-    // Only exclusions reconstruct a skipped dated ancestor. A fixed negative
-    // pattern can also change the ordinary decision at an unnamed boundary.
-    fn changed_prefix_proof(&self, dated: bool) -> bool {
+    fn reads_root(&self, negative_only: bool) -> bool {
         match self {
             Self::And(a, b) | Self::Or(a, b) => {
-                a.changed_prefix_proof(dated) || b.changed_prefix_proof(dated)
+                a.reads_root(negative_only) || b.reads_root(negative_only)
             }
             Self::Condition(FilterCondition::Path {
-                operator: CompareOp::Eq,
                 pattern_parts,
+                operator,
                 ..
-            }) => {
-                dated
-                    && (pattern_parts.is_empty()
-                        || (pattern_parts.len() == 1 && !covers_every_path(pattern_parts)))
-            }
-            Self::Condition(FilterCondition::Path {
-                operator: CompareOp::Ne,
-                pattern_parts,
-                has_double_wildcard,
-                ..
-            }) => {
-                let fixed = pattern_parts
-                    .iter()
-                    .take_while(|part| part.0.as_str() != "**")
-                    .count();
-                if *has_double_wildcard {
-                    dated && fixed > 0
-                } else {
-                    fixed > 1
-                }
-            }
+            }) => pattern_parts.is_empty() && (!negative_only || *operator == CompareOp::Ne),
             Self::Condition(_) => false,
         }
     }
@@ -178,6 +181,50 @@ impl FilterASTNode {
             }
             Self::Condition(_) => false,
         }
+    }
+}
+
+impl FilterCondition {
+    fn directory_effects(&self, check_root: bool, dated: bool) -> DirectoryEffects {
+        let mut effects = DirectoryEffects {
+            exclusion: MayHide,
+            changed_prefix: false,
+            cached_root: false,
+        };
+        match self {
+            Self::Type { operator, value } if !operator.matches_type("dir", value) => {
+                effects.exclusion = Never;
+            }
+            Self::Path {
+                operator,
+                pattern_parts,
+                pattern,
+                has_double_wildcard,
+                ..
+            } => {
+                let shape = PathShape::of(pattern_parts);
+                let negative = *operator == CompareOp::Ne;
+                effects.exclusion = match (shape, negative) {
+                    (PathShape::Universal, true) => Never,
+                    (PathShape::Universal, false) => AlwaysPrunes,
+                    (PathShape::Component, true) => SubtreeOnly,
+                    (PathShape::Component | PathShape::RecursiveName, false)
+                        if !check_root || pattern.matches_with("", super::GLOB_MATCH_OPTIONS) =>
+                    {
+                        SubtreeOnly
+                    }
+                    _ => MayHide,
+                };
+                effects.cached_root = dated && !negative && pattern_parts.is_empty();
+                effects.changed_prefix = if negative {
+                    shape == PathShape::Anchored && (!has_double_wildcard || dated)
+                } else {
+                    effects.cached_root || (dated && shape == PathShape::Component)
+                };
+            }
+            _ => {}
+        }
+        effects
     }
 }
 
@@ -253,7 +300,18 @@ impl FilterExpression {
                 FilterASTNode::Condition(_) => 2,
             }
         }
-        if exclude.is_some_and(|x| x.root.changed_prefix_proof(x.root.has_directory_date())) {
+        let effects = exclude.map(|x| {
+            x.root.directory_effects(
+                include.is_some_and(|e| e.root.can_prune_root()),
+                x.root.has_directory_date(),
+            )
+        });
+        if effects.as_ref().is_some_and(|plan| {
+            plan.changed_prefix
+                || (plan.cached_root
+                    && (include.is_some_and(|e| e.root.reads_root(false))
+                        || exclude.is_some_and(|e| e.root.reads_root(true))))
+        }) {
             return 9;
         }
         // Previously hidden entries only consulted an include with dates. Other
@@ -261,12 +319,8 @@ impl FilterExpression {
         let included = include.map_or(2, |e| {
             let path_version = if e.can_prune
                 && !e.root.has_directory_date()
-                && exclude.is_some_and(|x| {
-                    matches!(
-                        x.root.directory_exclusion(e.root.can_prune_root()),
-                        DirectoryExclusion::MayHide
-                    )
-                }) {
+                && effects.is_some_and(|plan| matches!(plan.exclusion, DirectoryExclusion::MayHide))
+            {
                 7
             } else {
                 2
@@ -570,7 +624,7 @@ mod tests {
             (
                 "//keep/b/20240101/20240501",
                 "path == keep and dir_date == 20240101",
-                (false, true, true),
+                (true, false, false),
             ),
             ("a//b/child", "path == 'a/b'", (false, true, true)),
             ("a//b/child", "path == 'a//b'", (true, false, false)),

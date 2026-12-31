@@ -1576,6 +1576,18 @@ struct PathPatternMatch<'a> {
     has_double_wildcard: bool,
 }
 
+// A single component inherits from the first named directory. Leading
+// separators keep the raw key from matching that directory itself, so its
+// descendants inherit only after the separator following the name.
+// Return the first eligible byte boundary in the original key.
+fn single_component_start(path: &str, pattern: &Pattern) -> Option<usize> {
+    let named = path.trim_start_matches('/');
+    let first = named.split_once('/').map_or(named, |(name, _)| name);
+    let leading = path.len() - named.len();
+    (!first.is_empty() && pattern.matches_with(first, GLOB_MATCH_OPTIONS))
+        .then_some(leading + first.len() + usize::from(leading != 0))
+}
+
 // Prefixes borrow the original key. An empty component consumes a segment
 // but a trailing slash denotes the same directory, not another ancestor.
 fn first_matching_prefix(
@@ -1588,6 +1600,9 @@ fn first_matching_prefix(
     // candidate has no named parent. Other patterns need a named boundary.
     if parts.is_empty() {
         return Some(0);
+    }
+    if !recursive && parts.len() == 1 {
+        return single_component_start(path, pattern);
     }
     if path.is_empty() {
         return None;
@@ -1653,6 +1668,15 @@ fn match_directory_prefix(file_path: &str, path_pattern: &PathPatternMatch<'_>) 
     let (fixed, recursive) = path_pattern
         .pattern_parts
         .split_at(path_pattern.fixed_depth);
+    // If only the descendants inherit this first name, neither polarity
+    // can prune the directory itself.
+    if recursive.is_empty()
+        && fixed.len() == 1
+        && file_path.starts_with('/')
+        && single_component_start(file_path, path_pattern.pattern).is_some()
+    {
+        return MatchResult::MisMatch(MisMatchAddon::PossibleDescendant);
+    }
     // Once a fixed-length pattern misses a named boundary, it cannot
     // match deeper. Only an unnamed boundary needs the full negative proof.
     let mut names = file_path.split_terminator('/');
@@ -1705,27 +1729,16 @@ fn match_path_with_pattern(
         return MatchResult::Match(MatchAddon::Path);
     }
 
-    // Date proofs require a literal ancestor. Ordinary single-component
-    // inheritance starts at the first named segment, so a cached lookup
-    // on a different slice must never decide the ordinary match.
     let parent = file_path.rsplit_once('/').map_or("", |(parent, _)| parent);
-    let inherited = if path_pattern.pattern_parts.len() == 1 {
-        parent.trim_start_matches('/')
-    } else {
-        parent
-    };
-    if ancestor_match
-        .filter(|_| inherited.len() == parent.len())
-        .unwrap_or_else(|| {
-            first_matching_prefix(
-                inherited,
-                pattern,
-                path_pattern.pattern_parts,
-                path_pattern.has_double_wildcard,
-            )
-            .is_some()
-        })
-    {
+    if ancestor_match.unwrap_or_else(|| {
+        first_matching_prefix(
+            parent,
+            pattern,
+            path_pattern.pattern_parts,
+            path_pattern.has_double_wildcard,
+        )
+        .is_some()
+    }) {
         return MatchResult::Match(MatchAddon::Path);
     }
 
