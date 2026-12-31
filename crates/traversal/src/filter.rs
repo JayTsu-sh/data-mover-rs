@@ -1,4 +1,5 @@
 // 标准库
+use std::fmt;
 use std::ops::{BitAnd, BitOr};
 
 // 外部crate
@@ -92,7 +93,7 @@ fn included_entry_decision(result: &MatchResult, is_dir: bool) -> Option<(bool, 
 /// 3. `check_children`: 子目录或文件是否需要执行`should_skip`匹配，true表示需要进一步匹配
 ///
 /// # 执行逻辑
-/// 1. 优先检查排除表达式（黑名单），匹配则跳过
+/// 1. 黑名单命中时跳过当前条目。若仅隐藏目录，白名单仍可排除整棵子树。
 /// 2. 再检查匹配表达式（白名单），根据匹配结果决定是否跳过
 /// 3. 最后处理无匹配表达式的情况
 #[must_use]
@@ -244,6 +245,17 @@ fn evaluate_filter(
     )
 }
 
+/// Compile each component once. Keep the original string representation in the
+/// selection key, which must not depend on this private matching optimization.
+#[derive(Clone)]
+struct PathSegment(Pattern);
+
+impl fmt::Debug for PathSegment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.as_str().fmt(f)
+    }
+}
+
 /// Individual filter condition
 #[derive(Debug, Clone)]
 enum FilterCondition {
@@ -258,7 +270,7 @@ enum FilterCondition {
         operator: CompareOp,
         raw_value: String,
         pattern: Pattern,
-        pattern_parts: Vec<String>,
+        pattern_parts: Vec<PathSegment>,
         pattern_depth: usize,
         has_double_wildcard: bool,
         pattern_after_wildcard: Vec<String>,
@@ -498,6 +510,16 @@ impl<'a> Lexer<'a> {
             .skip(1)
             .cloned()
             .collect();
+        let pattern_parts = pattern_parts
+            .iter()
+            .map(|part| {
+                Pattern::new(part).map(PathSegment).map_err(|error| {
+                    StorageError::InvalidFilterExpression(format!(
+                        "Invalid glob component '{part}': {error}"
+                    ))
+                })
+            })
+            .collect::<Result<_>>()?;
         Ok(FilterCondition::Path {
             operator,
             raw_value,
@@ -1253,14 +1275,9 @@ impl FilterExpression {
                     CompareOp::Eq | CompareOp::Ne => false,
                 })
             }
-            ModifiedValue::AbsoluteEpoch(timestamp) => MatchResult::from_bool(match operator {
-                CompareOp::Eq => file_epoch / 86_400 == timestamp / 86_400,
-                CompareOp::Ne => file_epoch / 86_400 != timestamp / 86_400,
-                CompareOp::Lt => file_epoch < *timestamp,
-                CompareOp::Gt => file_epoch > *timestamp,
-                CompareOp::Le => file_epoch <= *timestamp,
-                CompareOp::Ge => file_epoch >= *timestamp,
-            }),
+            ModifiedValue::AbsoluteEpoch(timestamp) => {
+                MatchResult::from_bool(dates::matches_date(operator, *timestamp, file_epoch))
+            }
         })
     }
 
@@ -1458,7 +1475,7 @@ impl FilterCondition {
             pattern_parts,
             pattern_depth,
             has_double_wildcard,
-            pattern_after_wildcard,
+            ..
         } = self
         else {
             return MatchResult::LazyMatch;
@@ -1475,7 +1492,6 @@ impl FilterCondition {
                     pattern_parts,
                     pattern_depth: *pattern_depth,
                     has_double_wildcard: *has_double_wildcard,
-                    pattern_after_wildcard,
                 },
             );
             match operator {
@@ -1543,14 +1559,12 @@ fn split_glob_components(pattern: &str) -> Vec<String> {
 /// - `pattern_parts`: 按 '/' 分割后的各段
 /// - `pattern_depth`: pattern 段数
 /// - `has_double_wildcard`: 是否含 **
-/// - `pattern_after_wildcard`: ** 之后的部分
 struct PathPatternMatch<'a> {
     pattern: &'a Pattern,
     raw_value: &'a str,
-    pattern_parts: &'a [String],
+    pattern_parts: &'a [PathSegment],
     pattern_depth: usize,
     has_double_wildcard: bool,
-    pattern_after_wildcard: &'a [String],
 }
 
 fn matches_ancestor(file_parts: &[&str], path_pattern: &PathPatternMatch<'_>) -> bool {
@@ -1560,7 +1574,7 @@ fn matches_ancestor(file_parts: &[&str], path_pattern: &PathPatternMatch<'_>) ->
         let min_depth = path_pattern
             .pattern_parts
             .iter()
-            .filter(|part| part.as_str() != "**")
+            .filter(|part| part.0.as_str() != "**")
             .count();
         (min_depth..file_parts.len()).any(|depth| {
             path_pattern
@@ -1585,40 +1599,31 @@ fn match_directory_prefix(
     if !path_pattern.has_double_wildcard && file_parts.len() >= path_pattern.pattern_depth {
         return MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch);
     }
-    let mut new_parts = Vec::new();
-    let mut depth = 0;
-    let mut hit_double_wildcard = false;
-    for part in path_pattern.pattern_parts {
-        if depth >= file_parts.len() {
-            break;
-        }
-        new_parts.push(part.as_str());
-        if part == "**" {
-            depth = file_parts.len();
-            hit_double_wildcard = true;
-        } else {
-            depth += 1;
-        }
-    }
-    // 无法验证前缀时不能推断后代不匹配，尤其不能经 != 反转为整树命中。
-    let Ok(prefix) = Pattern::new(&new_parts.join("/")) else {
-        return MatchResult::PartialMatch;
-    };
-    if !prefix.matches_with(file_path, GLOB_MATCH_OPTIONS) {
-        return MatchResult::MisMatch(MisMatchAddon::DisjointPrefix);
-    }
-    if hit_double_wildcard && let Some(suffix) = path_pattern.pattern_after_wildcard.first() {
-        let Ok(pattern) = Pattern::new(suffix) else {
+    // The directory depth counts non-empty names. Match that many pattern
+    // components against the lossless key, which may still contain empty names.
+    let mut names = file_path.split_terminator('/');
+    let parts = path_pattern.pattern_parts;
+    for (i, PathSegment(part)) in parts.iter().take(file_parts.len()).enumerate() {
+        if part.as_str() == "**" {
+            if let Some(PathSegment(suffix)) = parts.get(i + 1)
+                && !suffix.matches_with(
+                    file_path.rsplit('/').next().unwrap_or(file_path),
+                    GLOB_MATCH_OPTIONS,
+                )
+            {
+                return MatchResult::MisMatch(MisMatchAddon::WildcardSuffix);
+            }
             return MatchResult::PartialMatch;
-        };
-        return if pattern.matches_with(
-            file_path.rsplit('/').next().unwrap_or(file_path),
-            GLOB_MATCH_OPTIONS,
-        ) {
-            MatchResult::PartialMatch
-        } else {
-            MatchResult::MisMatch(MisMatchAddon::WildcardSuffix)
-        };
+        }
+        if !names
+            .next()
+            .is_some_and(|name| part.matches_with(name, GLOB_MATCH_OPTIONS))
+        {
+            return MatchResult::MisMatch(MisMatchAddon::DisjointPrefix);
+        }
+    }
+    if names.next().is_some() {
+        return MatchResult::MisMatch(MisMatchAddon::DisjointPrefix);
     }
     MatchResult::PartialMatch
 }

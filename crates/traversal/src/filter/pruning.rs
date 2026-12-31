@@ -1,4 +1,6 @@
-use super::{CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterMode};
+use super::{
+    CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterMode, ModifiedValue,
+};
 
 impl FilterASTNode {
     pub(super) fn has_directory_date(&self) -> bool {
@@ -33,7 +35,7 @@ impl FilterExpression {
                     let version = if mode == FilterMode::Exclude {
                         path_version.max(4)
                     } else if path_version >= 5 {
-                        6 // AND below an include OR now retains path evidence.
+                        path_version.max(6) // AND below an include OR retains path evidence.
                     } else {
                         path_version
                     };
@@ -43,9 +45,11 @@ impl FilterExpression {
                     if mode == FilterMode::Exclude { 6 } else { 5 }
                 }
                 FilterASTNode::Condition(FilterCondition::Path { pattern_parts, .. })
-                    if pattern_parts.iter().any(|part| part.contains('/')) =>
+                    if pattern_parts
+                        .iter()
+                        .any(|part| part.0.as_str().contains('/')) =>
                 {
-                    6
+                    path_version.max(6)
                 }
                 FilterASTNode::Condition(FilterCondition::Path {
                     operator: CompareOp::Ne,
@@ -55,6 +59,11 @@ impl FilterExpression {
                     path_version.max(4)
                 }
                 FilterASTNode::Condition(FilterCondition::Path { .. }) => path_version,
+                // Truncation also assigned negative seconds just before 1970 to day zero.
+                FilterASTNode::Condition(FilterCondition::Modified {
+                    operator: CompareOp::Eq | CompareOp::Ne,
+                    value: ModifiedValue::AbsoluteEpoch(epoch),
+                }) if *epoch < 86_400 => 7,
                 FilterASTNode::Condition(FilterCondition::Modified { .. })
                     if mode == FilterMode::Exclude =>
                 {
@@ -63,7 +72,16 @@ impl FilterExpression {
                 FilterASTNode::Condition(_) => 2,
             }
         }
-        let included = include.map_or(2, |e| visit(&e.root, FilterMode::Include, 2));
+        // Previously hidden entries only consulted an include with dates. Other
+        // path includes may have saved extra listings and failures in their totals.
+        let included = include.map_or(2, |e| {
+            let path_version = if exclude.is_some() && !e.root.has_directory_date() {
+                7
+            } else {
+                2
+            };
+            visit(&e.root, FilterMode::Include, path_version)
+        });
         let excluded = exclude.map_or(2, |e| visit(&e.root, FilterMode::Exclude, 2));
         included.max(excluded)
     }
@@ -115,6 +133,31 @@ mod tests {
             },
             None,
         )
+    }
+
+    #[test]
+    fn hidden_directory_keeps_the_full_include_decision_for_descendants() {
+        for exclude in [
+            "name == drop",
+            "path == drop and type == dir",
+            "path == 'drop/*'",
+        ] {
+            for (include, descend) in [
+                ("path == keep or path == logs", false),
+                ("path == keep or path == 'drop/*'", true),
+                ("path == keep or name == pick", true),
+                ("path == keep or modified > 7d", true),
+                ("path == drop", true),
+                ("path == keep or path == 'logs/**/archive'", false),
+                ("path == 'drop/**/archive' or path == keep", true),
+            ] {
+                assert_eq!(
+                    decision(include, Some(exclude), "drop", "dir", None),
+                    (true, descend, descend),
+                    "{include}, {exclude}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -329,8 +372,64 @@ mod tests {
     }
 
     #[test]
+    fn prefix_checks_preserve_empty_object_key_segments() {
+        // Directory depth counts names, while full matches see literal slashes.
+        for (path, exclude, expected) in [
+            ("/", "path == 'a/*'", (true, true, true)),
+            ("a//b", "path == 'a/*/**/c'", (false, true, true)),
+            ("a//b", "path == 'a/*/*/c'", (false, true, true)),
+            (
+                "a//b/20240101/20240501",
+                "path == 'a//b' and dir_date <= 20240301",
+                (true, false, false),
+            ),
+            (
+                "a//b/20240101/20240501",
+                "path != '*/a' and dir_date <= 20240301",
+                (false, true, true),
+            ),
+            (
+                "//20240101/20240501",
+                "path != '*/a' and dir_date <= 20240301",
+                (false, true, true),
+            ),
+        ] {
+            assert_eq!(
+                decision("type == dir", Some(exclude), path, "dir", None),
+                expected,
+                "{path} {exclude}"
+            );
+        }
+    }
+
+    #[test]
     fn date_proofs_must_hold_at_one_ancestor_without_borrowing_metadata() {
         for (rule, path, prune) in [
+            (
+                "path != 'a//b' and dir_date <= 20240301",
+                "a/b/20240101/20240601",
+                true,
+            ),
+            (
+                "path != '/a' and dir_date <= 20240301",
+                "a/20240101/20240601",
+                true,
+            ),
+            (
+                "path != '名/*/ok' and dir_date <= 20240301",
+                "名/20240101/no/20240601",
+                false,
+            ),
+            (
+                "path != '名/*/ok' and dir_date <= 20240301",
+                "名/20240101/no/20240229/20240601",
+                true,
+            ),
+            (
+                "path != '名/*/ok' and dir_date <= 20240301",
+                "名/20240101/ok/20240229/20240601",
+                false,
+            ),
             (
                 "dir_date >= 20240301 and dir_date <= 20240331",
                 "20240101/20240501/20240601",

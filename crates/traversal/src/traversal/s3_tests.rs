@@ -702,20 +702,30 @@ async fn filter_nested_path_conjunction_never_enters_a_disjoint_branch() -> Test
             "forbidden",
         ),
     ));
-    for include in [
-        "(name == pick and path == keep) or path == logs",
-        "(path == keep and name == pick) or path == logs",
-        "path == logs or (name == pick and (type == file and path == keep))",
+    let files = &["keep/pick", "logs", "logs/a"][..];
+    for (include, expected) in [
+        ("(name == pick and path == keep) or path == logs", files),
+        ("(path == keep and name == pick) or path == logs", files),
+        (
+            "path == logs or (name == pick and (type == file and path == keep))",
+            files,
+        ),
+        (
+            "path == keep or path == 'logs/**/archive'",
+            &["keep", "keep/pick"],
+        ),
     ] {
-        check_filter_and_resume(
-            &protocol,
-            Some(include),
+        // Three root directories plus keep/pick and logs/a. No child of drop is listed.
+        let filtered = 5 - u64::try_from(expected.len())?;
+        for exclude in [
             None,
-            &["keep/pick", "logs", "logs/a"],
-            2,
-            1,
-        )
-        .await?;
+            Some("path == drop and type == dir"),
+            Some("type == dir and path == drop"),
+            Some("name == drop"),
+        ] {
+            check_filter_and_resume(&protocol, Some(include), exclude, expected, filtered, 1)
+                .await?;
+        }
         assert!(
             !protocol
                 .listing()

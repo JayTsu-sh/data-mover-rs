@@ -52,7 +52,8 @@ pub struct DslTraversalFilter {
 /// v2 binds subtree admission, v3 binds missing mtime in exclusions and v4 binds
 /// mixed exclusions. v5 binds ancestor dates and revised subtree decisions.
 /// v6 covers slash classes, nested path conjunctions and inherited date exclusions.
-/// The checkpoint encoding is unchanged.
+/// v7 binds path pruning behind a hidden directory and UTC day comparisons
+/// through the epoch day. The checkpoint encoding is unchanged.
 fn selection_key(
     match_expressions: Option<&FilterExpression>,
     exclude_expressions: Option<&FilterExpression>,
@@ -408,6 +409,33 @@ mod tests {
     }
 
     #[test]
+    fn modified_selects_whole_utc_days_on_both_sides_of_the_epoch() {
+        for (date, midnight) in [
+            ("00010101", -62_135_596_800_i64),
+            ("'0001-01-01'", -62_135_596_800),
+            ("00010102", -62_135_510_400),
+            ("19691231", -86_400),
+            ("19700101", 0),
+            ("19700102", 86_400),
+        ] {
+            for (op, equal) in [("==", true), ("!=", false)] {
+                let rule = format!("modified {op} {date}");
+                let include = filter(Some(&rule), None);
+                let exclude = filter(None, Some(&rule));
+                for offset in [-1, 0, 1, 43_200, 86_399, 86_400] {
+                    let hit = (0..86_400).contains(&offset) == equal;
+                    for (f, emit) in [(&include, hit), (&exclude, !hit)] {
+                        let actual =
+                            decide(f, "f", EntryKind::File, Some(1), Some(midnight + offset));
+                        assert_eq!(actual.0, emit, "{rule}, offset={offset}");
+                        assert!(decide(f, "f", EntryKind::File, Some(1), None).0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn selection_keys_follow_the_affected_expression_shapes() {
         for (include, exclude, version) in [
             (None, None, 2),
@@ -417,7 +445,19 @@ mod tests {
             (Some("path == k and name == a"), None, 2),
             (None, Some("modified > 7d and name == '*.tmp'"), 3),
             (Some("name == k"), Some("modified > 7d"), 3),
-            (Some("path == k"), Some("modified > 7d"), 3),
+            (Some("path == k"), Some("modified > 7d"), 7),
+            (Some("modified == 00010101"), None, 7),
+            (None, Some("modified != 19700101"), 7),
+            (Some("modified >= 19691231"), None, 2),
+            (Some("modified == 19700102"), None, 2),
+            (None, Some("modified == 20240101"), 3),
+            (Some("path == k"), Some("name == tmp"), 7),
+            (
+                Some("path == k and dir_date >= 20200101"),
+                Some("name == tmp"),
+                5,
+            ),
+            (Some("type == file"), Some("dir_date == 20240101"), 6),
             (Some("name == a and path == k"), None, 2),
             (Some("path == other or name == a"), None, 5),
             (Some("name == a or dir_date <= 20240301"), None, 5),
@@ -435,7 +475,7 @@ mod tests {
             (None, Some("name == k or path == k"), 5),
             (None, Some("path != 'keep/**/c'"), 4),
             (None, Some("type == dir and path == keep"), 4),
-            (Some("name == a or path == other"), Some("modified > 7d"), 5),
+            (Some("name == a or path == other"), Some("modified > 7d"), 7),
             (None, Some("modified > 7d or (name == k and path == k)"), 5),
         ] {
             let f = filter(include, exclude);

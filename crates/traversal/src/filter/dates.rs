@@ -2,9 +2,12 @@
 use std::cell::OnceCell;
 use std::collections::HashMap;
 
+use glob::Pattern;
+
 use super::{
     CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterInput, FilterMode,
-    MatchAddon, MatchResult, MisMatchAddon, extract_date_from_dir_name,
+    GLOB_MATCH_OPTIONS, MatchAddon, MatchResult, MisMatchAddon, PathSegment,
+    extract_date_from_dir_name,
 };
 
 pub(super) struct Evaluation<'a> {
@@ -16,7 +19,8 @@ pub(super) struct Evaluation<'a> {
 }
 
 struct AncestorDates<'a> {
-    starts: HashMap<(&'a str, CompareOp), Option<usize>>,
+    starts: HashMap<&'a str, Option<usize>>,
+    prefixes: HashMap<&'a str, FixedPrefix>,
     bounds: Option<(i64, i64)>,
     // Only != can reject an interior date while accepting both endpoints.
     days: Vec<i64>,
@@ -53,6 +57,7 @@ impl<'a> Evaluation<'a> {
                 remaining: parent.split('/'),
                 offset: 0,
                 starts: HashMap::new(),
+                prefixes: HashMap::new(),
                 bounds: None,
                 days: Vec::new(),
                 keep_days: self
@@ -68,14 +73,14 @@ impl<'a> Evaluation<'a> {
         self.ancestors
             .as_ref()?
             .starts
-            .get(&(pattern, CompareOp::Eq))
+            .get(pattern)
             .map(Option::is_some)
     }
 
     pub(super) fn excluded_by_ancestor(&mut self, root: &'a FilterASTNode) -> bool {
         let dates = self.ancestor_dates();
         while let Some((end, day)) = dates.next_day() {
-            if root.excludes_subtree_at(dates.parent, end, day, &mut dates.starts) {
+            if root.excludes_subtree_at(dates, end, day) {
                 return true;
             }
         }
@@ -153,46 +158,96 @@ impl FilterASTNode {
     // subtree at the SAME ancestor are inherited. Never synthesize its metadata.
     fn excludes_subtree_at<'a>(
         &'a self,
-        parent: &str,
+        dates: &mut AncestorDates<'a>,
         end: usize,
         day: i64,
-        starts: &mut HashMap<(&'a str, CompareOp), Option<usize>>,
     ) -> bool {
         match self {
             Self::And(a, b) => {
-                a.excludes_subtree_at(parent, end, day, starts)
-                    && b.excludes_subtree_at(parent, end, day, starts)
+                a.excludes_subtree_at(dates, end, day) && b.excludes_subtree_at(dates, end, day)
             }
             Self::Or(a, b) => {
-                a.excludes_subtree_at(parent, end, day, starts)
-                    || b.excludes_subtree_at(parent, end, day, starts)
+                a.excludes_subtree_at(dates, end, day) || b.excludes_subtree_at(dates, end, day)
             }
             Self::Condition(FilterCondition::DirDate { operator, epoch }) => {
                 matches_date(*operator, *epoch, day)
             }
-            Self::Condition(
-                condition @ FilterCondition::Path {
-                    raw_value,
-                    operator,
-                    ..
-                },
-            ) => starts
-                .entry((raw_value, *operator))
-                .or_insert_with(|| condition.first_subtree_match(parent))
+            Self::Condition(FilterCondition::Path {
+                raw_value,
+                operator: CompareOp::Ne,
+                pattern,
+                pattern_parts,
+                ..
+            }) => dates
+                .prefixes
+                .entry(raw_value)
+                .or_default()
+                .disjoint_through(&dates.parent[..end], pattern, pattern_parts),
+            Self::Condition(condition @ FilterCondition::Path { raw_value, .. }) => dates
+                .starts
+                .entry(raw_value)
+                .or_insert_with(|| condition.first_subtree_match(dates.parent))
                 .is_some_and(|start| start <= end),
             Self::Condition(_) => false,
         }
     }
 }
 
+/// Paths are inspected in increasing depth. Remember the next unchecked
+/// component so later dates only pay for the intervening names.
+#[derive(Default)]
+struct FixedPrefix {
+    offset: usize,
+    depth: usize,
+    disjoint: bool,
+    names: usize,
+}
+
+impl FixedPrefix {
+    fn disjoint_through(&mut self, path: &str, pattern: &Pattern, parts: &[PathSegment]) -> bool {
+        if self.disjoint || self.offset >= path.len() || self.depth >= parts.len() {
+            return self.disjoint;
+        }
+        for name in path[self.offset..].split('/') {
+            let Some(PathSegment(part)) = parts.get(self.depth) else {
+                break;
+            };
+            if part.as_str() == "**" {
+                self.depth = parts.len();
+                break;
+            }
+            let end = self.offset + name.len();
+            self.depth += 1;
+            self.offset = end + 1;
+            // Empty names count towards the raw prefix limit, but trimming
+            // a trailing slash yields the same directory as the previous step.
+            if name.is_empty() {
+                continue;
+            }
+            self.names += 1;
+            // At full depth the raw glob decides. A shorter prefix has one
+            // component per non-empty name and cannot span extra separators.
+            self.disjoint = if self.depth == parts.len() {
+                !pattern.matches_with(&path[..end], GLOB_MATCH_OPTIONS)
+            } else {
+                self.depth != self.names || !part.matches_with(name, GLOB_MATCH_OPTIONS)
+            };
+            if self.disjoint {
+                break;
+            }
+        }
+        self.disjoint
+    }
+}
+
 impl FilterCondition {
-    // Once a path leaf proves a subtree, it holds for all deeper dates.
+    // A positive glob match holds for all deeper dates.
     // Find its first such prefix once, not a full ancestor scan per date.
     fn first_subtree_match(&self, parent: &str) -> Option<usize> {
         let Self::Path {
-            operator,
             pattern,
             pattern_parts,
+            has_double_wildcard,
             ..
         } = self
         else {
@@ -202,24 +257,22 @@ impl FilterCondition {
             .match_indices('/')
             .map(|(i, _)| i)
             .chain([parent.len()]);
-        if *operator == CompareOp::Eq {
-            return ends.find(|&i| pattern.matches_with(&parent[..i], super::GLOB_MATCH_OPTIONS));
+        let matches = |&i: &usize| pattern.matches_with(&parent[..i], GLOB_MATCH_OPTIONS);
+        if !has_double_wildcard {
+            // Count literal separators outside character classes, including
+            // consecutive separators retained by the original object key.
+            let names: usize = pattern_parts.iter().map(|p| p.0.as_str().len()).sum();
+            return ends.nth(pattern.as_str().len() - names).filter(matches);
         }
-        // Only a mismatch before the first ** proves an inherited !=.
-        let fixed = pattern_parts
+        let min = pattern_parts
             .iter()
-            .take_while(|p| p.as_str() != "**")
+            .filter(|p| p.0.as_str() != "**")
             .count();
-        ends.take(fixed).find(|&i| {
-            matches!(
-                self.evaluate_path(Some(&parent[..i]), Some("dir"), None),
-                MatchResult::Match(MatchAddon::Path)
-            )
-        })
+        ends.skip(min.saturating_sub(1)).find(matches)
     }
 }
 
-fn matches_date(operator: CompareOp, epoch: i64, day: i64) -> bool {
+pub(super) fn matches_date(operator: CompareOp, epoch: i64, day: i64) -> bool {
     match operator {
         CompareOp::Eq => day.div_euclid(86_400) == epoch.div_euclid(86_400),
         CompareOp::Ne => day.div_euclid(86_400) != epoch.div_euclid(86_400),
@@ -235,6 +288,30 @@ mod tests {
     use super::*;
     use crate::AssertTestValue;
     use crate::filter::parse_filter_expression;
+
+    #[test]
+    fn negative_prefix_advances_only_to_the_date_being_checked() {
+        let pattern = format!("{}ok", "*/".repeat(128));
+        let expr =
+            parse_filter_expression(&format!("path != '{pattern}' and dir_date >= 20200101"))
+                .assert_value("long pattern");
+        let path = format!("20240229/{}20240501/{}ok", "a/".repeat(63), "a/".repeat(63));
+        let input = FilterInput {
+            file_path: Some(&path),
+            file_type: Some("dir"),
+            ..FilterInput::default()
+        };
+        let mut ctx = Evaluation::new(input, 0, None);
+        let dates = ctx.ancestor_dates();
+        for expected in [1, 65] {
+            let (end, day) = dates.next_day().assert_value("date");
+            assert!(!expr.root.excludes_subtree_at(dates, end, day));
+            let prefix = &dates.prefixes[pattern.as_str()];
+            assert_eq!((prefix.depth, prefix.offset), (expected, end + 1));
+            assert!(!expr.root.excludes_subtree_at(dates, end, day));
+            assert_eq!(dates.prefixes[pattern.as_str()].depth, expected);
+        }
+    }
 
     #[test]
     fn rejecting_a_date_stops_early_and_later_branches_resume_the_scan() {

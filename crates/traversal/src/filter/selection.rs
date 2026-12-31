@@ -33,15 +33,11 @@ pub(super) fn decide(
     let is_dir = input.file_type == Some("dir");
     let mut ctx = Evaluation::new(input, now_epoch, match_expressions);
     if let Some(decision) = exclude(exclude_expressions, &mut ctx, is_dir) {
-        // A hidden directory can still be pruned by a date constraint. Only the
-        // full include can prove that no other branch admits descendants.
+        // Hiding an entry cannot reopen a subtree rejected by the full include.
+        // Keep the exclusion's emit decision even if the include accepts the entry.
         if decision.1
-            && let Some(expr) = match_expressions
-            && expr.root.has_directory_date()
-            && matches!(
-                expr.evaluate(&mut ctx, FilterMode::Include),
-                super::MatchResult::MisMatch(super::MisMatchAddon::FullPathNotMatch)
-            )
+            && let Some((_, false, _)) =
+                include(match_expressions, exclude_expressions, &mut ctx, is_dir)
         {
             return (true, false, false);
         }

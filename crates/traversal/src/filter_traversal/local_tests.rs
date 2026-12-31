@@ -364,6 +364,13 @@ async fn old_checkpoints_cannot_skip_a_previously_pruned_subtree() -> io::Result
     for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
         for (version, include, exclude) in [
             (2, "path == other or name == a", None),
+            (2, "modified != 00010101 and type == file", None),
+            (3, "type == file", Some("modified == 19700101")),
+            (
+                6,
+                "(name == a and path == keep) or path == logs",
+                Some("path == drop and type == dir"),
+            ),
             (
                 3,
                 "path == other or name == a",
