@@ -574,7 +574,7 @@ async fn successful_listing_cannot_refresh_a_persistent_metadata_failure_window(
     );
 }
 
-fn waiting_recovery() -> (Recovery, channel::ItemReceiver, ScanFailureSignal) {
+pub(super) fn waiting_recovery() -> (Recovery, channel::ItemReceiver, ScanFailureSignal) {
     use std::num::NonZeroUsize;
     let (items, output) = channel::channel(NonZeroUsize::MIN);
     let (state, _) = watch::channel(TraversalRecoveryState::Running { recoveries: 0 });
@@ -609,7 +609,7 @@ fn waiting_recovery() -> (Recovery, channel::ItemReceiver, ScanFailureSignal) {
     )
 }
 
-fn permanent_item() -> TraversalItem {
+pub(super) fn permanent_item() -> TraversalItem {
     use crate::model::EntryOperationFailure;
     use crate::traversal::ScanFailure;
     TraversalItem::Failure(Box::new(ScanFailure::child(

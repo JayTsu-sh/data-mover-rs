@@ -6,12 +6,10 @@ use tokio::sync::{oneshot, watch};
 use tokio::time::sleep;
 use tokio_util::task::AbortOnDropHandle;
 
-use super::{RecoveryCounters, StorageTraversalSource, TraversalReconnect, TraversalRecoveryState};
+use super::{Ready, RecoveryCounters, TraversalReconnect, TraversalRecoveryState};
 use crate::storage::Storage;
 use crate::traversal::scan::{RecoveryBudget, RecoveryTarget, RetainedOperation};
 use crate::traversal::{RemoteScanFailure, ScanFailureSignal, TraversalRequest};
-
-type Ready = (StorageTraversalSource, ScanFailureSignal);
 
 pub(super) struct Probe {
     pub(super) result: oneshot::Receiver<Option<Ready>>,
@@ -88,12 +86,22 @@ impl ProbeContext {
             else {
                 continue;
             };
-            if let Err(error) = source.validate_metadata(&self.request) {
-                self.budget.refuse(error);
-                return None;
-            }
+            // Never probe an inadmissible connection. The probe itself may update the
+            // role's capability cache, so seal the replay policy before publishing success.
+            let admit = || {
+                source
+                    .validate_metadata(&self.request)
+                    .inspect_err(|error| self.budget.refuse(*error))
+                    .ok()
+            };
+            admit()?;
             if self.verify(&storage, &guard).await {
-                return Some((source, guard));
+                let admission = admit()?;
+                return Some(Ready {
+                    source,
+                    signal: guard,
+                    admission,
+                });
             }
         }
     }

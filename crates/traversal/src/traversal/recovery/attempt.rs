@@ -5,11 +5,11 @@ use std::{task::Poll, time::Duration};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
-use super::{Outcome, Recovery, TraversalRecoveryResume};
+use super::{MetadataAdmission, Outcome, Recovery, TraversalRecoveryResume};
 use crate::model::{FailureClass, StoragePath};
 use crate::traversal::{
     ScanFailureSignal, StorageTraversalSource, TraversalItem, TraversalOutcome, TraversalSession,
-    TraversalSource, TraversalTerminalFailure,
+    TraversalTerminalFailure,
 };
 
 struct AttemptCancellation(CancellationToken);
@@ -54,12 +54,13 @@ impl Recovery {
     pub(super) async fn attempt(
         &mut self,
         source: StorageTraversalSource,
+        admission: MetadataAdmission,
         signal: &ScanFailureSignal,
     ) -> Outcome {
         let mut traversal_completed = Vec::new();
         let request = self.request_for_attempt();
         let cancel = AttemptCancellation(request.cancel.clone());
-        let mut inner = source.traverse(request);
+        let mut inner = source.traverse_admitted(request, admission);
         let mut history = HistoryBoundary::default();
         loop {
             self.start_window(signal);

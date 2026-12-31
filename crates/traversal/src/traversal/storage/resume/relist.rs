@@ -183,7 +183,7 @@ async fn decide_pending(
             let plan = shared.policy.observation_plan;
             observe(
                 shared.namespace.as_ref(),
-                shared.metadata.as_ref(),
+                shared.metadata(),
                 *descriptor,
                 plan,
                 shared.request.latest_metadata_only,

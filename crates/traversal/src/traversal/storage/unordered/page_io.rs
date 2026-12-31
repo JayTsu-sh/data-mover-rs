@@ -107,7 +107,7 @@ async fn run(
                 None => {
                     observe(
                         shared.namespace.as_ref(),
-                        shared.metadata.as_ref(),
+                        shared.metadata(),
                         *descriptor,
                         shared.policy.observation_plan,
                         shared.request.latest_metadata_only,

@@ -19,8 +19,9 @@ use super::{
 };
 use crate::model::{
     BackendIdentity, EntryKind, EntryOperationFailure, FailureClass, MAX_HISTORY_RECORDS,
-    MetadataFamily, MetadataObservations, MetadataRequirements, ObservationMode, ObservationPlan,
-    ObservationSupport, ObservedEntry, Operation, StoragePath, Transience,
+    MetadataCapabilities, MetadataFamily, MetadataObservations, MetadataRequirements,
+    ObservationMode, ObservationPlan, ObservationSupport, ObservedEntry, Operation, StoragePath,
+    Transience,
 };
 use crate::storage::{
     CapabilityUnavailable, DescentHint, Metadata, Namespace, SourceDescriptor, Storage,
@@ -250,6 +251,17 @@ impl TraversalSource for StorageTraversalSource {
             Ok(admission) => admission,
             Err(error) => return refuse(&request, TraversalTerminalFailure::Configuration(error)),
         };
+        self.traverse_admitted(request, admission)
+    }
+}
+
+impl StorageTraversalSource {
+    /// Start the ordinary attempt with the exact admission accepted before publishing recovery.
+    pub(super) fn traverse_admitted(
+        &self,
+        request: TraversalRequest,
+        admission: MetadataAdmission,
+    ) -> TraversalSession {
         let listing_resume_key = self.namespace.listing_resume_key();
         let resume = match Resume::prepare(&request, &self.identity, listing_resume_key, || {
             self.probe.clock()
@@ -337,6 +349,7 @@ struct Deferred {
 
 /// Per-traversal admission policy derived once from the request.
 struct Policy {
+    capabilities: MetadataCapabilities,
     filter: Option<Arc<dyn TraversalFilter>>,
     /// Families that must settle before a filtered child's decision.
     requirements: MetadataRequirements,
@@ -368,10 +381,18 @@ impl Policy {
                     }
                 });
         Self {
+            capabilities,
             filter: request.filter.clone(),
             requirements,
             observation_plan,
             directory_object_metadata: request.directory_object_metadata,
+        }
+    }
+
+    fn bind<'a>(&self, role: &'a dyn Metadata) -> MetadataView<'a> {
+        MetadataView {
+            role,
+            capabilities: self.capabilities,
         }
     }
 
@@ -413,6 +434,14 @@ impl Policy {
     }
 }
 
+/// The role follows the current lease. Planning must keep the admitted capabilities
+/// even if a disconnected role has already invalidated its own cache.
+#[derive(Clone, Copy)]
+struct MetadataView<'a> {
+    role: &'a dyn Metadata,
+    capabilities: MetadataCapabilities,
+}
+
 /// What the driver and the tasks it starts share for one traversal.
 struct Shared {
     namespace: Arc<dyn Namespace>,
@@ -432,6 +461,10 @@ struct Shared {
 }
 
 impl Shared {
+    fn metadata(&self) -> MetadataView<'_> {
+        self.policy.bind(self.metadata.as_ref())
+    }
+
     fn new(
         namespace: Arc<dyn Namespace>,
         metadata: Arc<dyn Metadata>,
@@ -472,7 +505,7 @@ fn immediate_decision(
         MetadataRequirements::NONE
     };
     let metadata = observe::dependency_without_io(
-        shared.metadata.as_ref(),
+        shared.metadata(),
         shared.policy.observation_plan.only(requirements),
         descriptor,
     )?

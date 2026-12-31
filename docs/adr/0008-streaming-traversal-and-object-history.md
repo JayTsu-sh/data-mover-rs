@@ -79,10 +79,13 @@ applies it to every field without an explicit override. Support does not guarant
 particular entry.
 
 Ordinary recovery repeats admission on each fresh connection before probing the failed read.
-A refusal ends the attempt with a configuration error, even while old output is draining.
+The probe may update the role's capability cache. After a successful probe, admission runs
+again before reporting recovery. Replay uses that final snapshot, even when draining the old
+output delays handoff. A refusal at either check ends the attempt with a configuration error.
 It produces no `Resumed` event, successful recovery count or terminal network failure.
 Consumer-completed traversal uses one metadata capability snapshot for admission, observation
-policy and all subsequent reconnects. A disconnected role may invalidate its cached capabilities.
+policy and all subsequent reconnects. Inline decisions and additional reads use the admitted
+capabilities with the current role. A disconnected role may invalidate its cached capabilities.
 Each replacement must match the original effective support for every family and timestamp field,
 including retries during verification and later recovery windows. Inherited and explicit declarations
 of the same support are equivalent. A change in effective support remains a conflict.

@@ -1,13 +1,14 @@
 //! Observe a real directory marker at its raw object key, independently of its logical directory.
 
 use super::{
-    Listed, ObservationError, assemble, confirm_vanished, internal, metadata_without_io, observe_io,
+    Listed, MetadataView, ObservationError, assemble, confirm_vanished, internal,
+    metadata_without_io, observe_io,
 };
 use crate::model::{ObservationPlan, ObservedEntry};
-use crate::storage::{Metadata, Namespace, SourceDescriptor};
+use crate::storage::{Namespace, SourceDescriptor};
 
 fn attach(
-    metadata: &dyn Metadata,
+    metadata: MetadataView<'_>,
     directory: SourceDescriptor,
     marker: ObservedEntry,
     plan: ObservationPlan,
@@ -26,7 +27,7 @@ fn attach(
 }
 
 pub(super) fn listed(
-    metadata: &dyn Metadata,
+    metadata: MetadataView<'_>,
     mut directory: SourceDescriptor,
     marker: SourceDescriptor,
     plan: ObservationPlan,
@@ -47,7 +48,7 @@ pub(super) fn listed(
 
 pub(super) async fn observe(
     namespace: &dyn Namespace,
-    metadata: &dyn Metadata,
+    metadata: MetadataView<'_>,
     directory: SourceDescriptor,
     marker: SourceDescriptor,
     plan: ObservationPlan,

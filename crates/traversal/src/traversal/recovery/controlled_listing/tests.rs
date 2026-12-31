@@ -24,6 +24,8 @@ use crate::traversal::{
 
 struct Fixture {
     capabilities: RwLock<MetadataCapabilities>,
+    on_list: RwLock<Option<MetadataCapabilities>>,
+    observation: RwLock<Option<Result<MetadataObservations, StorageRoleFailure>>>,
     pages: Vec<Result<ListingPage, StorageRoleFailure>>,
     replace_after: Option<usize>,
     replace_child: AtomicBool,
@@ -102,6 +104,9 @@ impl Namespace for Fixture {
 
     fn list(&self, request: ListRequest) -> ListingStream {
         self.listings.fetch_add(1, Ordering::Relaxed);
+        if let Some(next) = self.on_list.write().take() {
+            *self.capabilities.write() = next;
+        }
         if self.stall.load(Ordering::Relaxed) {
             return ListingStream::from_producer(request.path, |_| async {
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -130,6 +135,9 @@ impl Metadata for Fixture {
         descriptor: &SourceDescriptor,
         _: ObservationPlan,
     ) -> Option<Result<MetadataObservations, StorageRoleFailure>> {
+        if self.observation.read().is_some() {
+            return None;
+        }
         if descriptor.path.as_str() == "other" {
             return Some(Err(network_failure()));
         }
@@ -215,7 +223,10 @@ impl Metadata for Fixture {
         _: &StoragePath,
         _: ObservationPlan,
     ) -> Result<MetadataObservations, StorageRoleFailure> {
-        Ok(MetadataObservations::default())
+        self.observation
+            .read()
+            .clone()
+            .unwrap_or_else(|| Ok(MetadataObservations::default()))
     }
 
     async fn apply(
@@ -250,6 +261,8 @@ fn fixture_with_capabilities(
 ) -> (Storage, Arc<Fixture>) {
     let fixture = Arc::new(Fixture {
         capabilities: RwLock::new(capabilities),
+        on_list: RwLock::new(None),
+        observation: RwLock::new(None),
         pages,
         replace_after,
         replace_child: AtomicBool::new(false),

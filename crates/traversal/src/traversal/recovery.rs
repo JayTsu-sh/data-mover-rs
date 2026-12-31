@@ -8,6 +8,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
 use super::channel;
+use super::configuration::MetadataAdmission;
 use super::scan::{RecoveryBudget, ScanFailureSignal};
 use super::{
     Checkpoint, DEFAULT_MAX_BUFFERED_ITEMS, RemoteScanFailure, RemoteScanFailureKind, Resumable,
@@ -181,6 +182,13 @@ pub fn recoverable_traversal(
     Ok((session, status))
 }
 
+/// Keep the approved snapshot with its connection while the previous attempt drains.
+struct Ready {
+    source: StorageTraversalSource,
+    signal: ScanFailureSignal,
+    admission: MetadataAdmission,
+}
+
 struct Window {
     first: RemoteScanFailure,
     budget: RecoveryBudget,
@@ -204,18 +212,34 @@ struct Recovery {
 type Outcome = Result<TraversalOutcome, TraversalTerminalFailure>;
 
 impl Recovery {
-    async fn run(mut self, mut source: StorageTraversalSource, mut signal: ScanFailureSignal) {
+    async fn run(mut self, source: StorageTraversalSource, signal: ScanFailureSignal) {
+        let mut ready = match source.validate_metadata(&self.request) {
+            Ok(admission) => Ready {
+                source,
+                signal,
+                admission,
+            },
+            Err(error) => {
+                return self.producer.finish(if self.request.cancel.is_cancelled() {
+                    Ok(TraversalOutcome::Cancelled)
+                } else {
+                    Err(TraversalTerminalFailure::Configuration(error))
+                });
+            }
+        };
         let outcome = loop {
-            let result = self.attempt(source, &signal).await;
+            let result = self
+                .attempt(ready.source, ready.admission, &ready.signal)
+                .await;
             if self.request.cancel.is_cancelled() {
                 break Ok(TraversalOutcome::Cancelled);
             }
-            if !self.retryable(&result, &signal) {
+            if !self.retryable(&result, &ready.signal) {
                 break result;
             }
             match self.reconnect_source().await {
                 Some(next) => {
-                    (source, signal) = next;
+                    ready = next;
                     if !self.begin_reconnected_attempt().await {
                         break Ok(TraversalOutcome::Cancelled);
                     }
@@ -333,7 +357,7 @@ impl Recovery {
         )))
     }
 
-    async fn reconnect_source(&mut self) -> Option<(StorageTraversalSource, ScanFailureSignal)> {
+    async fn reconnect_source(&mut self) -> Option<Ready> {
         let result = {
             let window = self.window.as_mut()?;
             tokio::select! {

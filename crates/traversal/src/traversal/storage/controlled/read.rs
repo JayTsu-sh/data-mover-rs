@@ -63,7 +63,7 @@ pub(in crate::traversal::storage) async fn observation(
                 if descriptor.kind == EntryKind::Symlink {
                     return observe_entry(
                         source.namespace.as_ref(),
-                        source.metadata.as_ref(),
+                        shared.policy.bind(source.metadata.as_ref()),
                         descriptor,
                         plan,
                         Some(shared.policy.requirements),
@@ -73,7 +73,7 @@ pub(in crate::traversal::storage) async fn observation(
                 }
                 observe(
                     source.namespace.as_ref(),
-                    source.metadata.as_ref(),
+                    shared.policy.bind(source.metadata.as_ref()),
                     descriptor,
                     plan,
                     shared.request.latest_metadata_only,
@@ -129,8 +129,12 @@ pub(in crate::traversal::storage) async fn dependencies(
         &facts.consumer.stopped,
         |error| error,
         |source| async move {
-            let data =
-                dependency_without_io(source.metadata.as_ref(), plan, descriptor).transpose()?;
+            let data = dependency_without_io(
+                shared.policy.bind(source.metadata.as_ref()),
+                plan,
+                descriptor,
+            )
+            .transpose()?;
             if let Some(values) = &data {
                 facts.record(metadata_failures(
                     &descriptor.path,

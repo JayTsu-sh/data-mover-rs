@@ -356,7 +356,7 @@ pub(super) fn prepare_child(
             let listed = if recover {
                 Listed::Unobserved(Box::new(descriptor))
             } else {
-                observe_listed(shared.metadata.as_ref(), descriptor, plan)
+                observe_listed(shared.metadata(), descriptor, plan)
             };
             page.keep(kind, listed, None);
         } else {
@@ -380,7 +380,7 @@ pub(super) fn prepare_child(
             descent,
         );
     }
-    let listed = observe_listed(shared.metadata.as_ref(), descriptor, plan);
+    let listed = observe_listed(shared.metadata(), descriptor, plan);
     let Listed::Observed(Ok(entry)) = &listed else {
         return page.defer(shared, work, kind, listed, descent);
     };
