@@ -121,11 +121,13 @@ pub struct TraversalCandidate<'a> {
     pub name: &'a str,
     pub kind: EntryKind,
     pub size: Option<u64>,
-    /// Present only when the enumerating operation or a metadata observation already
-    /// supplied it. Even a completed timestamp observation can have no modification time.
+    /// Declare `Modified` in [`TraversalFilter::required_timestamp_fields`] when reading
+    /// this value. Even a completed timestamp observation can have no modification time.
     pub modified: Option<StorageTimestamp>,
-    /// Completed observations available to this decision. Declare every family read here in
-    /// [`TraversalFilter::required_metadata`]; undeclared families may not yet be observed.
+    /// Completed observations available to this decision. Declare each timestamp read here
+    /// in [`TraversalFilter::required_timestamp_fields`], which implies the `Timestamps` family.
+    /// Declare other families in [`TraversalFilter::required_metadata`]. Undeclared families
+    /// may not yet be observed.
     pub metadata: &'a MetadataObservations,
 }
 
