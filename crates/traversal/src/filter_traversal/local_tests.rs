@@ -362,9 +362,23 @@ async fn old_checkpoints_cannot_skip_a_previously_pruned_subtree() -> io::Result
     std::fs::create_dir(root.path().join("keep"))?;
     std::fs::write(root.path().join("keep/a"), b"payload")?;
     for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
-        for (version, exclude) in [(2, None), (3, Some("modified > 7d and type == dir"))] {
+        for (version, include, exclude) in [
+            (2, "path == other or name == a", None),
+            (
+                3,
+                "path == other or name == a",
+                Some("modified > 7d and type == dir"),
+            ),
+            (4, "path == other or name == a", None),
+            (
+                4,
+                "dir_date <= 20240301 and name == a",
+                Some("path == keep and type == dir"),
+            ),
+            (2, "dir_date <= 20240301 and name == a", None),
+        ] {
             let make = || {
-                DslTraversalFilter::parse(Some("path == other or name == a"), exclude)
+                DslTraversalFilter::parse(Some(include), exclude)
                     .assert_value("filter")
                     .with_time_anchor(1_800_000_010)
             };

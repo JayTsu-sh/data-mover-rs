@@ -1,35 +1,53 @@
 use super::{CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterMode};
 
+impl FilterASTNode {
+    // Only consulted on a directory that would otherwise short-circuit.
+    pub(super) fn has_directory_date(&self) -> bool {
+        match self {
+            Self::And(left, right) | Self::Or(left, right) => {
+                left.has_directory_date() || right.has_directory_date()
+            }
+            Self::Condition(condition) => matches!(condition, FilterCondition::DirDate { .. }),
+        }
+    }
+}
+
 impl FilterExpression {
-    /// Only these expression shapes could have lost descendants under the old pruning rules.
-    pub(crate) fn uses_revised_pruning(include: Option<&Self>, exclude: Option<&Self>) -> bool {
-        fn visit(node: &FilterASTNode, mode: FilterMode, combined: bool) -> bool {
+    /// A skipped subtree can already be behind a saved cursor. Select by expression
+    /// shape, even for branches that happened to short-circuit on the last scan.
+    pub(crate) fn selection_version(include: Option<&Self>, exclude: Option<&Self>) -> u8 {
+        fn visit(node: &FilterASTNode, mode: FilterMode, path_version: u8) -> u8 {
             match node {
-                FilterASTNode::And(left, right) | FilterASTNode::Or(left, right) => {
-                    let combined = combined
-                        || matches!(
-                            (mode, node),
-                            (FilterMode::Include, FilterASTNode::Or(..))
-                                | (FilterMode::Exclude, FilterASTNode::And(..))
-                        );
-                    visit(left, mode, combined) || visit(right, mode, combined)
+                // Either operand can now provide the OR's subtree decision.
+                FilterASTNode::Or(left, right) => visit(left, mode, 5).max(visit(right, mode, 5)),
+                FilterASTNode::And(left, right) => {
+                    let version = if mode == FilterMode::Exclude {
+                        path_version.max(4)
+                    } else {
+                        path_version
+                    };
+                    visit(left, mode, version).max(visit(right, mode, version))
                 }
+                FilterASTNode::Condition(FilterCondition::DirDate { .. }) => 5,
                 FilterASTNode::Condition(FilterCondition::Path {
-                    operator,
+                    operator: CompareOp::Ne,
                     pattern_after_wildcard,
                     ..
-                }) => {
-                    combined
-                        || (mode == FilterMode::Exclude
-                            && *operator == CompareOp::Ne
-                            && !pattern_after_wildcard.is_empty())
+                }) if mode == FilterMode::Exclude && !pattern_after_wildcard.is_empty() => {
+                    path_version.max(4)
                 }
-                FilterASTNode::Condition(FilterCondition::DirDate { .. }) => combined,
-                FilterASTNode::Condition(_) => false,
+                FilterASTNode::Condition(FilterCondition::Path { .. }) => path_version,
+                FilterASTNode::Condition(FilterCondition::Modified { .. })
+                    if mode == FilterMode::Exclude =>
+                {
+                    3
+                }
+                FilterASTNode::Condition(_) => 2,
             }
         }
-        include.is_some_and(|expr| visit(&expr.root, FilterMode::Include, false))
-            || exclude.is_some_and(|expr| visit(&expr.root, FilterMode::Exclude, false))
+        let included = include.map_or(2, |e| visit(&e.root, FilterMode::Include, 2));
+        let excluded = exclude.map_or(2, |e| visit(&e.root, FilterMode::Exclude, 2));
+        included.max(excluded)
     }
 }
 
@@ -47,6 +65,9 @@ pub(super) fn allows_unfiltered_descendants(node: &FilterASTNode) -> bool {
         FilterASTNode::Condition(_) => false,
     }
 }
+
+#[cfg(test)]
+mod selection_matrix;
 
 #[cfg(test)]
 mod tests {
@@ -207,5 +228,52 @@ mod tests {
             decision("path == k", Some("path == k"), "k", "dir", None),
             (true, false, false)
         );
+    }
+
+    #[test]
+    fn directory_calendar_rejects_impossible_days_but_accepts_leap_days() {
+        for value in [
+            "20240231",
+            "230229",
+            "19000229",
+            "2024-04-31",
+            "2024-03-01T24:00:00",
+        ] {
+            assert!(
+                parse_filter_expression(&format!("dir_date == '{value}'")).is_err(),
+                "{value}"
+            );
+        }
+        for (parent, skip) in [
+            ("20240231", false),
+            ("bad_230229", false),
+            ("19000229", false),
+            ("2024-04-31", false),
+            ("20000229", true),
+            ("240229", true),
+            ("20240231_2024-02-29", true),
+            ("2024-04-31_20240229", true),
+        ] {
+            let path = format!("{parent}/plain");
+            assert_eq!(
+                decision("dir_date < 19000101", None, &path, "file", None).0,
+                skip,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn directory_equality_uses_utc_days_before_the_epoch() {
+        for (op, same, later) in [("==", false, true), ("!=", true, false)] {
+            let rule = format!("dir_date {op} '1969-12-31T12:00:00' or type == dir");
+            for (path, skip) in [("19691231/plain", same), ("19700101/plain", later)] {
+                assert_eq!(
+                    decision(&rule, None, path, "file", None).0,
+                    skip,
+                    "{rule} {path}"
+                );
+            }
+        }
     }
 }

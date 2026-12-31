@@ -565,3 +565,59 @@ async fn missing_mtime_keeps_the_directory_and_checks_each_descendant()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn filter_rechecks_ancestor_date_after_parent_observation_failure() {
+    use crate::traversal::TraversalOrder;
+
+    struct DatedTree;
+    #[async_trait]
+    impl Namespace for DatedTree {
+        fn list(&self, request: ListRequest) -> ListingStream {
+            let rows = match request.path.as_str() {
+                "" => vec![
+                    descriptor("20240501", EntryKind::Directory),
+                    descriptor("allowed", EntryKind::File),
+                ],
+                "20240501" => vec![descriptor("20240501/plain", EntryKind::File)],
+                _ => Vec::new(),
+            };
+            entries(&request.path, rows)
+        }
+    }
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        let source = StorageTraversalSource::with_roles(
+            Arc::new(DatedTree),
+            Arc::new(FailingAt {
+                path: "20240501",
+                inner: CountingMetadata::new(),
+            }),
+        );
+        let filter = crate::DslTraversalFilter::parse(
+            Some("dir_date <= 20240301 and modified < '2024-01-01'"),
+            None,
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        let scan = request(tokio_util::sync::CancellationToken::new())
+            .order(order)
+            .filter(Arc::new(filter));
+        let (items, outcome) = super::events::drain(source.traverse(scan)).await;
+        let emitted = items
+            .iter()
+            .filter_map(|item| match item {
+                TraversalItem::Entry(entry) => Some(entry.path().as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(emitted, ["allowed"], "{order:?}");
+        let TraversalOutcome::Completed(completion) = outcome else {
+            panic!("{outcome:?}")
+        };
+        let totals = completion.totals;
+        assert!(totals.is_balanced());
+        assert_eq!(
+            (totals.listed, totals.failed_children, totals.filtered),
+            (3, 1, 1)
+        );
+    }
+}

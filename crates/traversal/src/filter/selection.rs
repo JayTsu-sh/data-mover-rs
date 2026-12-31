@@ -32,6 +32,18 @@ pub(super) fn decide(
 ) -> (bool, bool, bool) {
     let is_dir = input.file_type == Some("dir");
     if let Some(decision) = exclude(exclude_expressions, &input, now_epoch, is_dir) {
+        // A hidden directory can still be pruned by a date constraint. Only the
+        // full include can prove that no other branch admits descendants.
+        if decision.1
+            && let Some(expr) = match_expressions
+            && expr.root.has_directory_date()
+            && matches!(
+                evaluate_filter(expr, &input, now_epoch),
+                super::MatchResult::MisMatch(super::MisMatchAddon::FullPathNotMatch)
+            )
+        {
+            return (true, false, false);
+        }
         return decision;
     }
     if let Some(decision) = include(

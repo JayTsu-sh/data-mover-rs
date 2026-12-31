@@ -50,21 +50,15 @@ pub struct DslTraversalFilter {
 /// 实时模式继续在每次决策时读取时钟。
 ///
 /// v2 binds subtree admission, v3 binds missing mtime in exclusions and v4 binds
-/// expressions affected by directory pruning. The checkpoint encoding is unchanged.
+/// mixed exclusions. v5 binds ancestor dates and revised subtree decisions.
+/// The checkpoint encoding is unchanged.
 fn selection_key(
     match_expressions: Option<&FilterExpression>,
     exclude_expressions: Option<&FilterExpression>,
 ) -> [u8; 32] {
-    // An already confirmed prefix can be missing entire subtrees, even with a v3 key.
-    let version = if FilterExpression::uses_revised_pruning(match_expressions, exclude_expressions)
-    {
-        "data-mover DSL traversal filter v4"
-    } else if exclude_expressions.is_some_and(|expr| expr.referenced_fields().modified) {
-        "data-mover DSL traversal filter v3"
-    } else {
-        "data-mover DSL traversal filter v2"
-    };
-    let mut hasher = blake3::Hasher::new_derive_key(version);
+    let version = FilterExpression::selection_version(match_expressions, exclude_expressions);
+    let mut hasher =
+        blake3::Hasher::new_derive_key(&format!("data-mover DSL traversal filter v{version}"));
     hasher.update(format!("{match_expressions:?}").as_bytes());
     hasher.update(&[0]);
     hasher.update(format!("{exclude_expressions:?}").as_bytes());
@@ -421,13 +415,18 @@ mod tests {
             (Some("name == a or type == file"), Some("path == tmp"), 2),
             (Some("path == k and name == a"), None, 2),
             (None, Some("modified > 7d and name == '*.tmp'"), 3),
+            (Some("name == k"), Some("modified > 7d"), 3),
             (Some("path == k"), Some("modified > 7d"), 3),
-            (Some("path == other or name == a"), None, 4),
-            (Some("name == a or dir_date <= 20240301"), None, 4),
+            (Some("name == a and path == k"), None, 2),
+            (Some("path == other or name == a"), None, 5),
+            (Some("name == a or dir_date <= 20240301"), None, 5),
+            (Some("dir_date <= 20240301"), None, 5),
+            (None, Some("dir_date == 20240301"), 5),
+            (None, Some("name == k or path == k"), 5),
             (None, Some("path != 'keep/**/c'"), 4),
             (None, Some("type == dir and path == keep"), 4),
-            (Some("name == a or path == other"), Some("modified > 7d"), 4),
-            (None, Some("modified > 7d or (name == k and path == k)"), 4),
+            (Some("name == a or path == other"), Some("modified > 7d"), 5),
+            (None, Some("modified > 7d or (name == k and path == k)"), 5),
         ] {
             let f = filter(include, exclude);
             assert_eq!(

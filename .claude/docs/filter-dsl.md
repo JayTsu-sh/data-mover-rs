@@ -50,6 +50,7 @@
 祖先匹配允许每个 `**` 匹配零段，例如 `path == "k/**/a"` 命中 `k/a` 后，
 `k/a/allowed` 仍继承路径命中；存在 exclude 时也不会因逐项评估而误排除它。
 存在 exclude 或白名单含 name / modified / dir_date 等条件时，被保留目录的子项仍逐项评估。
+
 ### 目录剪枝与排除
 
 命中黑名单可以隐藏当前目录。要停止下钻，还需排除所有后代。正向路径命中能向后代传递，
@@ -57,10 +58,21 @@
 对于 `path != "keep/**/c"`，`drop` 与固定前缀不同，可以剪枝。
 `keep/b` 只是当前层未匹配后缀，必须继续访问 `keep/b/c`。
 
-白名单 OR 只有在两支都排除整棵子树时才能停止下钻。某支仅在本层不匹配或缺值时，仍需检查子项。
-当 OR 包含 `dir_date` 时，日期分支从相对路径检查祖先日期，防止其他分支保留目录后，
-普通文件因自身无日期被错误放行。例：`dir_date <= 20240301 or name == pick` 在
-`20240501` 下仍保留 `pick`，跳过 `plain`。续扫使用同一规则。
+黑名单 OR 中，若左支仅隐藏目录，仍需检查右支能否排除整棵子树。任一支能证明
+整树排除就停止下钻。白名单 OR 必须两支都排除整树才能剪枝。固定前缀不相交可作为
+排除整树的依据，`**` 后的后缀在当前层未命中时仍须保留后代命中的机会。
+S3 为判断前缀类型可能先探测一层，剪枝后不会继续列举更深层的前缀。
+
+每个白名单 `dir_date` 条件独立检查相对路径上的祖先日期。父目录被黑名单隐藏、
+被其他分支保留或因观察失败没有执行过滤，均不会使子项绕过该条件。续扫使用同一规则。
+`dir_date <= 20240301 or name == pick` 在 `20240501` 下保留 `pick`，跳过 `plain`。
+若日期条件在最外层 AND，`pick` 也应被排除。
+
+目录名只提取有效公历日期。例子中 `20240231` 是无日期目录，`20240229` 有效。
+无效日期不会遮蔽同一名称中的其他有效日期。目录日期的等于和不等于按 UTC 自然日比较，
+包括 1970 年之前的时间。表达式中的绝对日期值（`dir_date` 和 `modified` 共用的解析器）
+遇到非法日期、越界时分秒或非 8 位的紧凑长日期会返回 `InvalidFilterExpression`。
+`dir_date` 另支持 6 位 YYMMDD，年份按 2000 + YY 解释。
 
 下表按 `(should_skip, continue_scan, check_children)` 描述目录决策。示例均假定目录缺少 mtime。
 
@@ -72,15 +84,19 @@
 | 无 | `(modified > 7d and type == dir) or (path == keep and type == dir)` | `keep` | `(true,true,true)` |
 | `path == other or name == a` | `modified > 7d and type == dir` | `keep` | `(true,true,true)` |
 | `path == keep` | 无 | `keep` | `(false,true,false)` |
+| `(path == other or name == pick) and dir_date <= 20240301` | 无 | `20240501` | `(true,false,false)` |
+| `dir_date <= 20240301` | `path == 20240501 and type == dir` | `20240501` | `(true,false,false)` |
+| 无 | `(path == 'keep/*' and type == dir) or path == 'keep/old'` | `keep/old` | `(true,false,false)` |
+| `path == keep or path == 'logs/**/archive'` | 无 | `drop` | `(true,false,false)` |
 
 ### 续扫兼容性
 
 有序表达式和语义版本共同决定 DSL 续扫指纹。按下列优先级选择版本，包括嵌套和可能短路的分支。
 
-1. **v4** 覆盖白名单 OR 下的 `path` 或 `dir_date`、黑名单 AND 下的 `path` 或 `dir_date`，
-   以及黑名单中 `**` 后带后缀的否定路径。这些规则的 v2 或 v3 进度可能已越过错误剪掉的子树。
-2. **v3** 用于其余引用 `modified` 的黑名单。v2 在时间缺失时可能误排除文件或剪掉目录。
-3. **v2** 适用于其余规则。v2 解决了更早版本可能保存错误 `filter_children = false` 的问题。
+1. **v5** 覆盖所有 `dir_date` 和任意 OR 子树中的 `path`。此前的检查点可能遗漏日期目录下的文件，或沿用错误的剪枝和计数。
+2. **v4** 覆盖其余黑名单 AND 下的 `path`，以及黑名单中 `**` 后有后缀的否定路径。
+3. **v3** 用于其余引用 `modified` 的黑名单。v2 在时间缺失时可能误排除文件或剪掉目录。
+4. **v2** 适用于其余规则。
 
 版本按表达式结构保守选取，与本轮是否实际缺时间、是否发生剪枝无关。
 指纹变化时返回 `ResumeRefusal::Mismatch`，调用方需从头扫描。升级和回退均不能复用不匹配的进度。
