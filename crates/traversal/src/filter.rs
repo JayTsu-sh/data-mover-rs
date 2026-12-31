@@ -1493,6 +1493,7 @@ impl FilterCondition {
                 &PathPatternMatch {
                     pattern,
                     raw_value,
+                    negative: *operator == CompareOp::Ne,
                     pattern_parts,
                     fixed_depth: if *has_double_wildcard {
                         pattern_depth - pattern_after_wildcard.len() - 1
@@ -1570,6 +1571,7 @@ struct PathPatternMatch<'a> {
     pattern: &'a Pattern,
     raw_value: &'a str,
     pattern_parts: &'a [PathSegment],
+    negative: bool,
     fixed_depth: usize,
     has_double_wildcard: bool,
 }
@@ -1582,45 +1584,98 @@ fn first_matching_prefix(
     parts: &[PathSegment],
     recursive: bool,
 ) -> Option<usize> {
+    // A zero-component pattern denotes the root, including when the
+    // candidate has no named parent. Other patterns need a named boundary.
+    if parts.is_empty() {
+        return Some(0);
+    }
+    if path.is_empty() {
+        return None;
+    }
     let mut ends = path
         .match_indices('/')
         .map(|(end, _)| end)
         .chain([path.len()]);
     let matches = |&end: &usize| {
-        !path[..end].ends_with('/') && pattern.matches_with(&path[..end], GLOB_MATCH_OPTIONS)
+        end != 0
+            && !path[..end].ends_with('/')
+            && pattern.matches_with(&path[..end], GLOB_MATCH_OPTIONS)
     };
     if !recursive {
-        return ends.nth(parts.len().saturating_sub(1)).filter(matches);
+        return ends.nth(parts.len() - 1).filter(matches);
     }
     let min = parts.iter().filter(|part| part.0.as_str() != "**").count();
     ends.skip(min.saturating_sub(1)).find(matches)
+}
+
+// Both direct checks and date recovery advance the same fixed prefix.
+// Calls end at named directories, so a mismatch across empty segments
+// becomes evidence only when a following fixed component has a name.
+#[derive(Default)]
+struct FixedPrefix {
+    offset: usize,
+    depth: usize,
+    disjoint: bool,
+    empty_segment: bool,
+}
+
+impl FixedPrefix {
+    fn disjoint_through(&mut self, path: &str, parts: &[PathSegment]) -> bool {
+        if self.disjoint || self.offset >= path.len() || self.depth >= parts.len() {
+            return self.disjoint;
+        }
+        let mut differs = false;
+        for (PathSegment(part), name) in parts[self.depth..]
+            .iter()
+            .zip(path[self.offset..].split('/'))
+        {
+            if part.as_str() == "**" {
+                // The remaining path contains a name. Only mismatches BEFORE
+                // the globstar count, never the unexamined suffix.
+                self.disjoint = differs;
+                self.depth = parts.len();
+                break;
+            }
+            self.depth += 1;
+            self.offset += name.len() + 1;
+            self.empty_segment |= name.is_empty();
+            differs |= !part.matches_with(name, GLOB_MATCH_OPTIONS);
+            if differs && !name.is_empty() {
+                self.disjoint = true;
+                break;
+            }
+        }
+        self.disjoint
+    }
 }
 
 fn match_directory_prefix(file_path: &str, path_pattern: &PathPatternMatch<'_>) -> MatchResult {
     let (fixed, recursive) = path_pattern
         .pattern_parts
         .split_at(path_pattern.fixed_depth);
-    let depth = file_path.split_terminator('/').count();
-    if recursive.is_empty() && depth >= fixed.len() {
+    // Once a fixed-length pattern misses a named boundary, it cannot
+    // match deeper. Only an unnamed boundary needs the full negative proof.
+    let mut names = file_path.split_terminator('/');
+    if recursive.is_empty()
+        && let Some(last) = names.nth(fixed.len().saturating_sub(1))
+        && (!path_pattern.negative || fixed.len() == 1 || !last.is_empty())
+    {
         return MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch);
     }
-    let mut empty_segment = false;
-    for (PathSegment(part), name) in fixed.iter().zip(file_path.split_terminator('/')) {
-        if !part.matches_with(name, GLOB_MATCH_OPTIONS) {
-            return MatchResult::MisMatch(MisMatchAddon::DisjointPrefix);
-        }
-        empty_segment |= name.is_empty();
+    let mut prefix = FixedPrefix::default();
+    if prefix.disjoint_through(file_path, path_pattern.pattern_parts) {
+        return MatchResult::MisMatch(MisMatchAddon::DisjointPrefix);
     }
     // A raw prefix crossing an empty name proves reachability only. It does
     // not turn the directory itself into a partial exclusion.
-    if empty_segment
-        || (depth > fixed.len()
-            && recursive.get(1).is_some_and(|PathSegment(suffix)| {
-                !suffix.matches_with(
+    if prefix.empty_segment
+        || recursive.get(1).is_some_and(|PathSegment(suffix)| {
+            names.nth(fixed.len()).is_some()
+                && !suffix.matches_with(
                     file_path.rsplit('/').next().unwrap_or(file_path),
                     GLOB_MATCH_OPTIONS,
                 )
-            }))
+        })
     {
         return MatchResult::MisMatch(MisMatchAddon::PossibleDescendant);
     }
@@ -1650,28 +1705,27 @@ fn match_path_with_pattern(
         return MatchResult::Match(MatchAddon::Path);
     }
 
-    if ancestor_match.unwrap_or_else(|| {
-        // The root contains every entry. An unqualified path inherits through
-        // the first named directory. A date proof still needs a literal ancestor.
-        if path_pattern.pattern_parts.is_empty() {
-            return true;
-        }
-        file_path.rsplit_once('/').is_some_and(|(parent, _)| {
-            let parent = if path_pattern.pattern_parts.len() == 1 {
-                parent.trim_start_matches('/')
-            } else {
-                parent
-            };
-            !parent.is_empty()
-                && first_matching_prefix(
-                    parent,
-                    pattern,
-                    path_pattern.pattern_parts,
-                    path_pattern.has_double_wildcard,
-                )
-                .is_some()
+    // Date proofs require a literal ancestor. Ordinary single-component
+    // inheritance starts at the first named segment, so a cached lookup
+    // on a different slice must never decide the ordinary match.
+    let parent = file_path.rsplit_once('/').map_or("", |(parent, _)| parent);
+    let inherited = if path_pattern.pattern_parts.len() == 1 {
+        parent.trim_start_matches('/')
+    } else {
+        parent
+    };
+    if ancestor_match
+        .filter(|_| inherited.len() == parent.len())
+        .unwrap_or_else(|| {
+            first_matching_prefix(
+                inherited,
+                pattern,
+                path_pattern.pattern_parts,
+                path_pattern.has_double_wildcard,
+            )
+            .is_some()
         })
-    }) {
+    {
         return MatchResult::Match(MatchAddon::Path);
     }
 

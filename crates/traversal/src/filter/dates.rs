@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use super::{
     CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterInput, FilterMode,
-    GLOB_MATCH_OPTIONS, MatchAddon, MatchResult, MisMatchAddon, PathSegment,
-    extract_date_from_dir_name, first_matching_prefix,
+    FixedPrefix, MatchAddon, MatchResult, MisMatchAddon, extract_date_from_dir_name,
+    first_matching_prefix,
 };
 
 pub(super) struct Evaluation<'a> {
@@ -193,41 +193,6 @@ impl FilterASTNode {
                 .is_some_and(|start| start <= end),
             Self::Condition(_) => false,
         }
-    }
-}
-
-/// Paths are inspected in increasing depth. Remember the next unchecked
-/// component so later dates only pay for the intervening names.
-#[derive(Default)]
-struct FixedPrefix {
-    offset: usize,
-    depth: usize,
-    disjoint: bool,
-}
-
-impl FixedPrefix {
-    fn disjoint_through(&mut self, path: &str, parts: &[PathSegment]) -> bool {
-        if self.disjoint || self.offset >= path.len() || self.depth >= parts.len() {
-            return self.disjoint;
-        }
-        for name in path[self.offset..].split('/') {
-            let Some(PathSegment(part)) = parts.get(self.depth) else {
-                break;
-            };
-            if part.as_str() == "**" {
-                self.depth = parts.len();
-                break;
-            }
-            self.depth += 1;
-            self.offset += name.len() + 1;
-            // An empty segment occupies a position in the key, but is not
-            // a named ancestor that can prove an inherited negative match.
-            self.disjoint = !name.is_empty() && !part.matches_with(name, GLOB_MATCH_OPTIONS);
-            if self.disjoint {
-                break;
-            }
-        }
-        self.disjoint
     }
 }
 

@@ -156,3 +156,84 @@ fn hidden_directory_only_needs_includes_with_a_subtree_proof() {
         assert_eq!(expr.can_prune, can_prune, "{text}");
     }
 }
+
+#[test]
+fn exclusion_lookups_cannot_change_inherited_includes() {
+    for (pat, key) in [
+        ("/", "20240501/sub"),
+        ("keep", "//keep/20240501/sub"),
+        ("*/20240501", "a/20240501/sub"),
+        ("**/keep", "a/keep/20240501/sub"),
+    ] {
+        let path = format!("path == '{pat}'");
+        let include = parse_filter_expression(&path).assert_value("include");
+        for rule in [
+            format!("{path} and dir_date == 20240101"),
+            format!("dir_date == 20240101 and {path}"),
+        ] {
+            let exclude = parse_filter_expression(&rule).assert_value("exclude");
+            let input = FilterInput {
+                file_path: Some(key),
+                file_name: Some("sub"),
+                file_type: Some("dir"),
+                ..Default::default()
+            };
+            let guarded = parse_filter_expression(&format!("({rule}) and name == never"))
+                .assert_value("guarded");
+            assert_eq!(
+                should_skip(Some(&include), Some(&guarded), input, None),
+                (false, true, true),
+                "{rule} {key}"
+            );
+            assert_eq!(
+                should_skip(None, Some(&exclude), input, None),
+                (true, true, true),
+                "{rule} {key}"
+            );
+        }
+    }
+}
+
+#[test]
+fn named_prefix_proofs_agree_with_or_without_parent_observation() {
+    for (pattern, parent, prune) in [
+        ("a/x/*", "a//20240101", true),
+        ("a/x/20240101", "a//20240101", true),
+        ("a/x/b", "a//b/20240101", true),
+        ("a/x/*/*", "a///b/20240101", true),
+        ("a/x/b/**/c", "a//b/20240101", true),
+        ("keep/**/c", "//20240101", true),
+        ("a/x/**/c", "a//b/20240101", true),
+        ("a/x/*/c", "a//20240101", true),
+        ("a/*/b", "a//b/20240101", false),
+        ("a//b", "a//b/20240101", false),
+        ("a/*/**/c", "a//20240101", false),
+        ("*/a", "a//b/20240101", false),
+        ("*/a", "//20240101", false),
+        ("a/**/b", "a/20240101", false),
+    ] {
+        let path = format!("path != '{pattern}'");
+        for rule in [
+            format!("{path} and dir_date == 20240101"),
+            format!("dir_date == 20240101 and {path}"),
+        ] {
+            let exclude = parse_filter_expression(&rule).assert_value("exclude");
+            let decide = |key: &str| {
+                should_skip(
+                    None,
+                    Some(&exclude),
+                    FilterInput {
+                        file_path: Some(key),
+                        file_type: Some("dir"),
+                        file_name: key.rsplit('/').next(),
+                        ..Default::default()
+                    },
+                    None,
+                )
+            };
+            let child = format!("{parent}/20240501");
+            assert_eq!(decide(&child), (prune, !prune, !prune), "{rule} {child}");
+            assert_eq!(decide(parent).1, !prune, "{rule} {parent}");
+        }
+    }
+}

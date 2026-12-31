@@ -1,5 +1,6 @@
 use super::{
     CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterMode, ModifiedValue,
+    PathSegment,
 };
 
 impl CompareOp {
@@ -12,6 +13,48 @@ impl CompareOp {
     }
 }
 
+// The root and an unrestricted recursive glob admit every key. A final
+// single star also admits every basename after recursive components.
+fn covers_every_path(parts: &[PathSegment]) -> bool {
+    match parts.split_last() {
+        None => true,
+        Some((PathSegment(last), parents)) => {
+            (last.as_str() == "**" || (!parents.is_empty() && last.as_str() == "*"))
+                && parents.iter().all(|part| part.0.as_str() == "**")
+        }
+    }
+}
+
+// At a directory, exclusion AND needs two matches but only one local
+// condition to hide. OR needs just one subtree proof to stop descending.
+#[derive(Clone, Copy)]
+enum DirectoryExclusion {
+    Never,
+    SubtreeOnly,
+    MayHide,
+    AlwaysPrunes,
+}
+
+impl DirectoryExclusion {
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Never, _) | (_, Self::Never) => Self::Never,
+            (Self::MayHide, _) | (_, Self::MayHide) => Self::MayHide,
+            (Self::AlwaysPrunes, Self::AlwaysPrunes) => Self::AlwaysPrunes,
+            _ => Self::SubtreeOnly,
+        }
+    }
+
+    fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::AlwaysPrunes, _) | (_, Self::AlwaysPrunes) => Self::AlwaysPrunes,
+            (Self::MayHide, _) | (_, Self::MayHide) => Self::MayHide,
+            (Self::Never, Self::Never) => Self::Never,
+            _ => Self::SubtreeOnly,
+        }
+    }
+}
+
 impl FilterASTNode {
     // An include OR must rule out both branches. An AND can be ruled out by either.
     // Cache this at parse time so hiding a directory never walks a name-only tree.
@@ -19,23 +62,105 @@ impl FilterASTNode {
         match self {
             Self::And(a, b) => a.can_prune() || b.can_prune(),
             Self::Or(a, b) => a.can_prune() && b.can_prune(),
-            Self::Condition(c) => matches!(
-                c,
-                FilterCondition::Path { .. } | FilterCondition::DirDate { .. }
-            ),
+            Self::Condition(FilterCondition::Path {
+                operator,
+                pattern_parts,
+                ..
+            }) => *operator == CompareOp::Ne || !covers_every_path(pattern_parts),
+            Self::Condition(c) => matches!(c, FilterCondition::DirDate { .. }),
         }
     }
 
-    // The directory type is known. Every other leaf may depend on the actual
-    // path or metadata, and a partial path match can also hide a directory.
-    fn may_hide_directory(&self) -> bool {
+    // A positive single-component path can be partial only on an unnamed
+    // root. There, only a negated matching path can reject the whole tree.
+    fn can_prune_root(&self) -> bool {
         match self {
-            Self::And(a, b) => a.may_hide_directory() && b.may_hide_directory(),
-            Self::Or(a, b) => a.may_hide_directory() || b.may_hide_directory(),
+            Self::And(a, b) => a.can_prune_root() || b.can_prune_root(),
+            Self::Or(a, b) => a.can_prune_root() && b.can_prune_root(),
+            Self::Condition(FilterCondition::Path {
+                operator: CompareOp::Ne,
+                pattern,
+                ..
+            }) => pattern.matches_with("", super::GLOB_MATCH_OPTIONS),
+            Self::Condition(_) => false,
+        }
+    }
+
+    fn directory_exclusion(&self, check_root: bool) -> DirectoryExclusion {
+        match self {
+            Self::And(a, b) => a
+                .directory_exclusion(check_root)
+                .and(b.directory_exclusion(check_root)),
+            Self::Or(a, b) => a
+                .directory_exclusion(check_root)
+                .or(b.directory_exclusion(check_root)),
             Self::Condition(FilterCondition::Type { operator, value }) => {
-                operator.matches_type("dir", value)
+                if operator.matches_type("dir", value) {
+                    DirectoryExclusion::MayHide
+                } else {
+                    DirectoryExclusion::Never
+                }
             }
-            Self::Condition(_) => true,
+            Self::Condition(FilterCondition::Path {
+                operator,
+                pattern_parts,
+                pattern,
+                ..
+            }) => {
+                if covers_every_path(pattern_parts) {
+                    return if *operator == CompareOp::Eq {
+                        DirectoryExclusion::AlwaysPrunes
+                    } else {
+                        DirectoryExclusion::Never
+                    };
+                }
+                if pattern_parts.len() == 1
+                    && (*operator == CompareOp::Ne
+                        || !check_root
+                        || pattern.matches_with("", super::GLOB_MATCH_OPTIONS))
+                {
+                    DirectoryExclusion::SubtreeOnly
+                } else {
+                    DirectoryExclusion::MayHide
+                }
+            }
+            Self::Condition(_) => DirectoryExclusion::MayHide,
+        }
+    }
+
+    // Only exclusions reconstruct a skipped dated ancestor. A fixed negative
+    // pattern can also change the ordinary decision at an unnamed boundary.
+    fn changed_prefix_proof(&self, dated: bool) -> bool {
+        match self {
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.changed_prefix_proof(dated) || b.changed_prefix_proof(dated)
+            }
+            Self::Condition(FilterCondition::Path {
+                operator: CompareOp::Eq,
+                pattern_parts,
+                ..
+            }) => {
+                dated
+                    && (pattern_parts.is_empty()
+                        || (pattern_parts.len() == 1 && !covers_every_path(pattern_parts)))
+            }
+            Self::Condition(FilterCondition::Path {
+                operator: CompareOp::Ne,
+                pattern_parts,
+                has_double_wildcard,
+                ..
+            }) => {
+                let fixed = pattern_parts
+                    .iter()
+                    .take_while(|part| part.0.as_str() != "**")
+                    .count();
+                if *has_double_wildcard {
+                    dated && fixed > 0
+                } else {
+                    fixed > 1
+                }
+            }
+            Self::Condition(_) => false,
         }
     }
 
@@ -128,13 +253,20 @@ impl FilterExpression {
                 FilterASTNode::Condition(_) => 2,
             }
         }
+        if exclude.is_some_and(|x| x.root.changed_prefix_proof(x.root.has_directory_date())) {
+            return 9;
+        }
         // Previously hidden entries only consulted an include with dates. Other
         // path includes may have saved extra listings and failures in their totals.
         let included = include.map_or(2, |e| {
             let path_version = if e.can_prune
                 && !e.root.has_directory_date()
-                && exclude.is_some_and(|x| x.root.may_hide_directory())
-            {
+                && exclude.is_some_and(|x| {
+                    matches!(
+                        x.root.directory_exclusion(e.root.can_prune_root()),
+                        DirectoryExclusion::MayHide
+                    )
+                }) {
                 7
             } else {
                 2

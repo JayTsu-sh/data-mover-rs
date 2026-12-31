@@ -645,6 +645,18 @@ async fn filter_date_exclusions_survive_failed_observations_and_resume()
     }
     for (rule, prune) in [
         (
+            "(path == '/' and dir_date <= 20240301) or modified < 7d",
+            true,
+        ),
+        (
+            "(dir_date <= 20240301 and path == '/') or modified < 7d",
+            true,
+        ),
+        (
+            "(path != 'keep/**/x' and dir_date <= 20240301) or modified < 7d",
+            true,
+        ),
+        (
             "name == '20240101' or dir_date <= 20240301 or modified < 7d",
             true,
         ),

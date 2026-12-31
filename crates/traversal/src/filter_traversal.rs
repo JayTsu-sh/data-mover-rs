@@ -54,6 +54,7 @@ pub struct DslTraversalFilter {
 /// v6 covers slash classes, nested path conjunctions and inherited date exclusions.
 /// v7 binds path pruning behind a hidden directory and UTC day comparisons
 /// through the epoch day. v8 binds lossless multi-component path matching.
+/// v9 binds corrected root inheritance and named negative prefix proofs.
 /// The checkpoint encoding is unchanged.
 fn selection_key(
     match_expressions: Option<&FilterExpression>,
@@ -461,6 +462,77 @@ mod tests {
     }
 
     #[test]
+    fn universal_paths_cannot_change_pruning_behind_a_hidden_directory() {
+        for pattern in ["/", "**", "**/**", "**/*", "**/**/*"] {
+            let positive = format!("path == '{pattern}'");
+            let negative = format!("path != '{pattern}'");
+            let mixed = format!("{negative} and type == dir");
+            for (include, exclude, version) in [
+                (positive.as_str(), "type == dir", 2),
+                ("path == keep", mixed.as_str(), 4),
+                (negative.as_str(), "type == dir", 7),
+            ] {
+                let f = filter(Some(include), Some(exclude));
+                assert_eq!(
+                    f.selection_key(),
+                    &key_for_version(&f, version),
+                    "{include} {exclude}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn directory_effects_bind_only_progress_with_different_semantics() {
+        for (include, exclude, version) in [
+            ("path == keep", "path != keep", 2),
+            ("path == keep", "path == drop", 2),
+            (
+                "path == keep or path == logs",
+                "path != keep or type == symlink",
+                5,
+            ),
+            ("path == keep", "type == file or path != keep", 5),
+            ("path == keep", "path != keep and type == file", 4),
+            ("path == keep", "path != keep and type == dir", 7),
+            ("path == keep", "type == dir and path != keep", 7),
+            ("path == keep", "path != keep or type == dir", 7),
+            ("path == keep", "path != '**/keep'", 7),
+            ("path == keep", "type == dir or path == '/'", 5),
+            ("path == keep", "path != '/' and name == drop", 4),
+            ("path == '/'", "type == dir", 2),
+            ("path != '*'", "path == drop", 7),
+            (
+                "path == '/'",
+                "path == '/' and dir_date == 20240101 and name == never",
+                9,
+            ),
+            ("path == keep", "path == keep and dir_date == 20240101", 9),
+            ("type == dir", "path != 'a/x/*' and dir_date == 20240101", 9),
+            ("type == dir", "path != '*/a'", 9),
+            ("type == dir", "path == 'a/x/*' and dir_date == 20240101", 8),
+            ("type == dir", "path != keep and dir_date == 20240101", 6),
+            (
+                "type == dir",
+                "path != 'keep/**/c' and dir_date == 20240101",
+                9,
+            ),
+            (
+                "type == dir",
+                "path != '**/keep' and dir_date == 20240101",
+                6,
+            ),
+        ] {
+            let f = filter(Some(include), Some(exclude));
+            assert_eq!(
+                f.selection_key(),
+                &key_for_version(&f, version),
+                "{include} {exclude}"
+            );
+        }
+    }
+
+    #[test]
     fn selection_keys_follow_the_affected_expression_shapes() {
         for (include, exclude, version) in [
             (None, None, 2),
@@ -521,7 +593,7 @@ mod tests {
             (Some("dir_date <= 20240301"), None, 5),
             (None, Some("dir_date == 20240301"), 6),
             (Some("path == '[!/]*/*.rs'"), None, 8),
-            (None, Some("path != '[!/]*/*.rs'"), 8),
+            (None, Some("path != '[!/]*/*.rs'"), 9),
             (Some("(name == a and path == k) or path == logs"), None, 6),
             (
                 Some("name == a or (type == dir and (path == k or path == logs))"),

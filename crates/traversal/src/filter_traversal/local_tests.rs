@@ -434,3 +434,51 @@ async fn old_checkpoints_cannot_skip_a_previously_pruned_subtree() -> io::Result
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn root_inheritance_is_independent_of_date_short_circuiting() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::create_dir_all(root.path().join("20240501/sub"))?;
+    std::fs::write(root.path().join("20240501/sub/keep.txt"), b"x")?;
+    std::fs::create_dir_all(root.path().join("20240501/20240101/20240601"))?;
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        for rule in [
+            "path == '/' and dir_date == 20240101",
+            "dir_date == 20240101 and path == '///'",
+        ] {
+            for (exclude, blocked) in [
+                (format!("({rule}) and name == never"), false),
+                (rule.to_owned(), true),
+            ] {
+                let make = || {
+                    request(order, "path == '/'", Some(&exclude)).resumable(Resumable::On {
+                        every: Duration::ZERO,
+                    })
+                };
+                let mut expected = vec!["20240501"];
+                if !blocked {
+                    expected.extend([
+                        "20240501/sub",
+                        "20240501/20240101",
+                        "20240501/20240101/20240601",
+                        "20240501/sub/keep.txt",
+                    ]);
+                }
+                expected.sort_unstable();
+                let full = scan(root.path(), make()).await?;
+                assert_completed(&full);
+                assert_eq!(full.paths, expected, "{order:?} {exclude}");
+                assert_ne!(full.saved, [] as [(Vec<String>, Checkpoint); 0]);
+                for (mut prior, ck) in full.saved {
+                    let rest = scan(root.path(), make().resume_from(ck)).await?;
+                    assert_completed(&rest);
+                    prior.extend(rest.paths);
+                    prior.sort();
+                    prior.dedup();
+                    assert_eq!(prior, expected, "{order:?} {exclude}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
