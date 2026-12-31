@@ -73,10 +73,7 @@ pub(super) fn start_recovering(
     if let Some(error) = refusal {
         return super::refuse(&request, TraversalTerminalFailure::Configuration(error));
     }
-    let requirements = match crate::traversal::configuration::validate(
-        &request,
-        source.metadata.observation_capabilities(),
-    ) {
+    let requirements = match source.validate_metadata(&request) {
         Ok(requirements) => requirements,
         Err(error) => {
             return super::refuse(&request, TraversalTerminalFailure::Configuration(error));

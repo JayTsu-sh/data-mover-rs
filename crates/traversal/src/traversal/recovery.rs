@@ -290,7 +290,7 @@ impl Recovery {
                 budget: budget.clone(),
                 operation_timeout: self.policy.operation_timeout,
                 reconnect: self.reconnect.clone(),
-                cancel: self.request.cancel.child_token(),
+                request: self.request.clone(),
                 state: self.state.clone(),
                 failure: self.failure.clone(),
                 recoveries: self.recoveries.saturating_add(1),
@@ -321,6 +321,9 @@ impl Recovery {
         let Some(window) = &self.window else {
             return Err(TraversalTerminalFailure::Internal);
         };
+        if let Some(error) = window.budget.refusal() {
+            return Err(TraversalTerminalFailure::Configuration(error));
+        }
         self.failure.publish_failure(window.first.clone());
         self.state.send_replace(TraversalRecoveryState::Failed {
             failure: window.first.clone(),

@@ -16,7 +16,9 @@ use super::{
     RecoveryCounters, TraversalReconnect, TraversalRecoveryPolicy, TraversalRecoveryState,
     final_failure,
 };
-use crate::model::{BackendSessionFailure, FailureClass, Operation, Transience};
+use crate::model::{
+    BackendSessionFailure, FailureClass, MetadataFamily, Operation, TimestampField, Transience,
+};
 use crate::storage::{BackendConnectError, Storage, StorageRoleFailure};
 use crate::traversal::scan::RetainedOperation;
 use crate::traversal::{RemoteScanFailure, ScanFailureSignal};
@@ -585,11 +587,20 @@ fn same_storage(initial: &Storage, other: &Storage) -> bool {
     let (Ok(initial_meta), Ok(other_meta)) = (initial.metadata(), other.metadata()) else {
         return false;
     };
+    // Compare what the roles can observe. A field may inherit the same support
+    // that the replacement role declares explicitly (or vice versa).
+    let before = initial_meta.observation_capabilities();
+    let after = other_meta.observation_capabilities();
     initial_ns.capabilities() == other_ns.capabilities()
         && initial_ns.listing_resume_key() == other_ns.listing_resume_key()
         && initial_ns.parked_listing_limit() == other_ns.parked_listing_limit()
         && initial_ns.rename_context() == other_ns.rename_context()
-        && initial_meta.observation_capabilities() == other_meta.observation_capabilities()
+        && MetadataFamily::ALL
+            .into_iter()
+            .all(|family| before.support(family) == after.support(family))
+        && TimestampField::ALL.into_iter().all(|field| {
+            before.timestamp_field_support(field) == after.timestamp_field_support(field)
+        })
 }
 
 #[cfg(test)]

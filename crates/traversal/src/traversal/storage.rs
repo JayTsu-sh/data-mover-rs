@@ -12,9 +12,9 @@ use super::recovery::controlled_connection::Connection;
 use super::recovery::controlled_listing::DirectoryOrigin;
 
 use super::{
-    DirectoryObjectMetadata, ScanFailure, TraversalCandidate, TraversalDecision, TraversalFilter,
-    TraversalItem, TraversalOrder, TraversalRequest, TraversalSession, TraversalSource,
-    TraversalTerminalFailure, relative_to,
+    DirectoryObjectMetadata, ScanFailure, TraversalCandidate, TraversalConfigurationError,
+    TraversalDecision, TraversalFilter, TraversalItem, TraversalOrder, TraversalRequest,
+    TraversalSession, TraversalSource, TraversalTerminalFailure, relative_to,
 };
 use crate::model::{
     BackendIdentity, EntryKind, EntryOperationFailure, FailureClass, MAX_HISTORY_RECORDS,
@@ -151,6 +151,14 @@ impl StorageTraversalSource {
         })
     }
 
+    /// Use the connected metadata role before any initial or recovery read.
+    pub(super) fn validate_metadata(
+        &self,
+        request: &TraversalRequest,
+    ) -> Result<MetadataRequirements, TraversalConfigurationError> {
+        super::configuration::validate(request, self.metadata.observation_capabilities())
+    }
+
     pub(super) fn traverse_recovering(
         &self,
         request: TraversalRequest,
@@ -237,8 +245,7 @@ impl TraversalSource for StorageTraversalSource {
         if request.consumer_completion_budget.is_some() {
             return controlled::start(self, request);
         }
-        let capabilities = self.metadata.observation_capabilities();
-        let requirements = match super::configuration::validate(&request, capabilities) {
+        let requirements = match self.validate_metadata(&request) {
             Ok(requirements) => requirements,
             Err(error) => return refuse(&request, TraversalTerminalFailure::Configuration(error)),
         };

@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use tokio::sync::{oneshot, watch};
 use tokio::time::sleep;
-use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
+use tokio_util::task::AbortOnDropHandle;
 
 use super::{RecoveryCounters, StorageTraversalSource, TraversalReconnect, TraversalRecoveryState};
 use crate::storage::Storage;
 use crate::traversal::scan::{RecoveryBudget, RecoveryTarget, RetainedOperation};
-use crate::traversal::{RemoteScanFailure, ScanFailureSignal};
+use crate::traversal::{RemoteScanFailure, ScanFailureSignal, TraversalRequest};
 
 type Ready = (StorageTraversalSource, ScanFailureSignal);
 
@@ -25,7 +25,7 @@ pub(super) struct ProbeContext {
     pub(super) budget: RecoveryBudget,
     pub(super) operation_timeout: Option<Duration>,
     pub(super) reconnect: TraversalReconnect,
-    pub(super) cancel: CancellationToken,
+    pub(super) request: TraversalRequest,
     pub(super) state: watch::Sender<TraversalRecoveryState>,
     pub(super) failure: ScanFailureSignal,
     pub(super) recoveries: u64,
@@ -45,7 +45,7 @@ impl ProbeContext {
                 let _ = send.send(ready);
             } else {
                 self.budget.exhaust();
-                if !self.cancel.is_cancelled() {
+                if !self.request.cancel.is_cancelled() && self.budget.refusal().is_none() {
                     self.failure.publish_failure(self.first.clone());
                     self.state.send_replace(TraversalRecoveryState::Failed {
                         failure: self.first.clone(),
@@ -70,7 +70,7 @@ impl ProbeContext {
             });
             tokio::select! {
                 biased;
-                () = self.cancel.cancelled() => return None,
+                () = self.request.cancel.cancelled() => return None,
                 () = self.budget.exhausted() => return None,
                 () = sleep(Duration::from_millis(25)) => {},
             }
@@ -79,32 +79,36 @@ impl ProbeContext {
             let mut connect = RetainedOperation::new((self.reconnect)());
             let storage = tokio::select! {
                 biased;
-                () = self.cancel.cancelled() => return None,
+                () = self.request.cancel.cancelled() => return None,
                 () = self.budget.exhausted() => return None,
                 result = connect.wait() => result,
             };
-            if let Ok(storage) = storage
-                && let Some(ready) = self.verify(storage).await
-            {
-                return Some(ready);
+            let Ok(storage) = storage else { continue };
+            let Ok((source, guard)) = ScanFailureSignal::source(&storage, self.operation_timeout)
+            else {
+                continue;
+            };
+            if let Err(error) = source.validate_metadata(&self.request) {
+                self.budget.refuse(error);
+                return None;
+            }
+            if self.verify(&storage, &guard).await {
+                return Some((source, guard));
             }
         }
     }
 
-    async fn verify(&self, storage: Storage) -> Option<Ready> {
-        let target = self.target.clone()?;
-        let (source, guard) = ScanFailureSignal::source(&storage, self.operation_timeout).ok()?;
+    async fn verify(&self, storage: &Storage, guard: &ScanFailureSignal) -> bool {
+        let Some(target) = self.target.clone() else {
+            return false;
+        };
         guard.watch_recovery(target.clone(), self.budget.clone());
         let verified = tokio::select! {
             biased;
-            () = self.cancel.cancelled() => return None,
-            () = self.budget.exhausted() => return None,
-            result = target.probe(&storage, &guard, self.cancel.child_token()) => result,
+            () = self.request.cancel.cancelled() => return false,
+            () = self.budget.exhausted() => return false,
+            result = target.probe(storage, guard, self.request.cancel.child_token()) => result,
         };
-        if verified && guard.failure().is_none() && !self.budget.is_exhausted() {
-            Some((source, guard))
-        } else {
-            None
-        }
+        verified && guard.failure().is_none() && !self.budget.is_exhausted()
     }
 }

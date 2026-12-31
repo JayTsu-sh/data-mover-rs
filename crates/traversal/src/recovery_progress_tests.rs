@@ -1,7 +1,8 @@
 use tokio::time::sleep;
 
 use super::*;
-use crate::traversal::TraversalSource;
+use crate::model::TimestampField;
+use crate::traversal::{TraversalConfigurationError, TraversalSource};
 
 struct ReplayTree {
     failure: ReplayFailure,
@@ -371,4 +372,43 @@ async fn target_verification_does_not_wait_for_the_old_output_consumer() {
     assert!(result.is_ok());
     assert!(recovery.failure.failure().is_none());
     assert_eq!(counters.snapshot().successful_recoveries, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn refusal_stops_a_blocked_drain_without_publishing_a_network_failure() {
+    let signal = recorded_metadata_fault().await;
+    let (mut recovery, _blocked_output, _) = waiting_recovery();
+    recovery.failure = ScanFailureSignal::new(BackendKind::Cifs, None);
+    recovery.request = TraversalRequest::new(StoragePath::root())
+        .filter(Arc::new(
+            crate::DslTraversalFilter::parse(Some("modified < 7d"), None).unwrap(),
+        ))
+        .observation_plan(
+            ObservationPlan::default()
+                .with_tags(ObservationMode::BestEffort)
+                .with_timestamps(ObservationMode::InlineOnly),
+        );
+    recovery
+        .producer
+        .items
+        .send_one(permanent_item())
+        .await
+        .unwrap();
+    let result = timeout(
+        policy().recovery_window,
+        recovery.forward(permanent_item(), &signal),
+    )
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    // Delayed consumption must not replace the configuration error with a timeout.
+    tokio::time::advance(policy().recovery_window).await;
+    assert_eq!(
+        recovery.exhausted(),
+        Err(TraversalTerminalFailure::Configuration(
+            TraversalConfigurationError::UnsupportedTimestampField(TimestampField::Modified)
+        ))
+    );
+    assert_eq!(recovery.counters.snapshot().successful_recoveries, 0);
+    assert!(recovery.failure.failure().is_none());
 }

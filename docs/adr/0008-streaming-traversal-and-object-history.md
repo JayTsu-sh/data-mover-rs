@@ -78,6 +78,13 @@ individually so a new field defaults to `Unknown`. An adapter declaring a family
 applies it to every field without an explicit override. Support does not guarantee a value on a
 particular entry.
 
+Ordinary recovery repeats admission on each fresh connection before probing the failed read.
+A refusal ends the attempt with a configuration error, even while old output is draining.
+It produces no `Resumed` event, successful recovery count or terminal network failure.
+Consumer-completed traversal retains its original policy and therefore requires the same
+effective support for every family and timestamp field. Inherited and explicit declarations
+of the same support are equivalent. A change in effective support remains a conflict.
+
 Listed information can settle a decision before unrelated observations. Pending dependencies
 wait for observation. Missing, unsupported, failed and not-applicable results are final states.
 The candidate exposes these states through `MetadataObservations`.

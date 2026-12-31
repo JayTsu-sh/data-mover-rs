@@ -6,8 +6,8 @@ use tokio::sync::watch;
 
 use super::*;
 use crate::model::{
-    BackendIdentity, MetadataObservations, ObservationMode, ObservationPlan, SourceIdentity,
-    SymlinkTarget, SymlinkTargetEncoding,
+    BackendIdentity, MetadataCapabilities, MetadataObservations, ObservationMode, ObservationPlan,
+    SourceIdentity, SymlinkTarget, SymlinkTargetEncoding,
 };
 use crate::storage::backends::local::test_identity;
 use crate::storage::{
@@ -22,6 +22,7 @@ use crate::traversal::{
 };
 
 struct Fixture {
+    capabilities: MetadataCapabilities,
     pages: Vec<Result<ListingPage, StorageRoleFailure>>,
     replace_after: Option<usize>,
     replace_child: AtomicBool,
@@ -119,6 +120,10 @@ impl Namespace for Fixture {
 
 #[async_trait]
 impl Metadata for Fixture {
+    fn observation_capabilities(&self) -> MetadataCapabilities {
+        self.capabilities
+    }
+
     fn observe_listed(
         &self,
         descriptor: &SourceDescriptor,
@@ -234,7 +239,16 @@ fn fixture(
     pages: Vec<Result<ListingPage, StorageRoleFailure>>,
     replace_after: Option<usize>,
 ) -> (Storage, Arc<Fixture>) {
+    fixture_with_capabilities(pages, replace_after, MetadataCapabilities::default())
+}
+
+fn fixture_with_capabilities(
+    pages: Vec<Result<ListingPage, StorageRoleFailure>>,
+    replace_after: Option<usize>,
+    capabilities: MetadataCapabilities,
+) -> (Storage, Arc<Fixture>) {
     let fixture = Arc::new(Fixture {
+        capabilities,
         pages,
         replace_after,
         replace_child: AtomicBool::new(false),
@@ -791,6 +805,9 @@ async fn a_metadata_timeout_does_not_hide_an_independent_permission_failure() {
         RemoteScanFailureKind::OperationTimedOut
     );
 }
+
+#[path = "capability_tests.rs"]
+mod capability_tests;
 
 #[path = "session_tests.rs"]
 mod session_tests;
