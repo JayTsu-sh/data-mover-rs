@@ -2,12 +2,10 @@
 use std::cell::OnceCell;
 use std::collections::HashMap;
 
-use glob::Pattern;
-
 use super::{
     CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterInput, FilterMode,
     GLOB_MATCH_OPTIONS, MatchAddon, MatchResult, MisMatchAddon, PathSegment,
-    extract_date_from_dir_name,
+    extract_date_from_dir_name, first_matching_prefix,
 };
 
 pub(super) struct Evaluation<'a> {
@@ -175,15 +173,20 @@ impl FilterASTNode {
             Self::Condition(FilterCondition::Path {
                 raw_value,
                 operator: CompareOp::Ne,
-                pattern,
                 pattern_parts,
                 ..
             }) => dates
                 .prefixes
                 .entry(raw_value)
                 .or_default()
-                .disjoint_through(&dates.parent[..end], pattern, pattern_parts),
-            Self::Condition(condition @ FilterCondition::Path { raw_value, .. }) => dates
+                .disjoint_through(&dates.parent[..end], pattern_parts),
+            Self::Condition(
+                condition @ FilterCondition::Path {
+                    raw_value,
+                    operator: CompareOp::Eq,
+                    ..
+                },
+            ) => dates
                 .starts
                 .entry(raw_value)
                 .or_insert_with(|| condition.first_subtree_match(dates.parent))
@@ -200,11 +203,10 @@ struct FixedPrefix {
     offset: usize,
     depth: usize,
     disjoint: bool,
-    names: usize,
 }
 
 impl FixedPrefix {
-    fn disjoint_through(&mut self, path: &str, pattern: &Pattern, parts: &[PathSegment]) -> bool {
+    fn disjoint_through(&mut self, path: &str, parts: &[PathSegment]) -> bool {
         if self.disjoint || self.offset >= path.len() || self.depth >= parts.len() {
             return self.disjoint;
         }
@@ -216,22 +218,11 @@ impl FixedPrefix {
                 self.depth = parts.len();
                 break;
             }
-            let end = self.offset + name.len();
             self.depth += 1;
-            self.offset = end + 1;
-            // Empty names count towards the raw prefix limit, but trimming
-            // a trailing slash yields the same directory as the previous step.
-            if name.is_empty() {
-                continue;
-            }
-            self.names += 1;
-            // At full depth the raw glob decides. A shorter prefix has one
-            // component per non-empty name and cannot span extra separators.
-            self.disjoint = if self.depth == parts.len() {
-                !pattern.matches_with(&path[..end], GLOB_MATCH_OPTIONS)
-            } else {
-                self.depth != self.names || !part.matches_with(name, GLOB_MATCH_OPTIONS)
-            };
+            self.offset += name.len() + 1;
+            // An empty segment occupies a position in the key, but is not
+            // a named ancestor that can prove an inherited negative match.
+            self.disjoint = !name.is_empty() && !part.matches_with(name, GLOB_MATCH_OPTIONS);
             if self.disjoint {
                 break;
             }
@@ -253,22 +244,7 @@ impl FilterCondition {
         else {
             return None;
         };
-        let mut ends = parent
-            .match_indices('/')
-            .map(|(i, _)| i)
-            .chain([parent.len()]);
-        let matches = |&i: &usize| pattern.matches_with(&parent[..i], GLOB_MATCH_OPTIONS);
-        if !has_double_wildcard {
-            // Count literal separators outside character classes, including
-            // consecutive separators retained by the original object key.
-            let names: usize = pattern_parts.iter().map(|p| p.0.as_str().len()).sum();
-            return ends.nth(pattern.as_str().len() - names).filter(matches);
-        }
-        let min = pattern_parts
-            .iter()
-            .filter(|p| p.0.as_str() != "**")
-            .count();
-        ends.skip(min.saturating_sub(1)).find(matches)
+        first_matching_prefix(parent, pattern, pattern_parts, *has_double_wildcard)
     }
 }
 

@@ -62,3 +62,21 @@ fn extreme_explicit_clocks_do_not_overflow_relative_time_comparison() {
     assert!(!should_skip(Some(&expression), None, input(i64::MIN), Some(i64::MAX)).0);
     assert!(should_skip(Some(&expression), None, input(i64::MAX), Some(i64::MIN)).0);
 }
+
+#[test]
+fn file_only_exclusions_retain_the_original_path_key() {
+    let filter = DslTraversalFilter::parse(
+        Some("path == keep"),
+        Some("type == file and name == '*.tmp'"),
+    )
+    .assert_value("parse");
+    // v2 as emitted before hidden-directory rechecks. Do not derive the
+    // fixture from the current AST representation or version selector.
+    assert_eq!(
+        filter.selection_key(),
+        &[
+            167, 203, 254, 100, 25, 29, 218, 85, 123, 146, 234, 24, 133, 91, 46, 212, 80, 121, 238,
+            236, 205, 201, 47, 107, 167, 26, 219, 18, 122, 65, 201, 9
+        ]
+    );
+}

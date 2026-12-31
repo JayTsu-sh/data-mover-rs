@@ -42,7 +42,7 @@ pub struct DslTraversalFilter {
 }
 
 /// 有序表达式及 DSL 语义版本的指纹；相同输入和评估时间下，相同指纹产生相同决策。
-/// Their derived `Debug` form spells out every condition, operator, value and glob, and keeps
+/// The ordered AST representation spells out every condition, operator, value and glob, and keeps
 /// a relative time such as `modified < 7d` relative. A new DSL version may spell a tree differently;
 /// a checkpoint then refuses to resume, which is the safe direction.
 ///
@@ -53,7 +53,8 @@ pub struct DslTraversalFilter {
 /// mixed exclusions. v5 binds ancestor dates and revised subtree decisions.
 /// v6 covers slash classes, nested path conjunctions and inherited date exclusions.
 /// v7 binds path pruning behind a hidden directory and UTC day comparisons
-/// through the epoch day. The checkpoint encoding is unchanged.
+/// through the epoch day. v8 binds lossless multi-component path matching.
+/// The checkpoint encoding is unchanged.
 fn selection_key(
     match_expressions: Option<&FilterExpression>,
     exclude_expressions: Option<&FilterExpression>,
@@ -61,9 +62,9 @@ fn selection_key(
     let version = FilterExpression::selection_version(match_expressions, exclude_expressions);
     let mut hasher =
         blake3::Hasher::new_derive_key(&format!("data-mover DSL traversal filter v{version}"));
-    hasher.update(format!("{match_expressions:?}").as_bytes());
+    hasher.update(FilterExpression::selection_repr(match_expressions).as_bytes());
     hasher.update(&[0]);
-    hasher.update(format!("{exclude_expressions:?}").as_bytes());
+    hasher.update(FilterExpression::selection_repr(exclude_expressions).as_bytes());
     *hasher.finalize().as_bytes()
 }
 
@@ -212,9 +213,9 @@ impl TraversalFilter for DslTraversalFilter {
 fn key_for_version(filter: &DslTraversalFilter, version: u8) -> [u8; 32] {
     let mut key =
         blake3::Hasher::new_derive_key(&format!("data-mover DSL traversal filter v{version}"));
-    key.update(format!("{:?}", filter.match_expressions).as_bytes());
+    key.update(FilterExpression::selection_repr(filter.match_expressions.as_ref()).as_bytes());
     key.update(&[0]);
-    key.update(format!("{:?}", filter.exclude_expressions).as_bytes());
+    key.update(FilterExpression::selection_repr(filter.exclude_expressions.as_ref()).as_bytes());
     *key.finalize().as_bytes()
 }
 
@@ -436,9 +437,65 @@ mod tests {
     }
 
     #[test]
+    fn path_ordering_is_rejected_before_traversal_or_resume() {
+        for op in ["<", "<=", ">", ">="] {
+            let path = format!("path {op} '20240101'");
+            for rule in [
+                path.clone(),
+                format!("{path} and dir_date == 20240101"),
+                format!("dir_date == 20240101 and {path}"),
+                format!("name == skip or ({path} and type == dir)"),
+            ] {
+                for (include, exclude) in [(Some(rule.as_str()), None), (None, Some(rule.as_str()))]
+                {
+                    assert!(
+                        matches!(
+                            DslTraversalFilter::parse(include, exclude),
+                            Err(crate::error::StorageError::InvalidFilterExpression(_))
+                        ),
+                        "{rule}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn selection_keys_follow_the_affected_expression_shapes() {
         for (include, exclude, version) in [
             (None, None, 2),
+            (
+                Some("path == keep"),
+                Some("type == file and name == '*.tmp'"),
+                2,
+            ),
+            (
+                Some("path == keep"),
+                Some("name == '*.tmp' and type == file"),
+                2,
+            ),
+            (Some("path == keep"), Some("type != dir"), 2),
+            (
+                Some("path == keep or path == logs"),
+                Some("type == symlink or type == file"),
+                5,
+            ),
+            (Some("path == keep"), Some("type == dir or name == tmp"), 7),
+            (
+                Some("path == keep"),
+                Some("type == file or path == 'keep/tmp'"),
+                8,
+            ),
+            (
+                Some("path == keep"),
+                Some("type == file and modified == 19700101"),
+                7,
+            ),
+            (Some("path == '**/c'"), None, 2),
+            (None, Some("path != '**/c'"), 4),
+            (Some("path == 'a/b'"), None, 8),
+            (Some("path == 'a/*/*/c' or path == x"), None, 8),
+            (Some("path == 'a//b/c' or path == x"), Some("name == b"), 8),
             (Some("modified > 7d"), None, 2),
             (None, Some("size > 10"), 2),
             (Some("name == a or type == file"), Some("path == tmp"), 2),
@@ -463,8 +520,8 @@ mod tests {
             (Some("name == a or dir_date <= 20240301"), None, 5),
             (Some("dir_date <= 20240301"), None, 5),
             (None, Some("dir_date == 20240301"), 6),
-            (Some("path == '[!/]*/*.rs'"), None, 6),
-            (None, Some("path != '[!/]*/*.rs'"), 6),
+            (Some("path == '[!/]*/*.rs'"), None, 8),
+            (None, Some("path != '[!/]*/*.rs'"), 8),
             (Some("(name == a and path == k) or path == logs"), None, 6),
             (
                 Some("name == a or (type == dir and (path == k or path == logs))"),
@@ -473,9 +530,9 @@ mod tests {
             ),
             (Some("path == k or (name == a and type == dir)"), None, 5),
             (None, Some("name == k or path == k"), 5),
-            (None, Some("path != 'keep/**/c'"), 4),
+            (None, Some("path != 'keep/**/c'"), 8),
             (None, Some("type == dir and path == keep"), 4),
-            (Some("name == a or path == other"), Some("modified > 7d"), 7),
+            (Some("name == a or path == other"), Some("modified > 7d"), 5),
             (None, Some("modified > 7d or (name == k and path == k)"), 5),
         ] {
             let f = filter(include, exclude);

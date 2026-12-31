@@ -2,7 +2,43 @@ use super::{
     CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterMode, ModifiedValue,
 };
 
+impl CompareOp {
+    pub(super) fn matches_type(self, actual: &str, expected: &str) -> bool {
+        match self {
+            Self::Eq => actual == expected,
+            Self::Ne => actual != expected,
+            _ => false,
+        }
+    }
+}
+
 impl FilterASTNode {
+    // An include OR must rule out both branches. An AND can be ruled out by either.
+    // Cache this at parse time so hiding a directory never walks a name-only tree.
+    pub(super) fn can_prune(&self) -> bool {
+        match self {
+            Self::And(a, b) => a.can_prune() || b.can_prune(),
+            Self::Or(a, b) => a.can_prune() && b.can_prune(),
+            Self::Condition(c) => matches!(
+                c,
+                FilterCondition::Path { .. } | FilterCondition::DirDate { .. }
+            ),
+        }
+    }
+
+    // The directory type is known. Every other leaf may depend on the actual
+    // path or metadata, and a partial path match can also hide a directory.
+    fn may_hide_directory(&self) -> bool {
+        match self {
+            Self::And(a, b) => a.may_hide_directory() && b.may_hide_directory(),
+            Self::Or(a, b) => a.may_hide_directory() || b.may_hide_directory(),
+            Self::Condition(FilterCondition::Type { operator, value }) => {
+                operator.matches_type("dir", value)
+            }
+            Self::Condition(_) => true,
+        }
+    }
+
     pub(super) fn has_directory_date(&self) -> bool {
         self.has_date_operator(None)
     }
@@ -21,6 +57,15 @@ impl FilterASTNode {
 }
 
 impl FilterExpression {
+    // Preserve the ordered AST spelling used by existing checkpoints. Derived
+    // evaluation hints belong to the executable plan, never to the selection.
+    pub(crate) fn selection_repr(expression: Option<&Self>) -> String {
+        match expression {
+            None => "None".to_owned(),
+            Some(expr) => format!("Some(FilterExpression {{ root: {:?} }})", expr.root),
+        }
+    }
+
     /// A skipped subtree can already be behind a saved cursor. Select by expression
     /// shape, even for branches that happened to short-circuit on the last scan.
     pub(crate) fn selection_version(include: Option<&Self>, exclude: Option<&Self>) -> u8 {
@@ -44,6 +89,15 @@ impl FilterExpression {
                 FilterASTNode::Condition(FilterCondition::DirDate { .. }) => {
                     if mode == FilterMode::Exclude { 6 } else { 5 }
                 }
+                // Even a literal a/b used to inherit through a//b. A saved
+                // cursor cannot tell us whether an opaque key has been crossed.
+                FilterASTNode::Condition(FilterCondition::Path { pattern_parts, .. })
+                    if pattern_parts.split_last().is_some_and(|(_, prefix)| {
+                        prefix.iter().any(|part| part.0.as_str() != "**")
+                    }) =>
+                {
+                    8
+                }
                 FilterASTNode::Condition(FilterCondition::Path { pattern_parts, .. })
                     if pattern_parts
                         .iter()
@@ -51,6 +105,8 @@ impl FilterExpression {
                 {
                     path_version.max(6)
                 }
+                // A name after only globstars is independent of intervening
+                // separators. Preserve its existing negative-exclusion version.
                 FilterASTNode::Condition(FilterCondition::Path {
                     operator: CompareOp::Ne,
                     pattern_after_wildcard,
@@ -75,7 +131,10 @@ impl FilterExpression {
         // Previously hidden entries only consulted an include with dates. Other
         // path includes may have saved extra listings and failures in their totals.
         let included = include.map_or(2, |e| {
-            let path_version = if exclude.is_some() && !e.root.has_directory_date() {
+            let path_version = if e.can_prune
+                && !e.root.has_directory_date()
+                && exclude.is_some_and(|x| x.root.may_hide_directory())
+            {
                 7
             } else {
                 2
@@ -373,9 +432,16 @@ mod tests {
 
     #[test]
     fn prefix_checks_preserve_empty_object_key_segments() {
-        // Directory depth counts names, while full matches see literal slashes.
+        // Empty segments occupy positions without supplying ancestor names.
         for (path, exclude, expected) in [
             ("/", "path == 'a/*'", (true, true, true)),
+            (
+                "//keep/b/20240101/20240501",
+                "path == keep and dir_date == 20240101",
+                (false, true, true),
+            ),
+            ("a//b/child", "path == 'a/b'", (false, true, true)),
+            ("a//b/child", "path == 'a//b'", (true, false, false)),
             ("a//b", "path == 'a/*/**/c'", (false, true, true)),
             ("a//b", "path == 'a/*/*/c'", (false, true, true)),
             (

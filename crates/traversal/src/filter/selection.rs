@@ -36,6 +36,7 @@ pub(super) fn decide(
         // Hiding an entry cannot reopen a subtree rejected by the full include.
         // Keep the exclusion's emit decision even if the include accepts the entry.
         if decision.1
+            && match_expressions.is_some_and(|expr| expr.can_prune)
             && let Some((_, false, _)) =
                 include(match_expressions, exclude_expressions, &mut ctx, is_dir)
         {

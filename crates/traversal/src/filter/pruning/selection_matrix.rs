@@ -105,3 +105,54 @@ fn file_selection_matches_literal_date_and_path_sets() {
         }
     }
 }
+
+#[test]
+fn every_selected_key_remains_reachable_across_empty_segments() {
+    for (pattern, key) in [
+        ("a/*/*/c", "a//b/c"),
+        ("a//b/c", "a//b/c"),
+        ("a/*/**/c", "a//b/c"),
+        ("a//**/c", "a//b/c"),
+        ("a/*/*/*/c", "a///b/c"),
+        ("a//b", "a//b/c"),
+        ("[!/]*/*/名/c", "a//名/c"),
+        ("*/a/b/c", "/a/b/c"),
+        ("a/*/b/*/c", "a//b//c"),
+    ] {
+        for rule in [
+            format!("path == '{pattern}' or path == 'x/y/z'"),
+            format!("path == 'x/y/z' or path == '{pattern}'"),
+            format!("(name == c and path == '{pattern}') or path == 'x/y/z'"),
+        ] {
+            let include = parse_filter_expression(&rule).assert_value("include");
+            for exclude in [None, Some("name == b"), Some("type == dir")] {
+                let hidden = exclude.map(|r| parse_filter_expression(r).assert_value("exclude"));
+                assert!(
+                    reaches_file(&include, hidden.as_ref(), key, None),
+                    "{rule} {exclude:?} {key}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn hidden_directory_only_needs_includes_with_a_subtree_proof() {
+    let names = (0..128)
+        .map(|i| format!("name == '*.log{i}'"))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    let include = parse_filter_expression(&names).assert_value("name list");
+    assert!(!include.can_prune);
+    for (text, can_prune) in [
+        ("type == dir and size == 0", false),
+        ("extension == txt or modified > 7d", false),
+        ("path == keep or name == pick", false),
+        ("path == keep and name == pick", true),
+        ("(name == pick and path == keep) or path == logs", true),
+        ("path == keep or dir_date <= 20240101", true),
+    ] {
+        let expr = parse_filter_expression(text).assert_value("include");
+        assert_eq!(expr.can_prune, can_prune, "{text}");
+    }
+}

@@ -493,6 +493,11 @@ impl<'a> Lexer<'a> {
     }
 
     fn parse_path_condition(value: &str, operator: CompareOp) -> Result<FilterCondition> {
+        if !matches!(operator, CompareOp::Eq | CompareOp::Ne) {
+            return Err(StorageError::InvalidFilterExpression(
+                "path supports only == and !=".to_owned(),
+            ));
+        }
         let raw_value = Self::extract_quoted_value(value, "")
             .trim_end_matches('/')
             .to_string();
@@ -1045,6 +1050,7 @@ impl FilterParser {
 #[derive(Debug, Clone)]
 pub struct FilterExpression {
     root: FilterASTNode,
+    can_prune: bool,
 }
 
 /// 表达式中出现过的、需要在评估前先取得的元数据字段。见 [`FilterExpression::referenced_fields`]。
@@ -1075,7 +1081,10 @@ impl FilterExpression {
             "[FilterExpression::parse] parsed filter expression: {} => {:?}",
             expr, root
         );
-        Ok(FilterExpression { root })
+        Ok(FilterExpression {
+            can_prune: root.can_prune(),
+            root,
+        })
     }
 
     /// 评估过滤表达式对文件的匹配情况
@@ -1212,15 +1221,10 @@ impl FilterExpression {
             FilterCondition::Path { raw_value, .. } => {
                 condition.evaluate_path(file_path, file_type, ctx.cached_ancestor_match(raw_value))
             }
-            FilterCondition::Type { operator, value } => {
-                file_type.map_or(MatchResult::LazyMatch, |file_type| {
-                    MatchResult::from_bool(match operator {
-                        CompareOp::Eq => file_type == value,
-                        CompareOp::Ne => file_type != value,
-                        _ => false,
-                    })
-                })
-            }
+            FilterCondition::Type { operator, value } => file_type
+                .map_or(MatchResult::LazyMatch, |file_type| {
+                    MatchResult::from_bool(operator.matches_type(file_type, value))
+                }),
             FilterCondition::Modified { operator, value } => {
                 Self::evaluate_modified(*operator, value, modified_epoch, ctx.now_epoch)
             }
@@ -1341,8 +1345,8 @@ enum MisMatchAddon {
     FullPathNotMatch,
     /// 固定前缀不相交，后代也不可能命中。单个路径沿用原有下钻策略。
     DisjointPrefix,
-    /// ** 前的路径已命中，后缀仍可能在更深层命中。
-    WildcardSuffix,
+    /// 当前项不匹配，但后代仍可能命中。
+    PossibleDescendant,
     /// 其他导致不匹配的原因
     Other,
 }
@@ -1475,7 +1479,7 @@ impl FilterCondition {
             pattern_parts,
             pattern_depth,
             has_double_wildcard,
-            ..
+            pattern_after_wildcard,
         } = self
         else {
             return MatchResult::LazyMatch;
@@ -1490,7 +1494,11 @@ impl FilterCondition {
                     pattern,
                     raw_value,
                     pattern_parts,
-                    pattern_depth: *pattern_depth,
+                    fixed_depth: if *has_double_wildcard {
+                        pattern_depth - pattern_after_wildcard.len() - 1
+                    } else {
+                        *pattern_depth
+                    },
                     has_double_wildcard: *has_double_wildcard,
                 },
             );
@@ -1503,8 +1511,8 @@ impl FilterCondition {
                     MatchResult::Match(_) | MatchResult::PartialMatch => {
                         MatchResult::MisMatch(MisMatchAddon::Other)
                     }
-                    // ** 之后的后缀可在更深一层命中，否定条件只在当前目录成立。
-                    MatchResult::MisMatch(MisMatchAddon::WildcardSuffix) => {
+                    // 后代仍可能命中，否定条件只在当前目录成立。
+                    MatchResult::MisMatch(MisMatchAddon::PossibleDescendant) => {
                         MatchResult::Match(MatchAddon::NonPath)
                     }
                     MatchResult::MisMatch(_) => MatchResult::Match(MatchAddon::Path),
@@ -1530,9 +1538,8 @@ fn split_glob_components(pattern: &str) -> Vec<String> {
                 chars.find(|&(_, c)| c == ']');
             }
             '/' => {
-                if index > start {
-                    parts.push(pattern[start..index].to_owned());
-                }
+                // Empty components are significant in the raw object key.
+                parts.push(pattern[start..index].to_owned());
                 start = index + 1;
             }
             _ => {}
@@ -1557,73 +1564,65 @@ fn split_glob_components(pattern: &str) -> Vec<String> {
 /// - `pattern`: 预编译的 glob Pattern
 /// - `raw_value`: 原始 pattern 字符串（用于日志）
 /// - `pattern_parts`: 按 '/' 分割后的各段
-/// - `pattern_depth`: pattern 段数
+/// - `fixed_depth`: 首个双星号前的固定段数
 /// - `has_double_wildcard`: 是否含 **
 struct PathPatternMatch<'a> {
     pattern: &'a Pattern,
     raw_value: &'a str,
     pattern_parts: &'a [PathSegment],
-    pattern_depth: usize,
+    fixed_depth: usize,
     has_double_wildcard: bool,
 }
 
-fn matches_ancestor(file_parts: &[&str], path_pattern: &PathPatternMatch<'_>) -> bool {
-    if path_pattern.has_double_wildcard {
-        // Each `**` may match zero segments, so a matched ancestor can be shallower
-        // than the pattern's textual depth, including when it has multiple globstars.
-        let min_depth = path_pattern
-            .pattern_parts
-            .iter()
-            .filter(|part| part.0.as_str() != "**")
-            .count();
-        (min_depth..file_parts.len()).any(|depth| {
-            path_pattern
-                .pattern
-                .matches_with(&file_parts[..depth].join("/"), GLOB_MATCH_OPTIONS)
-        })
-    } else if file_parts.len() > path_pattern.pattern_depth {
-        path_pattern.pattern.matches_with(
-            &file_parts[..path_pattern.pattern_depth].join("/"),
-            GLOB_MATCH_OPTIONS,
-        )
-    } else {
-        false
+// Prefixes borrow the original key. An empty component consumes a segment
+// but a trailing slash denotes the same directory, not another ancestor.
+fn first_matching_prefix(
+    path: &str,
+    pattern: &Pattern,
+    parts: &[PathSegment],
+    recursive: bool,
+) -> Option<usize> {
+    let mut ends = path
+        .match_indices('/')
+        .map(|(end, _)| end)
+        .chain([path.len()]);
+    let matches = |&end: &usize| {
+        !path[..end].ends_with('/') && pattern.matches_with(&path[..end], GLOB_MATCH_OPTIONS)
+    };
+    if !recursive {
+        return ends.nth(parts.len().saturating_sub(1)).filter(matches);
     }
+    let min = parts.iter().filter(|part| part.0.as_str() != "**").count();
+    ends.skip(min.saturating_sub(1)).find(matches)
 }
 
-fn match_directory_prefix(
-    file_path: &str,
-    file_parts: &[&str],
-    path_pattern: &PathPatternMatch<'_>,
-) -> MatchResult {
-    if !path_pattern.has_double_wildcard && file_parts.len() >= path_pattern.pattern_depth {
+fn match_directory_prefix(file_path: &str, path_pattern: &PathPatternMatch<'_>) -> MatchResult {
+    let (fixed, recursive) = path_pattern
+        .pattern_parts
+        .split_at(path_pattern.fixed_depth);
+    let depth = file_path.split_terminator('/').count();
+    if recursive.is_empty() && depth >= fixed.len() {
         return MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch);
     }
-    // The directory depth counts non-empty names. Match that many pattern
-    // components against the lossless key, which may still contain empty names.
-    let mut names = file_path.split_terminator('/');
-    let parts = path_pattern.pattern_parts;
-    for (i, PathSegment(part)) in parts.iter().take(file_parts.len()).enumerate() {
-        if part.as_str() == "**" {
-            if let Some(PathSegment(suffix)) = parts.get(i + 1)
-                && !suffix.matches_with(
+    let mut empty_segment = false;
+    for (PathSegment(part), name) in fixed.iter().zip(file_path.split_terminator('/')) {
+        if !part.matches_with(name, GLOB_MATCH_OPTIONS) {
+            return MatchResult::MisMatch(MisMatchAddon::DisjointPrefix);
+        }
+        empty_segment |= name.is_empty();
+    }
+    // A raw prefix crossing an empty name proves reachability only. It does
+    // not turn the directory itself into a partial exclusion.
+    if empty_segment
+        || (depth > fixed.len()
+            && recursive.get(1).is_some_and(|PathSegment(suffix)| {
+                !suffix.matches_with(
                     file_path.rsplit('/').next().unwrap_or(file_path),
                     GLOB_MATCH_OPTIONS,
                 )
-            {
-                return MatchResult::MisMatch(MisMatchAddon::WildcardSuffix);
-            }
-            return MatchResult::PartialMatch;
-        }
-        if !names
-            .next()
-            .is_some_and(|name| part.matches_with(name, GLOB_MATCH_OPTIONS))
-        {
-            return MatchResult::MisMatch(MisMatchAddon::DisjointPrefix);
-        }
-    }
-    if names.next().is_some() {
-        return MatchResult::MisMatch(MisMatchAddon::DisjointPrefix);
+            }))
+    {
+        return MatchResult::MisMatch(MisMatchAddon::PossibleDescendant);
     }
     MatchResult::PartialMatch
 }
@@ -1651,11 +1650,28 @@ fn match_path_with_pattern(
         return MatchResult::Match(MatchAddon::Path);
     }
 
-    // 祖先路径匹配：当 file_depth > pattern_depth 时，截取祖先路径用原始 pattern 匹配
-    // 因为 require_literal_separator=true，* 只匹配单段，** 匹配多段，
-    // pattern.matches_with() 本身已正确处理两种情况，无需截断 pattern
-    let file_parts: Vec<&str> = file_path.split('/').filter(|s| !s.is_empty()).collect();
-    if ancestor_match.unwrap_or_else(|| matches_ancestor(&file_parts, path_pattern)) {
+    if ancestor_match.unwrap_or_else(|| {
+        // The root contains every entry. An unqualified path inherits through
+        // the first named directory. A date proof still needs a literal ancestor.
+        if path_pattern.pattern_parts.is_empty() {
+            return true;
+        }
+        file_path.rsplit_once('/').is_some_and(|(parent, _)| {
+            let parent = if path_pattern.pattern_parts.len() == 1 {
+                parent.trim_start_matches('/')
+            } else {
+                parent
+            };
+            !parent.is_empty()
+                && first_matching_prefix(
+                    parent,
+                    pattern,
+                    path_pattern.pattern_parts,
+                    path_pattern.has_double_wildcard,
+                )
+                .is_some()
+        })
+    }) {
         return MatchResult::Match(MatchAddon::Path);
     }
 
@@ -1668,7 +1684,7 @@ fn match_path_with_pattern(
         return MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch);
     }
 
-    match_directory_prefix(file_path, &file_parts, path_pattern)
+    match_directory_prefix(file_path, path_pattern)
 }
 
 #[cfg(test)]
@@ -3363,7 +3379,7 @@ mod tests {
         // MisMatch(Other) | MisMatch(Other) => MisMatch; but ** at start -> needs partial check
         // The path "src" doesn't match "**/test" fully; it's a dir, partial match check:
         // truncated pattern for depth 1 = "**", matches "src" -> but pattern_after_wildcard = ["test"],
-        // file_last = "src", "src" doesn't match "test" -> MisMatch(WildcardSuffix)
+        // file_last = "src", "src" doesn't match "test" -> MisMatch(PossibleDescendant)
         // So: MisMatch(Other) | MisMatch(Other) => MisMatch(Other)
         assert!(matches!(r, MatchResult::MisMatch(_)));
     }
