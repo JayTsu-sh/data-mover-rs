@@ -8,6 +8,33 @@ use super::{
     first_matching_prefix,
 };
 
+// Ordered from least to most information needed by any leaf. Each branch
+// stores the stronger requirement when the parser joins its children.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(super) enum DateRequirement {
+    None,
+    Bounds,
+    AllDays,
+}
+
+impl FilterASTNode {
+    pub(super) fn date_requirement(&self) -> DateRequirement {
+        match self {
+            Self::And(_, _, dates) | Self::Or(_, _, dates) => *dates,
+            Self::Condition(FilterCondition::DirDate {
+                operator: CompareOp::Ne,
+                ..
+            }) => DateRequirement::AllDays,
+            Self::Condition(FilterCondition::DirDate { .. }) => DateRequirement::Bounds,
+            Self::Condition(_) => DateRequirement::None,
+        }
+    }
+
+    pub(super) fn has_directory_date(&self) -> bool {
+        self.date_requirement() != DateRequirement::None
+    }
+}
+
 pub(super) struct Evaluation<'a> {
     pub(super) input: FilterInput<'a>,
     pub(super) now_epoch: i64,
@@ -60,7 +87,7 @@ impl<'a> Evaluation<'a> {
                 days: Vec::new(),
                 keep_days: self
                     .include
-                    .is_some_and(|e| e.root.has_date_operator(Some(CompareOp::Ne))),
+                    .is_some_and(|e| e.root.date_requirement() == DateRequirement::AllDays),
             }
         })
     }
@@ -161,10 +188,10 @@ impl FilterASTNode {
         day: i64,
     ) -> bool {
         match self {
-            Self::And(a, b) => {
+            Self::And(a, b, _) => {
                 a.excludes_subtree_at(dates, end, day) && b.excludes_subtree_at(dates, end, day)
             }
-            Self::Or(a, b) => {
+            Self::Or(a, b, _) => {
                 a.excludes_subtree_at(dates, end, day) || b.excludes_subtree_at(dates, end, day)
             }
             Self::Condition(FilterCondition::DirDate { operator, epoch }) => {
@@ -236,7 +263,64 @@ pub(super) fn matches_date(operator: CompareOp, epoch: i64, day: i64) -> bool {
 mod tests {
     use super::*;
     use crate::AssertTestValue;
-    use crate::filter::parse_filter_expression;
+    use crate::filter::{parse_filter_expression, should_skip};
+
+    #[test]
+    fn date_requirements_are_compiled_per_branch_and_not_in_the_selection() {
+        let rule = "(size == 1 or dir_date <= 19700101) and dir_date != 19700102";
+        let expr = parse_filter_expression(rule).assert_value("mixed dates");
+        let FilterASTNode::And(left, right, dates) = &expr.root else {
+            panic!("expected AND");
+        };
+        assert_eq!(*dates, DateRequirement::AllDays);
+        assert_eq!(left.date_requirement(), DateRequirement::Bounds);
+        assert_eq!(right.date_requirement(), DateRequirement::AllDays);
+        // Literal pre-cache spelling, independent of the current Debug implementation.
+        assert_eq!(
+            FilterExpression::selection_repr(Some(&expr)),
+            concat!(
+                "Some(FilterExpression { root: And(Or(Condition(Size { operator: Eq, value: 1 }), ",
+                "Condition(DirDate { operator: Le, epoch: 0 })), ",
+                "Condition(DirDate { operator: Ne, epoch: 86400 })) })"
+            )
+        );
+    }
+
+    #[test]
+    fn date_free_branches_short_circuit_even_in_a_dated_expression() {
+        let names = (0..128)
+            .map(|i| format!("name == v{i}"))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        let input = FilterInput {
+            file_type: Some("dir"),
+            file_name: Some("child"),
+            file_path: Some("20240101/child"),
+            ..FilterInput::default()
+        };
+        let plain = format!("type == file and ({names})");
+        let expr = parse_filter_expression(&plain).assert_value("file only");
+        let FilterASTNode::And(_, right, dates) = &expr.root else {
+            panic!("expected AND");
+        };
+        assert_eq!(*dates, DateRequirement::None);
+        assert_eq!(right.date_requirement(), DateRequirement::None);
+        assert_eq!(
+            should_skip(None, Some(&expr), input, Some(0)),
+            (false, true, true)
+        );
+        for text in [
+            format!("dir_date != 20240501 or ({plain})"),
+            format!("({plain}) or dir_date != 20240501"),
+        ] {
+            let rule = parse_filter_expression(&text).assert_value("date exclusion");
+            assert_eq!(rule.root.date_requirement(), DateRequirement::AllDays);
+            assert_eq!(
+                should_skip(None, Some(&rule), input, Some(0)),
+                (true, false, false)
+            );
+        }
+    }
 
     #[test]
     fn negative_prefix_advances_only_to_the_date_being_checked() {

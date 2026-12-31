@@ -20,7 +20,7 @@ impl FilterExpression {
                     ..
                 }) => return true,
                 FilterASTNode::Condition(_) => {}
-                FilterASTNode::And(left, right) | FilterASTNode::Or(left, right) => {
+                FilterASTNode::And(left, right, _) | FilterASTNode::Or(left, right, _) => {
                     pending.push(left.as_ref());
                     pending.push(right.as_ref());
                 }

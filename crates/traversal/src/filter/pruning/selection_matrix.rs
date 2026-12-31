@@ -291,3 +291,21 @@ fn recursive_includes_only_need_hidden_directories_with_a_fixed_prefix() {
         assert_eq!(include.can_prune, expected, "{rule}");
     }
 }
+
+#[test]
+#[cfg(not(windows))]
+fn all_named_components_keep_raw_and_relative_paths_reachable() {
+    let hide = parse_filter_expression("type == dir").assert_value("exclude");
+    for pat in ["*", "?*", "*?", "*?*", "[!/]*", "*[!/]*"] {
+        let positive = parse_filter_expression(&format!("path == '{pat}'")).assert_value("include");
+        assert!(!positive.can_prune, "{pat}");
+        for first in ["x", ".hidden", "名", "🦀", "two words", r"a\b", "20240101"] {
+            for prefix in ["", "/", "//"] {
+                let key = format!("{prefix}{first}/sub/file");
+                for exclude in [None, Some(&hide)] {
+                    assert!(reaches_file(&positive, exclude, &key, None), "{pat} {key}");
+                }
+            }
+        }
+    }
+}

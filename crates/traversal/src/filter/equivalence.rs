@@ -180,11 +180,11 @@ impl<'a> Bdd<'a> {
                 CompileTask::Visit(FilterASTNode::Condition(condition)) => {
                     result = self.condition(condition)?;
                 }
-                CompileTask::Visit(FilterASTNode::And(left, right)) => {
+                CompileTask::Visit(FilterASTNode::And(left, right, _)) => {
                     pending.push(CompileTask::AfterLeft(Op::And, right));
                     pending.push(CompileTask::Visit(left));
                 }
-                CompileTask::Visit(FilterASTNode::Or(left, right)) => {
+                CompileTask::Visit(FilterASTNode::Or(left, right, _)) => {
                     pending.push(CompileTask::AfterLeft(Op::Or, right));
                     pending.push(CompileTask::Visit(left));
                 }
@@ -545,10 +545,10 @@ mod tests {
                 assignment & (1 << value) != 0
             }
             FilterASTNode::Condition(_) => panic!("only size atoms in this truth-table test"),
-            FilterASTNode::And(left, right) => {
+            FilterASTNode::And(left, right, _) => {
                 evaluate_boolean(left, assignment) && evaluate_boolean(right, assignment)
             }
-            FilterASTNode::Or(left, right) => {
+            FilterASTNode::Or(left, right, _) => {
                 evaluate_boolean(left, assignment) || evaluate_boolean(right, assignment)
             }
         }
@@ -556,8 +556,8 @@ mod tests {
 
     fn boolean_combinations(left: &FilterASTNode, right: &FilterASTNode) -> [FilterASTNode; 2] {
         [
-            FilterASTNode::And(Box::new(left.clone()), Box::new(right.clone())),
-            FilterASTNode::Or(Box::new(left.clone()), Box::new(right.clone())),
+            left.clone().and(right.clone()),
+            left.clone().or(right.clone()),
         ]
     }
 

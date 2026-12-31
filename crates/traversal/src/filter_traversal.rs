@@ -483,6 +483,73 @@ mod tests {
     }
 
     #[test]
+    fn name_coverage_preserves_only_compatible_progress() {
+        for (pat, base, recursive) in [
+            ("*", 2, false),
+            ("?*", 2, false),
+            ("*?", 2, false),
+            ("*?*", 2, false),
+            ("[!/]*", 6, false),
+            ("*[!/]*", 6, false),
+            ("**/?*", 2, true),
+            ("**/*?", 2, true),
+        ] {
+            let positive = format!("path == '{pat}'");
+            let negative = format!("path != '{pat}'");
+            let hidden = if cfg!(windows) && !recursive { 7 } else { base };
+            let mixed = if cfg!(windows) { 7 } else { base.max(4) };
+            for (include, exclude, version) in [
+                (positive.as_str(), "type == dir", hidden),
+                (
+                    &format!("{positive} or path == logs"),
+                    "type == dir",
+                    hidden.max(5),
+                ),
+                (
+                    "path == keep",
+                    &format!("{negative} and type == dir"),
+                    mixed,
+                ),
+                (
+                    "path == keep",
+                    &format!("type == dir and {negative}"),
+                    mixed,
+                ),
+                (&format!("{positive} and path == keep"), "type == dir", 7),
+                ("path == keep", &format!("{negative} or type == dir"), 7),
+                (negative.as_str(), "type == dir", 7),
+            ] {
+                let f = filter(Some(include), Some(exclude));
+                assert_eq!(
+                    f.selection_key(),
+                    &key_for_version(&f, version),
+                    "{include} {exclude}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partial_name_filters_still_isolate_changed_counts() {
+        for pattern in ["?", "*??", "?*?", "*a*", "[!x]*", "a*", "*.txt"] {
+            for (include, exclude) in [
+                (format!("path == '{pattern}'"), "type == dir".to_owned()),
+                (
+                    "path == keep".to_owned(),
+                    format!("path != '{pattern}' and type == dir"),
+                ),
+            ] {
+                let f = filter(Some(&include), Some(&exclude));
+                assert_eq!(
+                    f.selection_key(),
+                    &key_for_version(&f, 7),
+                    "{include} {exclude}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn recursive_directory_effects_preserve_unaffected_checkpoints() {
         for (include, exclude, version) in [
             ("path == '**/keep'", "type == dir", 2),

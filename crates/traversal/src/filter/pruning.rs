@@ -20,10 +20,23 @@ impl CompareOp {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PathShape {
     Universal,
+    EveryName,
     Component,
     RecursiveName,
     RecursiveSuffix,
     Anchored,
+}
+
+// On slash-only platforms a named component is a nonempty sequence of
+// non-separators. A star supplies arbitrary length. At most one unrestricted
+// character may be required. Windows globs also split on backslashes, which
+// can occur inside an object name, so retain conservative pruning there.
+fn covers_every_name(pattern: &str) -> bool {
+    if cfg!(windows) || !pattern.contains('*') {
+        return false;
+    }
+    let required = pattern.trim_matches('*');
+    required.is_empty() || required == "?" || required == "[!/]"
 }
 
 impl PathShape {
@@ -31,6 +44,16 @@ impl PathShape {
         let Some((last, parents)) = parts.split_last() else {
             return Self::Universal;
         };
+        let recursive_parents = parents.iter().all(|part| part.0.as_str() == "**");
+        if recursive_parents {
+            let suffix = last.0.as_str();
+            if suffix == "**" || (!parents.is_empty() && suffix == "*") {
+                return Self::Universal;
+            }
+            if covers_every_name(suffix) {
+                return Self::EveryName;
+            }
+        }
         if parts[0].0.as_str() != "**" {
             return if parents.is_empty() {
                 Self::Component
@@ -38,11 +61,7 @@ impl PathShape {
                 Self::Anchored
             };
         }
-        if matches!(last.0.as_str(), "*" | "**")
-            && parents.iter().all(|part| part.0.as_str() == "**")
-        {
-            Self::Universal
-        } else if parents.len() == 1 {
+        if parents.len() == 1 {
             Self::RecursiveName
         } else {
             Self::RecursiveSuffix
@@ -115,8 +134,8 @@ impl FilterASTNode {
     // Cache this at parse time so hiding a directory never walks a name-only tree.
     pub(super) fn can_prune(&self) -> bool {
         match self {
-            Self::And(a, b) => a.can_prune() || b.can_prune(),
-            Self::Or(a, b) => a.can_prune() && b.can_prune(),
+            Self::And(a, b, _) => a.can_prune() || b.can_prune(),
+            Self::Or(a, b, _) => a.can_prune() && b.can_prune(),
             Self::Condition(FilterCondition::Path {
                 operator,
                 pattern_parts,
@@ -132,8 +151,8 @@ impl FilterASTNode {
     // root. There, only a negated matching path can reject the whole tree.
     fn can_prune_root(&self) -> bool {
         match self {
-            Self::And(a, b) => a.can_prune_root() || b.can_prune_root(),
-            Self::Or(a, b) => a.can_prune_root() && b.can_prune_root(),
+            Self::And(a, b, _) => a.can_prune_root() || b.can_prune_root(),
+            Self::Or(a, b, _) => a.can_prune_root() && b.can_prune_root(),
             Self::Condition(FilterCondition::Path {
                 operator: CompareOp::Ne,
                 pattern,
@@ -145,17 +164,19 @@ impl FilterASTNode {
 
     fn directory_effects(&self, check_root: bool, dated: bool) -> DirectoryEffects {
         match self {
-            Self::And(a, b) | Self::Or(a, b) => a.directory_effects(check_root, dated).combine(
-                b.directory_effects(check_root, dated),
-                matches!(self, Self::And(..)),
-            ),
+            Self::And(a, b, _) | Self::Or(a, b, _) => {
+                a.directory_effects(check_root, dated).combine(
+                    b.directory_effects(check_root, dated),
+                    matches!(self, Self::And(..)),
+                )
+            }
             Self::Condition(condition) => condition.directory_effects(check_root, dated),
         }
     }
 
     fn reads_root(&self, negative_only: bool) -> bool {
         match self {
-            Self::And(a, b) | Self::Or(a, b) => {
+            Self::And(a, b, _) | Self::Or(a, b, _) => {
                 a.reads_root(negative_only) || b.reads_root(negative_only)
             }
             Self::Condition(FilterCondition::Path {
@@ -163,22 +184,6 @@ impl FilterASTNode {
                 operator,
                 ..
             }) => pattern_parts.is_empty() && (!negative_only || *operator == CompareOp::Ne),
-            Self::Condition(_) => false,
-        }
-    }
-
-    pub(super) fn has_directory_date(&self) -> bool {
-        self.has_date_operator(None)
-    }
-
-    pub(super) fn has_date_operator(&self, op: Option<CompareOp>) -> bool {
-        match self {
-            Self::And(left, right) | Self::Or(left, right) => {
-                left.has_date_operator(op) || right.has_date_operator(op)
-            }
-            Self::Condition(FilterCondition::DirDate { operator, .. }) => {
-                op.is_none_or(|op| op == *operator)
-            }
             Self::Condition(_) => false,
         }
     }
@@ -205,7 +210,12 @@ impl FilterCondition {
                 let shape = PathShape::of(pattern_parts);
                 let negative = *operator == CompareOp::Ne;
                 effects.exclusion = match (shape, negative) {
-                    (PathShape::Universal, true) => Never,
+                    (PathShape::Universal | PathShape::EveryName, true) => Never,
+                    (PathShape::EveryName, false)
+                        if !check_root || pattern.matches_with("", super::GLOB_MATCH_OPTIONS) =>
+                    {
+                        AlwaysPrunes
+                    }
                     (PathShape::Universal, false) => AlwaysPrunes,
                     (PathShape::Component, true) => SubtreeOnly,
                     (PathShape::Component | PathShape::RecursiveName, false)
@@ -219,7 +229,8 @@ impl FilterCondition {
                 effects.changed_prefix = if negative {
                     shape == PathShape::Anchored && (!has_double_wildcard || dated)
                 } else {
-                    effects.cached_root || (dated && shape == PathShape::Component)
+                    effects.cached_root
+                        || (dated && pattern_parts.len() == 1 && !has_double_wildcard)
                 };
             }
             _ => {}
@@ -244,11 +255,11 @@ impl FilterExpression {
         fn visit(node: &FilterASTNode, mode: FilterMode, path_version: u8) -> u8 {
             match node {
                 // Either operand can now provide the OR's subtree decision.
-                FilterASTNode::Or(left, right) => {
+                FilterASTNode::Or(left, right, _) => {
                     let version = path_version.max(5);
                     visit(left, mode, version).max(visit(right, mode, version))
                 }
-                FilterASTNode::And(left, right) => {
+                FilterASTNode::And(left, right, _) => {
                     let version = if mode == FilterMode::Exclude {
                         path_version.max(4)
                     } else if path_version >= 5 {
@@ -340,7 +351,7 @@ pub(super) fn allows_unfiltered_descendants(node: &FilterASTNode) -> bool {
             operator: CompareOp::Eq,
             ..
         }) => true,
-        FilterASTNode::And(left, right) | FilterASTNode::Or(left, right) => {
+        FilterASTNode::And(left, right, _) | FilterASTNode::Or(left, right, _) => {
             allows_unfiltered_descendants(left) && allows_unfiltered_descendants(right)
         }
         FilterASTNode::Condition(_) => false,

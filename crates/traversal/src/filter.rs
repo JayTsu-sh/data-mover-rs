@@ -11,7 +11,7 @@ use tracing::trace;
 use crate::time_util::now_secs;
 use crate::{Result, error::StorageError};
 
-use dates::Evaluation;
+use dates::{DateRequirement, Evaluation};
 
 mod dates;
 mod equivalence;
@@ -938,11 +938,34 @@ fn parse_dir_date_value(value: &str) -> Result<i64> {
 }
 
 // 表达式节点
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum FilterASTNode {
     Condition(FilterCondition),
-    And(Box<FilterASTNode>, Box<FilterASTNode>),
-    Or(Box<FilterASTNode>, Box<FilterASTNode>),
+    And(Box<Self>, Box<Self>, DateRequirement),
+    Or(Box<Self>, Box<Self>, DateRequirement),
+}
+
+// Checkpoints use the ordered tree spelling. Compiled facts are never part of it.
+impl fmt::Debug for FilterASTNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Condition(c) => f.debug_tuple("Condition").field(c).finish(),
+            Self::And(a, b, _) => f.debug_tuple("And").field(a).field(b).finish(),
+            Self::Or(a, b, _) => f.debug_tuple("Or").field(a).field(b).finish(),
+        }
+    }
+}
+
+impl FilterASTNode {
+    fn and(self, right: Self) -> Self {
+        let dates = self.date_requirement().max(right.date_requirement());
+        Self::And(Box::new(self), Box::new(right), dates)
+    }
+
+    fn or(self, right: Self) -> Self {
+        let dates = self.date_requirement().max(right.date_requirement());
+        Self::Or(Box::new(self), Box::new(right), dates)
+    }
 }
 
 // ========== Parser（语法分析器） ==========
@@ -997,7 +1020,7 @@ impl FilterParser {
         while let Some(Token::Or) = self.current_token() {
             self.consume(); // 消费 'or'
             let right = self.parse_and_expr()?;
-            left = FilterASTNode::Or(Box::new(left), Box::new(right));
+            left = left.or(right);
         }
 
         Ok(left)
@@ -1010,7 +1033,7 @@ impl FilterParser {
         while let Some(Token::And) = self.current_token() {
             self.consume(); // 消费 'and'
             let right = self.parse_primary()?;
-            left = FilterASTNode::And(Box::new(left), Box::new(right));
+            left = left.and(right);
         }
 
         Ok(left)
@@ -1124,7 +1147,7 @@ impl FilterExpression {
                 MatchResult::MisMatch(MisMatchAddon::Other)
             }
             FilterASTNode::Condition(condition) => Self::evaluate_condition(condition, ctx, mode),
-            FilterASTNode::And(left, right) => {
+            FilterASTNode::And(left, right, _) => {
                 let left_result = Self::evaluate_recursive(left, ctx, mode);
 
                 // 白名单仅拒绝本层目录时，右支仍可能阻止整棵子树下钻。
@@ -1154,7 +1177,7 @@ impl FilterExpression {
 
                 left_result & right_result
             }
-            FilterASTNode::Or(left, right) => {
+            FilterASTNode::Or(left, right, _) => {
                 // OR 需要每个分支的整树结论。分支中的 AND 不能因仅本层不匹配而短路。
                 let mode = if mode == FilterMode::Include {
                     FilterMode::IncludeInOr
@@ -1302,7 +1325,7 @@ impl FilterExpression {
             FilterASTNode::Condition(FilterCondition::Modified { .. }) => fields.modified = true,
             FilterASTNode::Condition(FilterCondition::Size { .. }) => fields.size = true,
             FilterASTNode::Condition(_) => {}
-            FilterASTNode::And(left, right) | FilterASTNode::Or(left, right) => {
+            FilterASTNode::And(left, right, _) | FilterASTNode::Or(left, right, _) => {
                 Self::collect_referenced_fields(left, fields);
                 Self::collect_referenced_fields(right, fields);
             }
@@ -1320,7 +1343,7 @@ impl FilterExpression {
     fn count_nodes_in_expr(expr: &FilterASTNode) -> usize {
         match expr {
             FilterASTNode::Condition(_) => 1,
-            FilterASTNode::And(left, right) | FilterASTNode::Or(left, right) => {
+            FilterASTNode::And(left, right, _) | FilterASTNode::Or(left, right, _) => {
                 1 + Self::count_nodes_in_expr(left) + Self::count_nodes_in_expr(right)
             }
         }
