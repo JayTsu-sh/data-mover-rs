@@ -51,6 +51,7 @@ pub struct DslTraversalFilter {
 ///
 /// v2 binds subtree admission, v3 binds missing mtime in exclusions and v4 binds
 /// mixed exclusions. v5 binds ancestor dates and revised subtree decisions.
+/// v6 covers slash classes, nested path conjunctions and inherited date exclusions.
 /// The checkpoint encoding is unchanged.
 fn selection_key(
     match_expressions: Option<&FilterExpression>,
@@ -421,7 +422,16 @@ mod tests {
             (Some("path == other or name == a"), None, 5),
             (Some("name == a or dir_date <= 20240301"), None, 5),
             (Some("dir_date <= 20240301"), None, 5),
-            (None, Some("dir_date == 20240301"), 5),
+            (None, Some("dir_date == 20240301"), 6),
+            (Some("path == '[!/]*/*.rs'"), None, 6),
+            (None, Some("path != '[!/]*/*.rs'"), 6),
+            (Some("(name == a and path == k) or path == logs"), None, 6),
+            (
+                Some("name == a or (type == dir and (path == k or path == logs))"),
+                None,
+                6,
+            ),
+            (Some("path == k or (name == a and type == dir)"), None, 5),
             (None, Some("name == k or path == k"), 5),
             (None, Some("path != 'keep/**/c'"), 4),
             (None, Some("type == dir and path == keep"), 4),

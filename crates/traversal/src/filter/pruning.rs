@@ -1,13 +1,19 @@
 use super::{CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterMode};
 
 impl FilterASTNode {
-    // Only consulted on a directory that would otherwise short-circuit.
     pub(super) fn has_directory_date(&self) -> bool {
+        self.has_date_operator(None)
+    }
+
+    pub(super) fn has_date_operator(&self, op: Option<CompareOp>) -> bool {
         match self {
             Self::And(left, right) | Self::Or(left, right) => {
-                left.has_directory_date() || right.has_directory_date()
+                left.has_date_operator(op) || right.has_date_operator(op)
             }
-            Self::Condition(condition) => matches!(condition, FilterCondition::DirDate { .. }),
+            Self::Condition(FilterCondition::DirDate { operator, .. }) => {
+                op.is_none_or(|op| op == *operator)
+            }
+            Self::Condition(_) => false,
         }
     }
 }
@@ -19,16 +25,28 @@ impl FilterExpression {
         fn visit(node: &FilterASTNode, mode: FilterMode, path_version: u8) -> u8 {
             match node {
                 // Either operand can now provide the OR's subtree decision.
-                FilterASTNode::Or(left, right) => visit(left, mode, 5).max(visit(right, mode, 5)),
+                FilterASTNode::Or(left, right) => {
+                    let version = path_version.max(5);
+                    visit(left, mode, version).max(visit(right, mode, version))
+                }
                 FilterASTNode::And(left, right) => {
                     let version = if mode == FilterMode::Exclude {
                         path_version.max(4)
+                    } else if path_version >= 5 {
+                        6 // AND below an include OR now retains path evidence.
                     } else {
                         path_version
                     };
                     visit(left, mode, version).max(visit(right, mode, version))
                 }
-                FilterASTNode::Condition(FilterCondition::DirDate { .. }) => 5,
+                FilterASTNode::Condition(FilterCondition::DirDate { .. }) => {
+                    if mode == FilterMode::Exclude { 6 } else { 5 }
+                }
+                FilterASTNode::Condition(FilterCondition::Path { pattern_parts, .. })
+                    if pattern_parts.iter().any(|part| part.contains('/')) =>
+                {
+                    6
+                }
                 FilterASTNode::Condition(FilterCondition::Path {
                     operator: CompareOp::Ne,
                     pattern_after_wildcard,
@@ -275,5 +293,121 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn long_modified_numbers_cannot_fall_back_to_relative_days() {
+        for value in [
+            "202401010",
+            "000000000",
+            "20240101000000000000",
+            "20230229",
+            "00000007",
+        ] {
+            for quoted in [value.to_owned(), format!("'{value}'")] {
+                assert!(
+                    matches!(
+                        parse_filter_expression(&format!("modified > {quoted}")),
+                        Err(crate::error::StorageError::InvalidFilterExpression(_))
+                    ),
+                    "{quoted}"
+                );
+            }
+        }
+        for (value, relative) in [
+            ("20240229", false),
+            ("00010101", false),
+            ("0000007", true),
+            ("7d", true),
+            ("20240101d", true),
+            ("0.5", true),
+        ] {
+            let rule =
+                parse_filter_expression(&format!("modified > {value}")).assert_value("modified");
+            assert_eq!(rule.has_relative_time_condition(), relative, "{value}");
+        }
+    }
+
+    #[test]
+    fn date_proofs_must_hold_at_one_ancestor_without_borrowing_metadata() {
+        for (rule, path, prune) in [
+            (
+                "dir_date >= 20240301 and dir_date <= 20240331",
+                "20240101/20240501/20240601",
+                false,
+            ),
+            (
+                "dir_date >= 20240301 and dir_date <= 20240331",
+                "20240101/20240310/20240601",
+                true,
+            ),
+            (
+                "dir_date <= 20240301 and path == '*/mid'",
+                "20240101/mid/20240601",
+                false,
+            ),
+            (
+                "path == '**/mid' and dir_date <= 20240301",
+                "a/mid/20240101/20240601",
+                true,
+            ),
+            (
+                "path != 'a/**/mid' and dir_date <= 20240301",
+                "a/20240101/mid/20240601",
+                false,
+            ),
+            (
+                "path != 'a/**/mid' and dir_date <= 20240301",
+                "b/20240101/20240601",
+                true,
+            ),
+            (
+                "(dir_date <= 20240301 and size == 0) or name == x",
+                "20240101/20240601",
+                false,
+            ),
+            (
+                "dir_date <= 20240301 and modified < 7d",
+                "20240101/20240601",
+                false,
+            ),
+        ] {
+            let actual = decision("type == dir", Some(rule), path, "dir", Some(now_secs()));
+            assert_eq!(actual, (prune, !prune, !prune), "{rule} {path}");
+        }
+    }
+
+    #[test]
+    fn concurrent_date_ranges_keep_interior_dates_local_to_each_candidate() {
+        let rule = parse_filter_expression(
+            "(dir_date >= 20240101 and dir_date != 20240301 and dir_date <= 20240601) or name == pick",
+        ).assert_value("date range");
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let rule = &rule;
+                scope.spawn(move || {
+                    let cases = [
+                        ("20240101/20240301/20240601/plain", true),
+                        ("20240101/20240229/20240601/plain", false),
+                        ("20240101/20240301/20240601/pick", false),
+                        ("20240101/20240701/20240601/plain", true),
+                    ];
+                    for i in 0..256 {
+                        let (path, skip) = cases[(worker + i) % cases.len()];
+                        let input = FilterInput {
+                            file_path: Some(path),
+                            file_name: path.rsplit('/').next(),
+                            file_type: Some("file"),
+                            ..FilterInput::default()
+                        };
+                        assert_eq!(
+                            should_skip(Some(rule), None, input, Some(1_800_000_010)).0,
+                            skip,
+                            "{path}"
+                        );
+                    }
+                });
+            }
+        });
     }
 }

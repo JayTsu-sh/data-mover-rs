@@ -376,6 +376,13 @@ async fn old_checkpoints_cannot_skip_a_previously_pruned_subtree() -> io::Result
                 Some("path == keep and type == dir"),
             ),
             (2, "dir_date <= 20240301 and name == a", None),
+            (5, "path == '[!/]*/*' or path == other", None),
+            (5, "(name == a and path == keep) or path == logs", None),
+            (
+                5,
+                "name == a",
+                Some("name == k or (dir_date <= 20240301 and path == calendar)"),
+            ),
         ] {
             let make = || {
                 DslTraversalFilter::parse(Some(include), exclude)

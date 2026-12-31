@@ -621,3 +621,93 @@ async fn filter_rechecks_ancestor_date_after_parent_observation_failure() {
         );
     }
 }
+
+#[tokio::test]
+async fn filter_date_exclusions_survive_failed_observations_and_resume()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::resume::{assert_no_loss, checkpoints, entry_paths, every_chance};
+    use crate::traversal::TraversalOrder;
+
+    struct Dated;
+    #[async_trait]
+    impl Namespace for Dated {
+        fn list(&self, request: ListRequest) -> ListingStream {
+            let rows = match request.path.as_str() {
+                "" => vec![
+                    descriptor("20240101", EntryKind::Directory),
+                    descriptor("20240601", EntryKind::Directory),
+                ],
+                "20240101" => vec![descriptor("20240101/20240501", EntryKind::Directory)],
+                _ => Vec::new(),
+            };
+            entries(&request.path, rows)
+        }
+    }
+    for (rule, prune) in [
+        (
+            "name == '20240101' or dir_date <= 20240301 or modified < 7d",
+            true,
+        ),
+        (
+            "modified < 7d or dir_date <= 20240301 or name == '20240101'",
+            true,
+        ),
+        (
+            "(name == '20240101' and dir_date <= 20240301) or modified < 7d",
+            false,
+        ),
+    ] {
+        let filter = Arc::new(
+            crate::DslTraversalFilter::parse(None, Some(rule))?.with_time_anchor(1_800_000_010),
+        );
+        for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+            let make = || {
+                request(tokio_util::sync::CancellationToken::new())
+                    .order(order)
+                    .filter(filter.clone())
+            };
+            for fail in [false, true] {
+                let source = StorageTraversalSource::with_roles(
+                    Arc::new(Dated),
+                    Arc::new(FailingAt {
+                        path: if fail { "20240101" } else { "absent" },
+                        inner: CountingMetadata::new(),
+                    }),
+                );
+                let (items, outcome) =
+                    super::events::drain(source.traverse(make().resumable(every_chance()))).await;
+                let mut paths = entry_paths(&items);
+                paths.sort();
+                let mut expected = vec!["20240601".to_owned()];
+                if !prune {
+                    expected.insert(0, "20240101/20240501".to_owned());
+                }
+                assert_eq!(paths, expected, "{rule} {order:?} fail={fail}");
+                let TraversalOutcome::Completed(done) = outcome else {
+                    panic!("{outcome:?}")
+                };
+                assert!(done.totals.is_balanced());
+                assert_eq!(done.totals.failed_children, u64::from(fail));
+                assert_eq!(done.totals.pruned_dirs, u64::from(prune));
+                assert_eq!(items.iter().any(|item| matches!(item, TraversalItem::Failure(f) if f.path.as_str() == "20240101")),fail);
+                let saved = checkpoints(&items);
+                assert_ne!(saved.len(), 0, "{rule} {order:?} fail={fail}");
+                let full = expected.into_iter().collect();
+                for (index, checkpoint) in saved {
+                    let (suffix, resumed) =
+                        super::events::drain(source.traverse(make().resume_from(checkpoint))).await;
+                    assert!(
+                        matches!(resumed, TraversalOutcome::Completed(c) if c.totals.is_balanced())
+                    );
+                    assert_no_loss(
+                        &entry_paths(&items[..index]),
+                        &entry_paths(&suffix),
+                        &full,
+                        rule,
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}

@@ -655,3 +655,74 @@ async fn filter_disjoint_glob_prefix_never_lists_deeper_children() -> TestResult
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn filter_slash_in_a_character_class_preserves_files_across_checkpoints() -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    for key in ["a/main.rs", "a/extra.log", "second/y"] {
+        put(&protocol, key, b"1").await?;
+    }
+    protocol.listing().page_size = 1;
+    for include in [
+        "path == '[!/]*/*.rs' or path == 'second/y'",
+        "path == 'second/y' or path == '[!/]*/*.rs'",
+        "path == '[!]/]*/**/*.rs' or path == 'second/y'",
+    ] {
+        check_filter_and_resume(
+            &protocol,
+            Some(include),
+            None,
+            &["a/main.rs", "second/y"],
+            3,
+            0,
+        )
+        .await?;
+    }
+    for exclude in [
+        "type == dir or path != '[!/]*/*.rs'",
+        "path != '[!/]*/*.rs' or type == dir",
+    ] {
+        check_filter_and_resume(&protocol, None, Some(exclude), &["a/main.rs"], 4, 0).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn filter_nested_path_conjunction_never_enters_a_disjoint_branch() -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    for key in ["drop/y/q/extra", "keep/pick", "logs/a"] {
+        put(&protocol, key, b"1").await?;
+    }
+    protocol.listing().page_size = 1;
+    protocol.listing().failure = Some((
+        "drop/y/".to_owned(),
+        S3ProtocolFailure::entry(
+            FailureClass::PermissionDenied,
+            Transience::Permanent,
+            "forbidden",
+        ),
+    ));
+    for include in [
+        "(name == pick and path == keep) or path == logs",
+        "(path == keep and name == pick) or path == logs",
+        "path == logs or (name == pick and (type == file and path == keep))",
+    ] {
+        check_filter_and_resume(
+            &protocol,
+            Some(include),
+            None,
+            &["keep/pick", "logs", "logs/a"],
+            2,
+            1,
+        )
+        .await?;
+        assert!(
+            !protocol
+                .listing()
+                .calls
+                .iter()
+                .any(|p| p.starts_with("drop/y/"))
+        );
+    }
+    Ok(())
+}

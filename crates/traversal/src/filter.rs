@@ -10,6 +10,9 @@ use tracing::trace;
 use crate::time_util::now_secs;
 use crate::{Result, error::StorageError};
 
+use dates::Evaluation;
+
+mod dates;
 mod equivalence;
 mod pruning;
 mod relative_time;
@@ -225,16 +228,20 @@ pub fn get_filter_field_definitions() -> Vec<FilterFieldDef> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FilterMode {
     Include,
+    IncludeInOr,
     Exclude,
 }
 
-/// 评估过滤表达式的辅助函数
+#[cfg(test)]
 fn evaluate_filter(
     expr: &FilterExpression,
     input: &FilterInput<'_>,
     now_epoch: i64,
 ) -> MatchResult {
-    expr.evaluate(input, now_epoch, FilterMode::Include)
+    expr.evaluate(
+        &mut Evaluation::new(*input, now_epoch, Some(expr)),
+        FilterMode::Include,
+    )
 }
 
 /// Individual filter condition
@@ -482,11 +489,7 @@ impl<'a> Lexer<'a> {
                 "Invalid glob pattern '{raw_value}': {error}"
             ))
         })?;
-        let pattern_parts: Vec<String> = raw_value
-            .split('/')
-            .filter(|part| !part.is_empty())
-            .map(std::string::ToString::to_string)
-            .collect();
+        let pattern_parts = split_glob_components(&raw_value);
         let pattern_depth = pattern_parts.len();
         let has_double_wildcard = pattern_parts.iter().any(|part| part == "**");
         let pattern_after_wildcard = pattern_parts
@@ -618,10 +621,8 @@ impl<'a> Lexer<'a> {
             return Ok(ModifiedValue::AbsoluteEpoch(epoch));
         }
 
-        // 8位及以上纯数字（≥ 10000000）→ 紧凑日期 YYYYMMDD
-        if let Ok(num) = unquoted.parse::<i64>()
-            && num >= 10_000_000
-        {
+        // 先按字面量分流，整数溢出或前导零都不能让紧凑日期回退成相对天数。
+        if unquoted.len() >= 8 && unquoted.bytes().all(|b| b.is_ascii_digit()) {
             let epoch = parse_compact_date_to_epoch(unquoted)?;
             return Ok(ModifiedValue::AbsoluteEpoch(epoch));
         }
@@ -1056,7 +1057,8 @@ impl FilterExpression {
     }
 
     /// 评估过滤表达式对文件的匹配情况
-    fn evaluate(&self, input: &FilterInput<'_>, now_epoch: i64, mode: FilterMode) -> MatchResult {
+    fn evaluate(&self, ctx: &mut Evaluation<'_>, mode: FilterMode) -> MatchResult {
+        let input = &ctx.input;
         trace!(
             "[FilterExpression::evaluate] evaluating filter expression: {:?}, file_name: {:?}, file_path: {:?}, file_type: {:?}, modified_epoch: {:?}, size: {:?}, extension: {:?}",
             self.root,
@@ -1068,7 +1070,7 @@ impl FilterExpression {
             input.extension
         );
 
-        let result = Self::evaluate_recursive(&self.root, input, now_epoch, mode);
+        let result = Self::evaluate_recursive(&self.root, ctx, mode);
 
         trace!(
             "[FilterExpression::evaluate] evaluated filter expression result: {:?}",
@@ -1080,29 +1082,26 @@ impl FilterExpression {
     /// 递归评估过滤表达式树（含短路求值）
     fn evaluate_recursive(
         ast_node: &FilterASTNode,
-        input: &FilterInput<'_>,
-        now_epoch: i64,
+        ctx: &mut Evaluation<'_>,
         mode: FilterMode,
     ) -> MatchResult {
         match ast_node {
             // 只在黑名单叶子处判为不命中，防止 AND 吸收缺值，同时保留独立的 OR 分支。
             FilterASTNode::Condition(FilterCondition::Modified { .. })
-                if mode == FilterMode::Exclude && input.modified_epoch.is_none() =>
+                if mode == FilterMode::Exclude && ctx.input.modified_epoch.is_none() =>
             {
                 MatchResult::MisMatch(MisMatchAddon::Other)
             }
-            FilterASTNode::Condition(condition) => {
-                Self::evaluate_condition(condition, input, now_epoch, mode)
-            }
+            FilterASTNode::Condition(condition) => Self::evaluate_condition(condition, ctx, mode),
             FilterASTNode::And(left, right) => {
-                let left_result = Self::evaluate_recursive(left, input, now_epoch, mode);
+                let left_result = Self::evaluate_recursive(left, ctx, mode);
 
                 // 白名单仅拒绝本层目录时，右支仍可能阻止整棵子树下钻。
                 if let MatchResult::MisMatch(reason) = &left_result
                     && (mode == FilterMode::Exclude
-                        || input.file_type != Some("dir")
+                        || ctx.input.file_type != Some("dir")
                         || *reason == MisMatchAddon::FullPathNotMatch
-                        || !right.has_directory_date())
+                        || (mode == FilterMode::Include && !right.has_directory_date()))
                 {
                     trace!(
                         "\n[FilterExpression::evaluate_recursive] and short-circuit: left={:?} => {:?}",
@@ -1111,7 +1110,7 @@ impl FilterExpression {
                     return left_result;
                 }
 
-                let right_result = Self::evaluate_recursive(right, input, now_epoch, mode);
+                let right_result = Self::evaluate_recursive(right, ctx, mode);
 
                 trace!(
                     "\n[FilterExpression::evaluate_recursive] and(left: {:?} => {:?}, right: {:?} => {:?}) => {:?}",
@@ -1125,12 +1124,18 @@ impl FilterExpression {
                 left_result & right_result
             }
             FilterASTNode::Or(left, right) => {
-                let left_result = Self::evaluate_recursive(left, input, now_epoch, mode);
+                // OR 需要每个分支的整树结论。分支中的 AND 不能因仅本层不匹配而短路。
+                let mode = if mode == FilterMode::Include {
+                    FilterMode::IncludeInOr
+                } else {
+                    mode
+                };
+                let left_result = Self::evaluate_recursive(left, ctx, mode);
 
                 // 仅隐藏目录时还要检查右支能否排除整树，文件和白名单仍可短路。
                 if let MatchResult::Match(kind) = &left_result
                     && (mode != FilterMode::Exclude
-                        || input.file_type != Some("dir")
+                        || ctx.input.file_type != Some("dir")
                         || *kind == MatchAddon::Path)
                 {
                     trace!(
@@ -1140,7 +1145,7 @@ impl FilterExpression {
                     return left_result;
                 }
 
-                let right_result = Self::evaluate_recursive(right, input, now_epoch, mode);
+                let right_result = Self::evaluate_recursive(right, ctx, mode);
 
                 trace!(
                     "\n[FilterExpression::evaluate_recursive] or(left: {:?} => {:?}, right: {:?} => {:?}) => {:?}",
@@ -1159,10 +1164,10 @@ impl FilterExpression {
     /// 评估单个过滤条件对文件的匹配情况
     fn evaluate_condition(
         condition: &FilterCondition,
-        input: &FilterInput<'_>,
-        now_epoch: i64,
+        ctx: &mut Evaluation<'_>,
         mode: FilterMode,
     ) -> MatchResult {
+        let input = &ctx.input;
         let FilterInput {
             file_name,
             file_path,
@@ -1182,47 +1187,9 @@ impl FilterExpression {
                     })
                 })
             }
-            FilterCondition::Path {
-                operator,
-                raw_value,
-                pattern,
-                pattern_parts,
-                pattern_depth,
-                has_double_wildcard,
-                pattern_after_wildcard,
-            } => file_path.map_or(MatchResult::LazyMatch, |file_path| {
-                let file_path = file_path.trim_end_matches('/');
-                let match_result = match_path_with_pattern(
-                    file_path,
-                    file_type,
-                    &PathPatternMatch {
-                        pattern,
-                        raw_value,
-                        pattern_parts,
-                        pattern_depth: *pattern_depth,
-                        has_double_wildcard: *has_double_wildcard,
-                        pattern_after_wildcard,
-                    },
-                );
-                match operator {
-                    CompareOp::Eq => match_result,
-                    CompareOp::Ne => match match_result {
-                        MatchResult::Match(MatchAddon::Path | MatchAddon::Mixed) => {
-                            MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch)
-                        }
-                        MatchResult::Match(_) | MatchResult::PartialMatch => {
-                            MatchResult::MisMatch(MisMatchAddon::Other)
-                        }
-                        // ** 之后的后缀可在更深一层命中，否定条件只在当前目录成立。
-                        MatchResult::MisMatch(MisMatchAddon::WildcardSuffix) => {
-                            MatchResult::Match(MatchAddon::NonPath)
-                        }
-                        MatchResult::MisMatch(_) => MatchResult::Match(MatchAddon::Path),
-                        MatchResult::LazyMatch => MatchResult::LazyMatch,
-                    },
-                    _ => MatchResult::MisMatch(MisMatchAddon::Other),
-                }
-            }),
+            FilterCondition::Path { raw_value, .. } => {
+                condition.evaluate_path(file_path, file_type, ctx.cached_ancestor_match(raw_value))
+            }
             FilterCondition::Type { operator, value } => {
                 file_type.map_or(MatchResult::LazyMatch, |file_type| {
                     MatchResult::from_bool(match operator {
@@ -1233,7 +1200,7 @@ impl FilterExpression {
                 })
             }
             FilterCondition::Modified { operator, value } => {
-                Self::evaluate_modified(*operator, value, modified_epoch, now_epoch)
+                Self::evaluate_modified(*operator, value, modified_epoch, ctx.now_epoch)
             }
             FilterCondition::Size { operator, value } => {
                 size.map_or(MatchResult::LazyMatch, |size| {
@@ -1258,7 +1225,7 @@ impl FilterExpression {
                 })
             }
             FilterCondition::DirDate { operator, epoch } => {
-                Self::evaluate_dir_date(*operator, *epoch, input, mode)
+                ctx.evaluate_dir_date(*operator, *epoch, mode)
             }
         }
     }
@@ -1295,43 +1262,6 @@ impl FilterExpression {
                 CompareOp::Ge => file_epoch >= *timestamp,
             }),
         })
-    }
-
-    fn evaluate_dir_date(
-        operator: CompareOp,
-        epoch: i64,
-        input: &FilterInput<'_>,
-        mode: FilterMode,
-    ) -> MatchResult {
-        let matches = |dir_epoch: i64| match operator {
-            CompareOp::Eq => dir_epoch.div_euclid(86_400) == epoch.div_euclid(86_400),
-            CompareOp::Ne => dir_epoch.div_euclid(86_400) != epoch.div_euclid(86_400),
-            CompareOp::Lt => dir_epoch < epoch,
-            CompareOp::Gt => dir_epoch > epoch,
-            CompareOp::Le => dir_epoch <= epoch,
-            CompareOp::Ge => dir_epoch >= epoch,
-        };
-        // 组合短路、黑名单隐藏目录或父级观测失败都可能跳过祖先的白名单。
-        // 每个日期条件独立恢复自己的约束，不能阻止同级 OR 的其他分支匹配。
-        if mode == FilterMode::Include
-            && let Some((parent, _)) = input
-                .file_path
-                .and_then(|p| p.trim_end_matches('/').rsplit_once('/'))
-            && !parent
-                .split('/')
-                .filter_map(extract_date_from_dir_name)
-                .all(matches)
-        {
-            return MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch);
-        }
-        if input.file_type != Some("dir") {
-            return MatchResult::Match(MatchAddon::NonPath);
-        }
-        match input.file_name.and_then(extract_date_from_dir_name) {
-            None => MatchResult::Match(MatchAddon::NonPath),
-            Some(day) if matches(day) => MatchResult::Match(MatchAddon::Path),
-            Some(_) => MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch),
-        }
     }
 
     /// 报告表达式引用了哪些需要额外元数据的字段。
@@ -1514,6 +1444,90 @@ impl BitOr for MatchResult {
     }
 }
 
+impl FilterCondition {
+    fn evaluate_path(
+        &self,
+        file_path: Option<&str>,
+        file_type: Option<&str>,
+        ancestor_match: Option<bool>,
+    ) -> MatchResult {
+        let Self::Path {
+            operator,
+            raw_value,
+            pattern,
+            pattern_parts,
+            pattern_depth,
+            has_double_wildcard,
+            pattern_after_wildcard,
+        } = self
+        else {
+            return MatchResult::LazyMatch;
+        };
+        file_path.map_or(MatchResult::LazyMatch, |file_path| {
+            let file_path = file_path.trim_end_matches('/');
+            let match_result = match_path_with_pattern(
+                file_path,
+                file_type,
+                ancestor_match,
+                &PathPatternMatch {
+                    pattern,
+                    raw_value,
+                    pattern_parts,
+                    pattern_depth: *pattern_depth,
+                    has_double_wildcard: *has_double_wildcard,
+                    pattern_after_wildcard,
+                },
+            );
+            match operator {
+                CompareOp::Eq => match_result,
+                CompareOp::Ne => match match_result {
+                    MatchResult::Match(MatchAddon::Path | MatchAddon::Mixed) => {
+                        MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch)
+                    }
+                    MatchResult::Match(_) | MatchResult::PartialMatch => {
+                        MatchResult::MisMatch(MisMatchAddon::Other)
+                    }
+                    // ** 之后的后缀可在更深一层命中，否定条件只在当前目录成立。
+                    MatchResult::MisMatch(MisMatchAddon::WildcardSuffix) => {
+                        MatchResult::Match(MatchAddon::NonPath)
+                    }
+                    MatchResult::MisMatch(_) => MatchResult::Match(MatchAddon::Path),
+                    MatchResult::LazyMatch => MatchResult::LazyMatch,
+                },
+                _ => MatchResult::MisMatch(MisMatchAddon::Other),
+            }
+        })
+    }
+}
+
+/// 输入已通过 `glob::Pattern` 校验。字符类可用 ! 取反，首个成员可以是字面量 ]。
+/// 只在字符类外切分，否则前缀检查和完整匹配会看到不同的目录层次。
+fn split_glob_components(pattern: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut chars = pattern.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '[' => {
+                chars.next_if(|&(_, c)| c == '!');
+                chars.next();
+                chars.find(|&(_, c)| c == ']');
+            }
+            '/' => {
+                if index > start {
+                    parts.push(pattern[start..index].to_owned());
+                }
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < pattern.len() {
+        parts.push(pattern[start..].to_owned());
+    }
+    parts
+}
+
 /// 匹配文件路径与模式，返回匹配结果
 ///
 /// 该函数用于判断文件路径是否与给定的模式匹配，支持三种匹配结果：
@@ -1586,24 +1600,21 @@ fn match_directory_prefix(
             depth += 1;
         }
     }
-    let matches_prefix = Pattern::new(&new_parts.join("/"))
-        .is_ok_and(|pattern| pattern.matches_with(file_path, GLOB_MATCH_OPTIONS));
-    if !matches_prefix {
+    // 无法验证前缀时不能推断后代不匹配，尤其不能经 != 反转为整树命中。
+    let Ok(prefix) = Pattern::new(&new_parts.join("/")) else {
+        return MatchResult::PartialMatch;
+    };
+    if !prefix.matches_with(file_path, GLOB_MATCH_OPTIONS) {
         return MatchResult::MisMatch(MisMatchAddon::DisjointPrefix);
     }
-    if hit_double_wildcard && !path_pattern.pattern_after_wildcard.is_empty() {
-        let suffix_matches = path_pattern
-            .pattern_after_wildcard
-            .first()
-            .is_some_and(|suffix| {
-                Pattern::new(suffix).is_ok_and(|pattern| {
-                    pattern.matches_with(
-                        file_path.rsplit('/').next().unwrap_or(file_path),
-                        GLOB_MATCH_OPTIONS,
-                    )
-                })
-            });
-        return if suffix_matches {
+    if hit_double_wildcard && let Some(suffix) = path_pattern.pattern_after_wildcard.first() {
+        let Ok(pattern) = Pattern::new(suffix) else {
+            return MatchResult::PartialMatch;
+        };
+        return if pattern.matches_with(
+            file_path.rsplit('/').next().unwrap_or(file_path),
+            GLOB_MATCH_OPTIONS,
+        ) {
             MatchResult::PartialMatch
         } else {
             MatchResult::MisMatch(MisMatchAddon::WildcardSuffix)
@@ -1615,6 +1626,7 @@ fn match_directory_prefix(
 fn match_path_with_pattern(
     file_path: &str,
     file_type: Option<&str>,
+    ancestor_match: Option<bool>,
     path_pattern: &PathPatternMatch<'_>,
 ) -> MatchResult {
     let PathPatternMatch {
@@ -1638,7 +1650,7 @@ fn match_path_with_pattern(
     // 因为 require_literal_separator=true，* 只匹配单段，** 匹配多段，
     // pattern.matches_with() 本身已正确处理两种情况，无需截断 pattern
     let file_parts: Vec<&str> = file_path.split('/').filter(|s| !s.is_empty()).collect();
-    if matches_ancestor(&file_parts, path_pattern) {
+    if ancestor_match.unwrap_or_else(|| matches_ancestor(&file_parts, path_pattern)) {
         return MatchResult::Match(MatchAddon::Path);
     }
 

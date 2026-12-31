@@ -2,7 +2,7 @@
 use tracing::trace;
 
 use super::{
-    FilterExpression, FilterInput, FilterMode, evaluate_filter, excluded_entry_decision,
+    Evaluation, FilterExpression, FilterInput, FilterMode, excluded_entry_decision,
     included_entry_decision, pruning,
 };
 
@@ -31,14 +31,15 @@ pub(super) fn decide(
     now_epoch: i64,
 ) -> (bool, bool, bool) {
     let is_dir = input.file_type == Some("dir");
-    if let Some(decision) = exclude(exclude_expressions, &input, now_epoch, is_dir) {
+    let mut ctx = Evaluation::new(input, now_epoch, match_expressions);
+    if let Some(decision) = exclude(exclude_expressions, &mut ctx, is_dir) {
         // A hidden directory can still be pruned by a date constraint. Only the
         // full include can prove that no other branch admits descendants.
         if decision.1
             && let Some(expr) = match_expressions
             && expr.root.has_directory_date()
             && matches!(
-                evaluate_filter(expr, &input, now_epoch),
+                expr.evaluate(&mut ctx, FilterMode::Include),
                 super::MatchResult::MisMatch(super::MisMatchAddon::FullPathNotMatch)
             )
         {
@@ -46,13 +47,7 @@ pub(super) fn decide(
         }
         return decision;
     }
-    if let Some(decision) = include(
-        match_expressions,
-        exclude_expressions,
-        &input,
-        now_epoch,
-        is_dir,
-    ) {
+    if let Some(decision) = include(match_expressions, exclude_expressions, &mut ctx, is_dir) {
         return decision;
     }
     trace!(
@@ -62,14 +57,18 @@ pub(super) fn decide(
     (false, is_dir, true)
 }
 
-fn exclude(
-    expression: Option<&FilterExpression>,
-    input: &FilterInput<'_>,
-    now_epoch: i64,
+fn exclude<'a>(
+    expression: Option<&'a FilterExpression>,
+    ctx: &mut Evaluation<'a>,
     is_dir: bool,
 ) -> Option<(bool, bool, bool)> {
     let expr = expression?;
-    let match_result = expr.evaluate(input, now_epoch, FilterMode::Exclude);
+    // Files already treat every date leaf as true. Only a directory can
+    // contradict a date proof made at an ancestor skipped after a failure.
+    if is_dir && expr.root.has_directory_date() && ctx.excluded_by_ancestor(&expr.root) {
+        return Some((true, false, false));
+    }
+    let match_result = expr.evaluate(ctx, FilterMode::Exclude);
     trace!(
         "[filter::should_skip:FILTER-EXCLUDE] 黑名单匹配结果: expr={:?}, result={:?}",
         expr, match_result
@@ -80,12 +79,11 @@ fn exclude(
 fn include(
     expression: Option<&FilterExpression>,
     exclude: Option<&FilterExpression>,
-    input: &FilterInput<'_>,
-    now_epoch: i64,
+    ctx: &mut Evaluation<'_>,
     is_dir: bool,
 ) -> Option<(bool, bool, bool)> {
     let expr = expression?;
-    let match_result = evaluate_filter(expr, input, now_epoch);
+    let match_result = expr.evaluate(ctx, FilterMode::Include);
     trace!(
         "[filter::should_skip:FILTER-MATCH] 白名单匹配结果: expr={:?}, result={:?}, is_dir={}",
         expr, match_result, is_dir
