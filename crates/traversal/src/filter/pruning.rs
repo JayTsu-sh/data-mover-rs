@@ -112,13 +112,20 @@ fn covers_every_name(pattern: &str, may_be_empty: bool) -> bool {
     wildcard
 }
 
+// All leading globstars can consume zero directories. A fixed parent
+// binds a depth, even if the parent is the empty segment.
+fn has_fixed_parent(parts: &[PathSegment]) -> bool {
+    parts
+        .split_last()
+        .is_some_and(|(_, parents)| parents.iter().any(|part| part.0.as_str() != "**"))
+}
+
 impl PathShape {
     fn of(parts: &[PathSegment]) -> Self {
         let Some((last, parents)) = parts.split_last() else {
             return Self::Universal;
         };
-        let recursive_parents = parents.iter().all(|part| part.0.as_str() == "**");
-        if recursive_parents {
+        if !has_fixed_parent(parts) {
             let suffix = last.0.as_str();
             if suffix == "**" || (!parents.is_empty() && suffix == "*") {
                 return Self::Universal;
@@ -226,7 +233,7 @@ impl FilterASTNode {
                         *operator == CompareOp::Ne
                             && pattern.matches_with("", super::GLOB_MATCH_OPTIONS)
                     } else if *operator == CompareOp::Ne {
-                        possible_path_match(pattern_parts)
+                        possible_path_match(pattern.as_str(), pattern_parts)
                     } else {
                         FilterExpression::path_can_prune(pattern_parts)
                     }
@@ -305,15 +312,10 @@ fn possible_component(pattern: &str, extension: bool, may_be_empty: bool) -> boo
         })
 }
 
-// A single name, optionally after globstars, must match a visible
-// component. A Windows globstar can end inside a storage component.
-fn possible_path_match(parts: &[PathSegment]) -> bool {
-    let Some((last, parents)) = parts.split_last() else {
-        return true;
-    };
-    (cfg!(windows) && !parents.is_empty())
-        || parents.iter().any(|part| part.0.as_str() != "**")
-        || possible_component(last.0.as_str(), false, true)
+// Keep the original pattern so a Windows globstar can consume a
+// backslash within a name. Its suffix still needs a possible character.
+fn possible_path_match(pattern: &str, parts: &[PathSegment]) -> bool {
+    has_fixed_parent(parts) || possible_component(pattern, false, true)
 }
 
 impl FilterCondition {
@@ -374,7 +376,7 @@ impl FilterCondition {
                 // before another recursive suffix, even without a full match.
                 if !check_root
                     && matches!(shape, PathShape::Component | PathShape::RecursiveName)
-                    && !possible_path_match(pattern_parts)
+                    && !possible_path_match(pattern.as_str(), pattern_parts)
                 {
                     if !negative {
                         effects.exclusion = Never;
@@ -451,9 +453,7 @@ impl FilterExpression {
                     // Even a literal a/b used to inherit through a//b. A saved
                     // cursor cannot tell us whether an opaque key has been crossed.
                     FilterCondition::Path { pattern_parts, .. }
-                        if pattern_parts.split_last().is_some_and(|(_, prefix)| {
-                            prefix.iter().any(|part| part.0.as_str() != "**")
-                        }) =>
+                        if has_fixed_parent(pattern_parts) =>
                     {
                         if cfg!(windows) {
                             13

@@ -83,8 +83,8 @@ impl FilterASTNode {
                 Self::And(left, right, _) | Self::Or(left, right, _) => {
                     let and = matches!(node, Self::And(..));
                     mode = child_mode(mode, and);
-                    // Common leaf pairs and a decisive first condition need
-                    // no allocation on the per-entry path.
+                    // A leaf pair or decisive left leaf needs no new frame.
+                    // A left-deep chain already has pending right branches.
                     if let Self::Condition(first) = left.as_ref() {
                         let value = leaf(first, mode);
                         if settled(mode, and, &value, right) {

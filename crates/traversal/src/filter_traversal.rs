@@ -593,6 +593,9 @@ mod tests {
         for (pattern, version) in [
             (".data-mover-*", 2),
             ("[z-a]", 2),
+            ("**/[z-a]", 2),
+            ("**/[/-/]", 6),
+            ("**/[z-a].data-mover-*", 2),
             ("[/-/]", 6),
             ("**/.data-mover-*", if cfg!(windows) { 7 } else { 2 }),
             ("*.data-mover-*", 7),
