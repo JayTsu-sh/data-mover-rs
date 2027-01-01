@@ -699,6 +699,7 @@ async fn filter_date_exclusions_survive_failed_observations_and_resume()
                     panic!("{outcome:?}")
                 };
                 assert!(done.totals.is_balanced());
+                crate::filter_traversal::assert_session_paths(&paths, done.totals.emitted);
                 assert_eq!(done.totals.failed_children, u64::from(fail));
                 assert_eq!(done.totals.pruned_dirs, u64::from(prune));
                 assert_eq!(items.iter().any(|item| matches!(item, TraversalItem::Failure(f) if f.path.as_str() == "20240101")),fail);
@@ -708,15 +709,14 @@ async fn filter_date_exclusions_survive_failed_observations_and_resume()
                 for (index, checkpoint) in saved {
                     let (suffix, resumed) =
                         super::events::drain(source.traverse(make().resume_from(checkpoint))).await;
-                    assert!(
-                        matches!(resumed, TraversalOutcome::Completed(c) if c.totals.is_balanced())
-                    );
-                    assert_no_loss(
-                        &entry_paths(&items[..index]),
-                        &entry_paths(&suffix),
-                        &full,
-                        rule,
-                    );
+                    let TraversalOutcome::Completed(completion) = resumed else {
+                        panic!("{resumed:?}")
+                    };
+                    assert!(completion.totals.is_balanced());
+                    let mut tail = entry_paths(&suffix);
+                    tail.sort();
+                    crate::filter_traversal::assert_session_paths(&tail, completion.totals.emitted);
+                    assert_no_loss(&entry_paths(&items[..index]), &tail, &full, rule);
                 }
             }
         }

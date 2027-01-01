@@ -1,8 +1,8 @@
-# Filter DSL (filter.rs, 4849 行)
+# Filter DSL
 
 ## 这是什么
 
-`filter.rs` 是项目最大的单文件 (4849 行)，**不是简单的黑白名单**，是一个**剪枝决策树**：
+`crates/traversal/src/filter.rs` 及其子模块负责条目选择与目录剪枝。
 
 > 给定当前条目和当前位置，回答"跳过 / 继续扫这层 / 子项还要不要过滤"。
 
@@ -295,25 +295,22 @@ YYYYMMDD 可用。九位或更长的纯数字即使超出整数范围也会报�
 
 ## 表达式形式
 
-```
-name matches "*.rs" AND size > 1M
-modified > -7d
-NOT (path contains "node_modules") AND extension = "ts"
-modified > "2024-01-01" AND modified < "2024-06-30"
+```text
+name == '*.rs' and size > 1048576
+modified < 7d
+path != '**/node_modules' and extension == ts
+modified >= '2024-01-01' and modified < '2024-07-01'
 ```
 
-支持的操作：`AND` / `OR` / `NOT` / `()` / `>` / `<` / `=` / `!=` / `matches` / `contains`。
+连接条件用小写 `and`、`or`，两边留空格。用括号分组。正文中的 AND 和 OR 表示逻辑关系。
+名称、路径和扩展名用 `==` 或 `!=` 匹配 glob。类型用这两个运算符比较 `file`、`dir` 或 `symlink`。
+大小按字节填写无符号整数，支持 `==`、`<`、`<=`、`>`、`>=`。
+时间比较见下文。表达式不支持单个等号、`NOT`、`matches` 或 `contains`。
 
 ## Lexer
 
-- 在文件前 ~400 行。
-- Token 类型：`Identifier`, `String`, `Number`, `Operator`, `LParen`, `RParen`, `Keyword`。
-- 错误：`StorageError::InvalidToken` / `MismatchedParentheses` / `InvalidFilterExpression`。
-
-新增 token 必须：
-1. 加 lexer 分支。
-2. 加 parser 分支。
-3. 加单测在 `mod tests` (filter.rs 内)。
+`Lexer::tokenize` 把输入转换为 `Condition`、`And`、`Or`、`LParen` 和 `RParen`。
+字段及其运算符由 `parse_condition` 解析。修改语法时须同步词法分析、解析器及单测。
 
 ## glob 匹配
 
@@ -331,22 +328,14 @@ const GLOB_MATCH_OPTIONS: glob::MatchOptions = glob::MatchOptions {
 
 ## 时间条件
 
-```rust
-enum ModifiedValue {
-    RelativeDays(f64),     // 例: -7d, +30d
-    AbsoluteEpoch(i64),    // Unix 秒
-}
-```
-
-- `RelativeDays(-7.0)` = "7 天内修改的"。
-- `AbsoluteEpoch(1704067200)` = "2024-01-01 UTC 之后修改的"。
-
-解析后，相对条件保留为 `RelativeDays`；`should_skip` 及未设时间基准的
-`DslTraversalFilter` 在每次求值时使用当前时间。调用方可用
-`DslTraversalFilter::with_time_anchor(unix_seconds)` 或 `should_skip_at` 固定本轮评估时间，
-包含、排除与全部子表达式共用该值，重试同一轮时复用。绝对日期
-解析为固定的 `AbsoluteEpoch`。因此，未固定基准时，同一表达式与同一份条目元数据在不同时间
-求值，相对条件的结果仍可能变化。
+- `modified < 7d` 比较从修改时刻到评估时刻的天数是否小于 7，等于 7 时不命中。
+  天数可以是小数，内部保留为 `RelativeDays(f64)`。本例中未来的修改时间也满足条件。
+- `modified >= '2024-01-01'` 将修改时间与 2024 年 1 月 1 日 UTC 零点比较，
+  包含边界。绝对时间转换为 `AbsoluteEpoch(i64)`，单位为秒。
+- `should_skip` 的第四个参数 `now_epoch` 传 `Some(unix_seconds)` 可以固定评估时间。
+  遍历调用方使用 `DslTraversalFilter::with_time_anchor(unix_seconds)`。同一轮的包含条件、
+  排除条件、全部子表达式和重试应复用同一时间基准。未指定时每次决策读取一次当前时间，
+  同一表达式与同一份元数据在不同时刻的相对日期判断可能变化。
 
 `DslTraversalFilter::selection_key()` 返回不含时间基准的有序解析树指纹，可由调用方
 持久化用于比较过滤选择。它不合并交换过顺序的布尔表达式，也不能单独证明任务绑定、
@@ -362,12 +351,8 @@ enum ModifiedValue {
 
 ## 目录名匹配
 
-`dir_matches_date_filter` 支持递归匹配目录命名模式：
-
-- `2024-01-*` 匹配 `2024-01-01`, `2024-01-15` 等子目录。
-- 用于按日期分桶的归档目录加速 (不进不可能匹配的目录)。
-
-修改这个函数前先看现有 4-5 种命名模式的处理。
+`path == '**/2024-01-*'` 按路径拼写匹配，后代可以继承已匹配的祖先。
+通配符不验证日期是否合法。需要按日历比较或剪枝时使用 `dir_date` 并核对目录日期提取规则。
 
 ## 与遍历的关系
 
@@ -382,8 +367,8 @@ S3 的键 `p/d/`（目录 `p/d` 自己的对象，有没有内容都算）是 `p
 `size` / `modified` 来自列举，扩展名按 `d` 算（`x.tar/` 的扩展名是 `tar`）。所以：
 
 - `type == "file"` 会匹配到文件夹标记；`size > 0` 把有内容的目录对象与纯标记分开；`type == "dir"` 不匹配它。
-- `name == "d"` 同时命中目录 `p/d` 与它的对象 `p/d/`；`path` 的 glob（如 `p/d/*`）可能也命中 `p/d/` 本身
-  （`*` 可以匹配空串）—— 写路径条件时注意。
+- `name == "d"` 同时命中目录 `p/d` 与它的对象 `p/d/`。路径求值会去掉尾部斜杠，所以
+  `path == 'p/d'` 可命中两者，`path == 'p/d/*'` 不能直接命中 `p/d/`。
 - filter 剪掉 `p/d`（不下钻）时 `p/d/` 跟着不列；`p/d` 被隐藏但仍下钻时，`p/d/` 按它自己的条件判定。
 - 三元组本身没变（规则 F1 不触发）。
 
@@ -400,7 +385,7 @@ S3 的键 `p/d/`（目录 `p/d` 自己的对象，有没有内容都算）是 `p
 | 散写 glob 选项 | 必须用 `GLOB_MATCH_OPTIONS` |
 | 三元组某一元改了忘了对应另两元 | PR 描述必须列三元组组合表 |
 | 时间字符串 timezone 默认 | 默认 UTC，文档化 |
-| `dir_matches_date_filter` 递归边界 | 加单测覆盖 `2024-*` vs `2024-01-*` 区别 |
+| 路径 glob 与目录日期边界 | 加单测覆盖 `2024-*` vs `2024-01-*` 区别 |
 | 大表达式 stack overflow | 平铺链覆盖解析、指纹、短路、祖先、共享释放。括号嵌套仍依赖递归解析，未保证任意深度 |
 
 ## 改 filter.rs 时
@@ -413,11 +398,11 @@ S3 的键 `p/d/`（目录 `p/d` 自己的对象，有没有内容都算）是 `p
 
 ## 拆分候选
 
-filter.rs 4849 行可拆为：
+后续拆分可按以下职责评估。
 - `filter/lexer.rs` — token 化 (~400 行)。
 - `filter/parser.rs` — AST 构造。
 - `filter/eval.rs` — `should_skip` 三元组实现。
-- `filter/glob.rs` — `GLOB_MATCH_OPTIONS` + `dir_matches_date_filter`。
+- `filter/glob.rs` — `GLOB_MATCH_OPTIONS` 和路径模式匹配。
 - `filter/time.rs` — `ModifiedValue` + 时间表达式。
 
 拆分前调 `architect` agent 出 PLAN，确保不破坏对外 API。
