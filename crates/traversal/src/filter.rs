@@ -1647,7 +1647,7 @@ fn split_glob_components(pattern: &str) -> Vec<String> {
 /// - `file_type`: 文件类型，可选值为"file"、"dir"或"symlink"
 /// - `pattern`: 预编译的 glob Pattern
 /// - `raw_value`: 原始 pattern 字符串（用于日志）
-/// - `pattern_parts`: 按 '/' 分割后的各段
+/// - `pattern_parts`: 按平台 glob 分隔符分割后的各段
 /// - `fixed_depth`: 首个双星号前的固定段数
 /// - `has_double_wildcard`: 是否含 **
 struct PathPatternMatch<'a> {
@@ -1669,6 +1669,11 @@ fn single_component_start(path: &str, pattern: &Pattern) -> Option<usize> {
     let leading = path.len() - named.len();
     (!first.is_empty() && pattern.matches_with(first, GLOB_MATCH_OPTIONS))
         .then_some(leading + first.len() + usize::from(leading != 0))
+}
+
+// A glob boundary inside an object name is never a directory boundary.
+fn storage_boundary(path: &str, end: usize) -> bool {
+    end == path.len() || path.as_bytes()[end] == b'/'
 }
 
 // Prefixes borrow the original key. An empty component consumes a segment
@@ -1707,9 +1712,7 @@ fn first_matching_prefix(
             .map(|(i, _)| i)
             .chain([path.len()])
             .nth(parts.len() - 1)?;
-        return (end == path.len() || path.as_bytes()[end] == b'/')
-            .then_some(end)
-            .filter(matches);
+        return storage_boundary(path, end).then_some(end).filter(matches);
     }
     let min = parts.iter().filter(|part| part.0.as_str() != "**").count();
     let skip = if cfg!(windows) && path.contains('\\') {
@@ -1750,6 +1753,12 @@ impl FixedPrefix {
             }
             self.depth += 1;
             self.offset += name.len() + 1;
+            if self.depth == parts.len() && !storage_boundary(path, self.offset - 1) {
+                // The fixed pattern ends inside a storage name. No current
+                // or later ancestor can inherit a match at this position.
+                self.disjoint = true;
+                break;
+            }
             self.empty_segment |= name.is_empty();
             differs |= !part.matches_with(name, GLOB_MATCH_OPTIONS);
             if differs && !name.is_empty() {
@@ -1776,7 +1785,7 @@ fn match_directory_prefix(file_path: &str, path_pattern: &PathPatternMatch<'_>) 
     }
     // Once a fixed-length pattern misses a named boundary, it cannot
     // match deeper. Only an unnamed boundary needs the full negative proof.
-    let mut names = file_path.split_terminator('/');
+    let mut names = file_path.split_terminator(std::path::is_separator);
     if recursive.is_empty()
         && let Some(last) = names.nth(fixed.len().saturating_sub(1))
         && (!path_pattern.negative || fixed.len() == 1 || !last.is_empty())
@@ -1793,7 +1802,10 @@ fn match_directory_prefix(file_path: &str, path_pattern: &PathPatternMatch<'_>) 
         || recursive.get(1).is_some_and(|PathSegment(suffix)| {
             names.nth(fixed.len()).is_some()
                 && !suffix.matches_with(
-                    file_path.rsplit('/').next().unwrap_or(file_path),
+                    file_path
+                        .rsplit(std::path::is_separator)
+                        .next()
+                        .unwrap_or(file_path),
                     GLOB_MATCH_OPTIONS,
                 )
         })

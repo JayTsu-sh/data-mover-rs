@@ -341,3 +341,42 @@ fn glob_separator_respects_real_ancestor_boundaries() {
     let f = parse_filter_expression("path == 'a/b'").assert_value("fixed");
     assert!(!reaches_file(&f, None, r"a/b\c/file", None));
 }
+
+#[test]
+fn glob_separator_preserves_directory_emission_and_failed_parent_proofs() {
+    let directory = |rule: &str, path: &str| {
+        let exclude = parse_filter_expression(rule).assert_value("exclude");
+        should_skip(
+            None,
+            Some(&exclude),
+            FilterInput {
+                file_type: Some("dir"),
+                file_name: path.rsplit('/').next(),
+                file_path: Some(path),
+                ..FilterInput::default()
+            },
+            Some(1_800_000_000),
+        )
+    };
+    for rule in [
+        "path != 'a/20240101' and dir_date == 20240101",
+        "dir_date == 20240101 and path != 'a/20240101'",
+    ] {
+        for parent in [r"a/20240101\b", r"a/20240101\b\x", "a/20240101-extra"] {
+            assert_eq!(directory(rule, parent), (true, false, false));
+            assert_eq!(
+                directory(rule, &format!("{parent}/20240501")),
+                (true, false, false)
+            );
+        }
+    }
+    for path in [r"a\b\c", r"a/b\c"] {
+        assert_eq!(directory("path == 'a/b'", path), (false, true, true));
+        assert_eq!(directory("path != 'a/b'", path), (true, false, false));
+    }
+    for path in ["a/b/x", r"a\b/x", r"a/b\x", r"a\b\x"] {
+        let same = cfg!(windows) || !path.contains('\\');
+        assert_eq!(directory("path == 'a/b/**/c'", path), (false, true, true));
+        assert_eq!(directory("path != 'a/b/**/c'", path), (true, same, same));
+    }
+}

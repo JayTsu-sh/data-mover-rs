@@ -346,7 +346,7 @@ impl FilterExpression {
                     }) =>
                 {
                     if cfg!(windows) {
-                        10
+                        11
                     } else {
                         8
                     }
