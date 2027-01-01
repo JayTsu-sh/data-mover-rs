@@ -59,20 +59,18 @@ fn component_pattern(mut pattern: &str) -> &str {
 
 // glob consumes a character range as one specifier. Empty (reversed)
 // ranges supply no candidates. Character classes cannot match separators.
-fn forbidden_set(chars: &str, extension: bool) -> bool {
-    let forbidden = |c| std::path::is_separator(c) || (extension && c == '.');
+fn class_all(chars: &str, accepts: impl Fn(char) -> bool) -> bool {
     let mut chars = chars.chars();
     while let Some(start) = chars.next() {
         let mut tail = chars.clone();
         if let (Some('-'), Some(end)) = (tail.next(), tail.next()) {
             chars = tail;
-            // Only '.' and '/' are adjacent forbidden characters.
-            if start <= end
-                && (!forbidden(start) || !forbidden(end) || u32::from(end) - u32::from(start) > 1)
-            {
+            // Each predicate accepts only a few characters, so even a
+            // full Unicode range short-circuits after a handful of steps.
+            if !(start..=end).all(&accepts) {
                 return false;
             }
-        } else if !forbidden(start) {
+        } else if !accepts(start) {
             return false;
         }
     }
@@ -103,7 +101,7 @@ fn covers_every_name(pattern: &str, may_be_empty: bool) -> bool {
             && !atom
                 .strip_prefix("[!")
                 .and_then(|s| s.strip_suffix(']'))
-                .is_some_and(|s| forbidden_set(s, false))
+                .is_some_and(|s| class_all(s, std::path::is_separator))
         {
             return false;
         }
@@ -250,15 +248,44 @@ impl FilterASTNode {
     }
 }
 
+// Listings hide transfer artifacts before the traversal adapter sees them.
+// Only prove this for a forced prefix. On Windows a recursive prefix can
+// consume a backslash within a visible storage name.
+fn forces_artifact_name(pattern: &str) -> bool {
+    use data_mover_storage_core::storage::artifacts::ARTIFACT_PREFIX;
+
+    let mut atoms = super::glob_atoms(if cfg!(windows) {
+        pattern
+    } else {
+        component_pattern(pattern)
+    });
+    ARTIFACT_PREFIX.chars().all(|expected| {
+        atoms.next().is_some_and(|(_, atom)| {
+            if let Some(class) = atom.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                !class.starts_with('!')
+                    && class_all(class, |c| std::path::is_separator(c) || c == expected)
+            } else {
+                atom.starts_with(expected)
+            }
+        })
+    })
+}
+
 // A literal slash is impossible in a storage name, except on Windows
 // where glob can also match a backslash. A character class cannot match
 // either separator. Extensions never contain a literal dot.
 fn possible_component(pattern: &str, extension: bool, may_be_empty: bool) -> bool {
+    if !extension && forces_artifact_name(pattern) {
+        return false;
+    }
     let pattern = component_pattern(pattern);
     (may_be_empty || !pattern.is_empty())
         && super::glob_atoms(pattern).all(|(_, atom)| {
             if let Some(class) = atom.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                class.starts_with('!') || !forbidden_set(class, extension)
+                class.starts_with('!')
+                    || !class_all(class, |c| {
+                        std::path::is_separator(c) || (extension && c == '.')
+                    })
             } else {
                 !(atom == "/" && !cfg!(windows) || atom == "." && extension)
             }

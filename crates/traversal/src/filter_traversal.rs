@@ -593,6 +593,10 @@ mod tests {
         let mut impossible = vec![
             "name == ''",
             "name == '[/-/]'",
+            "name == '.data-mover-stage'",
+            "name == '.data-mover-*'",
+            "name == '[.]data-mover-*'",
+            "name == '.data-mover[-]*'",
             "extension == '[.-/]'",
             "extension == '[z-a]'",
             "size < 0",
@@ -643,7 +647,15 @@ mod tests {
 
     #[test]
     fn possible_directory_matches_still_require_isolation() {
+        let nested = filter(Some("path == keep"), Some("name == '**/.data-mover-*'"));
+        let version = if cfg!(windows) { 7 } else { 2 };
+        assert_eq!(nested.selection_key(), &key_for_version(&nested, version));
         for rule in [
+            "name == 'x.data-mover-*'",
+            "name == '*.data-mover-*'",
+            "name == '.data-mover'",
+            "name == '[.x]data-mover-*'",
+            "name != '.data-mover-*'",
             "extension == ''",
             "name == '**/'",
             "extension == '[.-0]'",
