@@ -31,6 +31,27 @@ fn modified_request() -> TraversalRequest {
         .observation_plan(ObservationPlan::default().with_timestamps(ObservationMode::InlineOnly))
 }
 
+// Subscribers can coalesce every update, including the last attempt before refusal.
+async fn assert_refused_activity(
+    mut updates: watch::Receiver<TraversalRecoveryState>,
+    attempt: u64,
+) {
+    tokio::time::timeout(policy().recovery_window, async {
+        while updates.changed().await.is_ok() {
+            assert!(matches!(
+                *updates.borrow_and_update(),
+                TraversalRecoveryState::Recovering { .. }
+            ));
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        *updates.borrow(),
+        TraversalRecoveryState::Recovering { attempt: last, .. } if last == attempt
+    ));
+}
+
 #[tokio::test(start_paused = true)]
 async fn reconnect_refuses_missing_fields_before_probing_or_reporting_success() {
     for resume in [
@@ -54,6 +75,7 @@ async fn reconnect_refuses_missing_fields_before_probing_or_reporting_success() 
                 reconnect(new),
             )
             .unwrap();
+            let updates = status.subscribe();
             let mut resumed = 0;
             while let Some(item) = session.next_item(&mut Vec::new()).await {
                 if matches!(item, TraversalItem::Resumed(_)) {
@@ -68,6 +90,8 @@ async fn reconnect_refuses_missing_fields_before_probing_or_reporting_success() 
                     )
                 ))
             );
+            assert_refused_activity(updates, 1).await;
+            assert_refused_activity(status.subscribe(), 1).await;
             assert_eq!((after.listings.load(Ordering::Relaxed), resumed), (0, 0));
             assert_eq!(after.stats.load(Ordering::Relaxed), 0);
             assert_eq!(
@@ -106,23 +130,24 @@ async fn controlled_reconnect_compares_effective_time_support() {
     }
 }
 
+#[derive(Debug)]
+struct NeedsAccessAndModification;
+
+impl TraversalFilter for NeedsAccessAndModification {
+    fn required_metadata(&self) -> MetadataRequirements {
+        MetadataRequirements::NONE
+    }
+    fn required_timestamp_fields(&self) -> TimestampFields {
+        TimestampFields::MODIFIED.with(TimestampField::Accessed)
+    }
+    fn decide(&self, _: &TraversalCandidate<'_>) -> TraversalDecision {
+        unreachable!("all listings fail before delivering a candidate")
+    }
+}
+
 // A second reset must not let a later connection reuse the previous admission.
 #[tokio::test(start_paused = true)]
 async fn every_probe_checks_all_fields_before_reading_the_failed_page() {
-    #[derive(Debug)]
-    struct NeedsAccessAndModification;
-    impl TraversalFilter for NeedsAccessAndModification {
-        fn required_metadata(&self) -> MetadataRequirements {
-            MetadataRequirements::NONE
-        }
-        fn required_timestamp_fields(&self) -> TimestampFields {
-            TimestampFields::MODIFIED.with(TimestampField::Accessed)
-        }
-        fn decide(&self, _: &TraversalCandidate<'_>) -> TraversalDecision {
-            unreachable!("all listings fail before delivering a candidate")
-        }
-    }
-
     let (initial, _) = fixture_with_capabilities(vec![Err(network_failure())], None, supported());
     let (broken, first) =
         fixture_with_capabilities(vec![Err(network_failure())], None, supported());
@@ -154,6 +179,7 @@ async fn every_probe_checks_all_fields_before_reading_the_failed_page() {
             TraversalConfigurationError::UnsupportedTimestampField(TimestampField::Accessed)
         ))
     );
+    assert_refused_activity(status.subscribe(), 2).await;
     assert_eq!(first.listings.load(Ordering::Relaxed), 1);
     assert_eq!(second.listings.load(Ordering::Relaxed), 0);
     assert_eq!(
@@ -449,9 +475,12 @@ async fn ordinary_recovery_refuses_a_downgrade_during_the_probe_before_reporting
             reconnect(new),
         )
         .unwrap();
-        while let Some(item) = session.next_item(&mut Vec::new()).await {
-            assert!(!matches!(item, TraversalItem::Resumed(_)));
-        }
+        let drain = async {
+            while let Some(item) = session.next_item(&mut Vec::new()).await {
+                assert!(!matches!(item, TraversalItem::Resumed(_)));
+            }
+        };
+        tokio::join!(drain, assert_refused_activity(status.subscribe(), 1));
         assert_eq!(
             session.finish().await,
             Err(TraversalTerminalFailure::Configuration(

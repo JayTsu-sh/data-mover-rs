@@ -86,6 +86,11 @@ impl TraversalRecoveryStatus {
     }
 
     /// Observes recovery independently of traversal output backpressure.
+    ///
+    /// This watch coalesces activity and retains its last value after closure. For example,
+    /// a rejected replacement can leave `Recovering` as the last activity without publishing
+    /// a network failure. Stop observing when `changed()` returns an error. Drain the item
+    /// stream independently and use [`TraversalSession::finish`] for the session outcome.
     #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<TraversalRecoveryState> {
         self.state.clone()

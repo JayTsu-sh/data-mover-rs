@@ -435,11 +435,15 @@ and `all_versions_bytes` counts all stored versions (or the file's size without 
 
 ### Scan checkpoints
 
-`Resumable::On` emits checkpoints around its configured interval and on early termination;
-`resume_from` restarts from a checkpoint only when its fingerprint matches the backend, root,
-filter, observation plan, depth, order and connected history capability. Checkpoint format v2
-rejects old versions. The fingerprint uses the caller's filter digest; it is not inferred from a
-trait object. The checkpoint is deliberately conservative: replay is allowed, omission is not.
+`Resumable::On` emits checkpoints around its configured interval and on early termination.
+`resume_from` requires a supported checkpoint version and a matching fingerprint. The fingerprint
+binds the backend identity, listing semantics, root, depth, order, directory object options and
+object history options.
+For a filtered scan it also binds the filter's `resume_key()`, any explicitly required timestamp
+fields and the observation modes of the families the filter depends on. A field requirement
+implies a dependency on the timestamps family. Changes to unrelated observation modes still
+undergo admission checks but leave the fingerprint unchanged. The filter supplies the key for
+its decision logic. Resume may replay entries and must never skip them.
 Blocks advances only beyond delivered blocks; Unordered records queued and active directories.
 An oversized frontier disables checkpoint emission rather than recording incomplete progress.
 

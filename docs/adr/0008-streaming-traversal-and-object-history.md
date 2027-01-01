@@ -83,6 +83,10 @@ The probe may update the role's capability cache. After a successful probe, admi
 again before reporting recovery. Replay uses that final snapshot, even when draining the old
 output delays handoff. A refusal at either check ends the attempt with a configuration error.
 It produces no `Resumed` event, successful recovery count or terminal network failure.
+The recovery watch describes activity. After closure, its last value can still be `Recovering`.
+Observers stop when `changed()` returns an error. Consumers drain the item stream independently
+and use `TraversalSession::finish()` to distinguish configuration refusal, cancellation and failure.
+
 Consumer-completed traversal uses one metadata capability snapshot for admission, observation
 policy and all subsequent reconnects. Inline decisions and additional reads use the admitted
 capabilities with the current role. A disconnected role may invalidate its cached capabilities.
