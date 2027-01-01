@@ -657,6 +657,28 @@ async fn filter_disjoint_glob_prefix_never_lists_deeper_children() -> TestResult
 }
 
 #[tokio::test]
+async fn filter_glob_separator_preserves_object_keys_and_checkpoints() -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    for key in [r"a\b/c", "a/b/c", "x/y"] {
+        put(&protocol, key, b"1").await?;
+    }
+    protocol.listing().page_size = 1;
+    for rule in [
+        "path == 'a/b/c' or path == 'x/y'",
+        "path == 'x/y' or path == 'a/b/c'",
+        "path == 'a/b/**/c' or path == 'x/y'",
+    ] {
+        let (files, pruned) = if cfg!(windows) {
+            (&["a/b/c", r"a\b/c", "x/y"][..], 0)
+        } else {
+            (&["a/b/c", "x/y"][..], 1)
+        };
+        check_filter_and_resume(&protocol, Some(rule), None, files, 4, pruned).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn filter_slash_in_a_character_class_preserves_files_across_checkpoints() -> TestResult {
     let protocol = Arc::new(MemoryS3::default());
     for key in ["a/main.rs", "a/extra.log", "second/y"] {

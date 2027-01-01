@@ -55,6 +55,7 @@ pub struct DslTraversalFilter {
 /// v7 binds path pruning behind a hidden directory and UTC day comparisons
 /// through the epoch day. v8 binds lossless multi-component path matching.
 /// v9 binds corrected root inheritance and named negative prefix proofs.
+/// v10 isolates Windows fixed prefixes whose glob and storage depths can differ.
 /// The checkpoint encoding is unchanged.
 fn selection_key(
     match_expressions: Option<&FilterExpression>,
@@ -531,9 +532,20 @@ mod tests {
 
     #[test]
     fn directory_field_domains_preserve_compatible_progress() {
-        let mut impossible = vec!["size < 0", "size > 18446744073709551615"];
+        let mut impossible = vec![
+            "size < 0",
+            "size > 18446744073709551615",
+            "extension == '*.zip'",
+            "extension == 'a.b'",
+        ];
         if !cfg!(windows) {
-            impossible.extend(["name != '*'", "name != '?*'", "extension != '*'"]);
+            impossible.extend([
+                "name != '*'",
+                "name != '?*'",
+                "extension != '*'",
+                "name == 'a/b'",
+                "extension == 'a/b'",
+            ]);
         }
         for leaf in impossible {
             for rule in [
@@ -566,6 +578,11 @@ mod tests {
             "size == 42",
             "name != 'a*'",
             "extension != '?*'",
+            "extension == zip",
+            "extension == '[.z]ip'",
+            "name == '[a/]*'",
+            "name == '**/drop'",
+            "extension == '**/zip'",
             "extension == '*'",
             "type == dir",
             "name == '*'",
@@ -597,6 +614,9 @@ mod tests {
         }
     }
 
+    const FIXED: u8 = if cfg!(windows) { 10 } else { 8 };
+    const NEGATED_FIXED: u8 = if cfg!(windows) { 10 } else { 9 };
+
     #[test]
     fn recursive_directory_effects_preserve_unaffected_checkpoints() {
         for (include, exclude, version) in [
@@ -608,7 +628,7 @@ mod tests {
             ("path == keep", "path == '**/drop' or type == dir", 7),
             ("path == keep", "path != '**/drop'", 7),
             ("path != '*'", "path == '**/drop'", 7),
-            ("path == keep", "path == 'drop/**/other'", 8),
+            ("path == keep", "path == 'drop/**/other'", FIXED),
         ] {
             let f = filter(Some(include), Some(exclude));
             assert_eq!(
@@ -622,8 +642,8 @@ mod tests {
     #[test]
     fn prefix_versions_require_a_live_directory_branch() {
         for (include, exclude, version) in [
-            ("name != skip", "type == file and path != 'keep/5'", 8),
-            ("name != skip", "path != 'keep/5' and type == file", 8),
+            ("name != skip", "type == file and path != 'keep/5'", FIXED),
+            ("name != skip", "path != 'keep/5' and type == file", FIXED),
             (
                 "name != skip",
                 "type == file and path == keep and dir_date == 20240101",
@@ -637,15 +657,23 @@ mod tests {
             (
                 "name != skip",
                 "(path != 'keep/5' and type == file) or name == a",
-                8,
+                FIXED,
             ),
             (
                 "name != skip",
                 "(type == file or type == symlink) and path != 'keep/5'",
-                8,
+                FIXED,
             ),
-            ("name != skip", "type == dir and path != 'keep/5'", 9),
-            ("name != skip", "type == file or path != 'keep/5'", 9),
+            (
+                "name != skip",
+                "type == dir and path != 'keep/5'",
+                NEGATED_FIXED,
+            ),
+            (
+                "name != skip",
+                "type == file or path != 'keep/5'",
+                NEGATED_FIXED,
+            ),
             (
                 "path == '/'",
                 "path == '/' and dir_date == 20240101 and type == file",
@@ -687,14 +715,22 @@ mod tests {
                 9,
             ),
             ("path == keep", "path == keep and dir_date == 20240101", 9),
-            ("type == dir", "path != 'a/x/*' and dir_date == 20240101", 9),
-            ("type == dir", "path != '*/a'", 9),
-            ("type == dir", "path == 'a/x/*' and dir_date == 20240101", 8),
+            (
+                "type == dir",
+                "path != 'a/x/*' and dir_date == 20240101",
+                NEGATED_FIXED,
+            ),
+            ("type == dir", "path != '*/a'", NEGATED_FIXED),
+            (
+                "type == dir",
+                "path == 'a/x/*' and dir_date == 20240101",
+                FIXED,
+            ),
             ("type == dir", "path != keep and dir_date == 20240101", 6),
             (
                 "type == dir",
                 "path != 'keep/**/c' and dir_date == 20240101",
-                9,
+                NEGATED_FIXED,
             ),
             (
                 "type == dir",
@@ -735,7 +771,7 @@ mod tests {
             (
                 Some("path == keep"),
                 Some("type == file or path == 'keep/tmp'"),
-                8,
+                FIXED,
             ),
             (
                 Some("path == keep"),
@@ -744,9 +780,13 @@ mod tests {
             ),
             (Some("path == '**/c'"), None, 2),
             (None, Some("path != '**/c'"), 4),
-            (Some("path == 'a/b'"), None, 8),
-            (Some("path == 'a/*/*/c' or path == x"), None, 8),
-            (Some("path == 'a//b/c' or path == x"), Some("name == b"), 8),
+            (Some("path == 'a/b'"), None, FIXED),
+            (Some("path == 'a/*/*/c' or path == x"), None, FIXED),
+            (
+                Some("path == 'a//b/c' or path == x"),
+                Some("name == b"),
+                FIXED,
+            ),
             (Some("modified > 7d"), None, 2),
             (None, Some("size > 10"), 2),
             (Some("name == a or type == file"), Some("path == tmp"), 2),
@@ -771,8 +811,8 @@ mod tests {
             (Some("name == a or dir_date <= 20240301"), None, 5),
             (Some("dir_date <= 20240301"), None, 5),
             (None, Some("dir_date == 20240301"), 6),
-            (Some("path == '[!/]*/*.rs'"), None, 8),
-            (None, Some("path != '[!/]*/*.rs'"), 9),
+            (Some("path == '[!/]*/*.rs'"), None, FIXED),
+            (None, Some("path != '[!/]*/*.rs'"), NEGATED_FIXED),
             (Some("(name == a and path == k) or path == logs"), None, 6),
             (
                 Some("name == a or (type == dir and (path == k or path == logs))"),
@@ -781,7 +821,7 @@ mod tests {
             ),
             (Some("path == k or (name == a and type == dir)"), None, 5),
             (None, Some("name == k or path == k"), 5),
-            (None, Some("path != 'keep/**/c'"), 8),
+            (None, Some("path != 'keep/**/c'"), FIXED),
             (None, Some("type == dir and path == keep"), 4),
             (Some("name == a or path == other"), Some("modified > 7d"), 5),
             (None, Some("modified > 7d or (name == k and path == k)"), 5),

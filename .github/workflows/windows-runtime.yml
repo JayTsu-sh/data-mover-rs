@@ -45,6 +45,10 @@ jobs:
           --test transfer_public_api
           --test hdfs_native_contract
           -- --test-threads=1
+      - name: Check traversal glob separators and resume keys
+        run: >-
+          cargo test --locked -p data-mover-traversal --lib --
+          --test-threads=1 glob_separator selection_keys_follow directory_field_domains
       - name: Save build cache even when runtime tests fail
         if: always() && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4

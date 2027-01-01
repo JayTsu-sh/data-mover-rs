@@ -1601,28 +1601,35 @@ impl FilterCondition {
     }
 }
 
-/// 输入已通过 `glob::Pattern` 校验。字符类可用 ! 取反，首个成员可以是字面量 ]。
-/// 只在字符类外切分，否则前缀检查和完整匹配会看到不同的目录层次。
+// Character classes can contain literal separators and dots. Pattern::new
+// has already checked the syntax, including leading ! and a literal first ].
+fn outside_classes(pattern: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut chars = pattern.char_indices().peekable();
+    std::iter::from_fn(move || {
+        while let Some((index, ch)) = chars.next() {
+            if ch != '[' {
+                return Some((index, ch));
+            }
+            chars.next_if(|&(_, c)| c == '!');
+            chars.next();
+            chars.find(|&(_, c)| c == ']');
+        }
+        None
+    })
+}
+
 fn split_glob_components(pattern: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut start = 0;
-    let mut chars = pattern.char_indices().peekable();
-    while let Some((index, ch)) = chars.next() {
-        match ch {
-            '[' => {
-                chars.next_if(|&(_, c)| c == '!');
-                chars.next();
-                chars.find(|&(_, c)| c == ']');
-            }
-            '/' => {
-                // Empty components are significant in the raw object key.
-                parts.push(pattern[start..index].to_owned());
-                start = index + 1;
-            }
-            _ => {}
+    for (index, ch) in outside_classes(pattern) {
+        if std::path::is_separator(ch) {
+            parts.push(pattern[start..index].to_owned());
+            start = index + 1;
         }
     }
-    if start < pattern.len() {
+    // The parser trimmed trailing storage slashes. A Windows backslash
+    // can still be the last character of an actual object name.
+    if !pattern.is_empty() {
         parts.push(pattern[start..].to_owned());
     }
     parts
@@ -1683,7 +1690,7 @@ fn first_matching_prefix(
     if path.is_empty() {
         return None;
     }
-    let mut ends = path
+    let ends = path
         .match_indices('/')
         .map(|(end, _)| end)
         .chain([path.len()]);
@@ -1692,11 +1699,25 @@ fn first_matching_prefix(
             && !path[..end].ends_with('/')
             && pattern.matches_with(&path[..end], GLOB_MATCH_OPTIONS)
     };
+    // Glob depth also counts backslashes on Windows. Only '/' denotes an
+    // actual ancestor of a storage key, even if a name contains backslashes.
     if !recursive {
-        return ends.nth(parts.len() - 1).filter(matches);
+        let end = path
+            .match_indices(std::path::is_separator)
+            .map(|(i, _)| i)
+            .chain([path.len()])
+            .nth(parts.len() - 1)?;
+        return (end == path.len() || path.as_bytes()[end] == b'/')
+            .then_some(end)
+            .filter(matches);
     }
     let min = parts.iter().filter(|part| part.0.as_str() != "**").count();
-    ends.skip(min.saturating_sub(1)).find(matches)
+    let skip = if cfg!(windows) && path.contains('\\') {
+        0
+    } else {
+        min.saturating_sub(1)
+    };
+    ends.skip(skip).find(matches)
 }
 
 // Both direct checks and date recovery advance the same fixed prefix.
@@ -1718,7 +1739,7 @@ impl FixedPrefix {
         let mut differs = false;
         for (PathSegment(part), name) in parts[self.depth..]
             .iter()
-            .zip(path[self.offset..].split('/'))
+            .zip(path[self.offset..].split(std::path::is_separator))
         {
             if part.as_str() == "**" {
                 // The remaining path contains a name. Only mismatches BEFORE

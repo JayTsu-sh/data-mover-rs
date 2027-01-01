@@ -189,6 +189,16 @@ impl FilterASTNode {
     }
 }
 
+// The last name never contains a storage slash, and its extension cannot
+// contain a dot. In a glob, **/ can consume zero components. On Windows a
+// literal slash can also match a backslash in an object name.
+fn possible_component(pattern: &str, extension: bool) -> bool {
+    !super::outside_classes(pattern).any(|(index, ch)| {
+        (extension && ch == '.')
+            || (!cfg!(windows) && ch == '/' && !pattern[..index].ends_with("**"))
+    })
+}
+
 impl FilterCondition {
     // Only the traversal adapter supplies these guarantees. A size comparison
     // is constant between its threshold and either end of the unsigned range.
@@ -199,6 +209,14 @@ impl FilterCondition {
             Self::Size { operator, value } => [0, *value, u64::MAX]
                 .into_iter()
                 .any(|size| operator.matches_size(size, *value)),
+            Self::Name {
+                operator: CompareOp::Eq,
+                pattern,
+            } => possible_component(pattern.as_str(), false),
+            Self::Extension {
+                operator: CompareOp::Eq,
+                pattern,
+            } => possible_component(pattern.as_str(), true),
             Self::Name {
                 operator: CompareOp::Ne,
                 pattern,
@@ -300,7 +318,11 @@ impl FilterExpression {
                         prefix.iter().any(|part| part.0.as_str() != "**")
                     }) =>
                 {
-                    8
+                    if cfg!(windows) {
+                        10
+                    } else {
+                        8
+                    }
                 }
                 FilterASTNode::Condition(FilterCondition::Path { pattern_parts, .. })
                     if pattern_parts
@@ -338,14 +360,12 @@ impl FilterExpression {
                 x.root.has_directory_date(),
             )
         });
-        if effects.as_ref().is_some_and(|plan| {
+        let changed_prefix = effects.as_ref().is_some_and(|plan| {
             plan.changed_prefix
                 || (plan.cached_root
                     && (include.is_some_and(|e| e.root.reads_root(false))
                         || exclude.is_some_and(|e| e.root.reads_root(true))))
-        }) {
-            return 9;
-        }
+        });
         // Previously hidden entries only consulted an include with dates. Other
         // path includes may have saved extra listings and failures in their totals.
         let included = include.map_or(2, |e| {
@@ -360,7 +380,9 @@ impl FilterExpression {
             visit(&e.root, FilterMode::Include, path_version)
         });
         let excluded = exclude.map_or(2, |e| visit(&e.root, FilterMode::Exclude, 2));
-        included.max(excluded)
+        included
+            .max(excluded)
+            .max(if changed_prefix { 9 } else { 2 })
     }
 }
 

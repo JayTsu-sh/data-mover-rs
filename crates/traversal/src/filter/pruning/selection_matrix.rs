@@ -309,3 +309,35 @@ fn all_named_components_keep_raw_and_relative_paths_reachable() {
         }
     }
 }
+
+#[test]
+fn glob_separator_respects_real_ancestor_boundaries() {
+    for (pattern, file) in [
+        (r"a\b/c", "a/b/c"),
+        (r"a\b/**/c", "a/b/c"),
+        ("a/b/c", r"a\b/c"),
+        ("a/b/c", r"a\b\c"),
+        ("a/b", r"a\b/extra/c"),
+        ("a/b/**/c", r"a\b/c"),
+        ("**/a/b", r"parent/a\b/c"),
+    ] {
+        let rule = format!("path == '{pattern}' or path == 'x/y'");
+        let f = parse_filter_expression(&rule).assert_value("include");
+        assert_eq!(
+            reaches_file(&f, None, file, None),
+            cfg!(windows),
+            "{rule} {file}"
+        );
+        let rule = format!("path != '{pattern}'");
+        let exclude = parse_filter_expression(&rule).assert_value("exclude");
+        let all = parse_filter_expression("type == file").assert_value("files");
+        assert_eq!(
+            reaches_file(&all, Some(&exclude), file, None),
+            cfg!(windows),
+            "{rule} {file}"
+        );
+    }
+    // A backslash inside a name cannot create an inheritable directory.
+    let f = parse_filter_expression("path == 'a/b'").assert_value("fixed");
+    assert!(!reaches_file(&f, None, r"a/b\c/file", None));
+}
