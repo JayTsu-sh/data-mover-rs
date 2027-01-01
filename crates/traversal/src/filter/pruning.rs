@@ -5,6 +5,17 @@ use super::{
 };
 
 impl CompareOp {
+    pub(super) fn matches_size(self, actual: u64, expected: u64) -> bool {
+        match self {
+            Self::Eq => actual == expected,
+            Self::Lt => actual < expected,
+            Self::Gt => actual > expected,
+            Self::Le => actual <= expected,
+            Self::Ge => actual >= expected,
+            Self::Ne => false,
+        }
+    }
+
     pub(super) fn matches_type(self, actual: &str, expected: &str) -> bool {
         match self {
             Self::Eq => actual == expected,
@@ -31,12 +42,12 @@ enum PathShape {
 // non-separators. A star supplies arbitrary length. At most one unrestricted
 // character may be required. Windows globs also split on backslashes, which
 // can occur inside an object name, so retain conservative pruning there.
-fn covers_every_name(pattern: &str) -> bool {
+fn covers_every_name(pattern: &str, may_be_empty: bool) -> bool {
     if cfg!(windows) || !pattern.contains('*') {
         return false;
     }
     let required = pattern.trim_matches('*');
-    required.is_empty() || required == "?" || required == "[!/]"
+    required.is_empty() || (!may_be_empty && matches!(required, "?" | "[!/]"))
 }
 
 impl PathShape {
@@ -50,7 +61,7 @@ impl PathShape {
             if suffix == "**" || (!parents.is_empty() && suffix == "*") {
                 return Self::Universal;
             }
-            if covers_every_name(suffix) {
+            if covers_every_name(suffix, false) {
                 return Self::EveryName;
             }
         }
@@ -190,6 +201,27 @@ impl FilterASTNode {
 }
 
 impl FilterCondition {
+    // Only the traversal adapter supplies these guarantees. A size comparison
+    // is constant between its threshold and either end of the unsigned range.
+    // An extension can be empty even on a named entry.
+    fn may_match_directory(&self, check_root: bool) -> bool {
+        match self {
+            Self::Type { operator, value } => operator.matches_type("dir", value),
+            Self::Size { operator, value } => [0, *value, u64::MAX]
+                .into_iter()
+                .any(|size| operator.matches_size(size, *value)),
+            Self::Name {
+                operator: CompareOp::Ne,
+                pattern,
+            } => !covers_every_name(pattern.as_str(), check_root),
+            Self::Extension {
+                operator: CompareOp::Ne,
+                pattern,
+            } => !covers_every_name(pattern.as_str(), true),
+            _ => true,
+        }
+    }
+
     fn directory_effects(&self, check_root: bool, dated: bool) -> DirectoryEffects {
         let mut effects = DirectoryEffects {
             exclusion: MayHide,
@@ -197,7 +229,7 @@ impl FilterCondition {
             cached_root: false,
         };
         match self {
-            Self::Type { operator, value } if !operator.matches_type("dir", value) => {
+            _ if !self.may_match_directory(check_root) => {
                 effects.exclusion = Never;
             }
             Self::Path {

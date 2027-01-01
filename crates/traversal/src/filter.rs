@@ -1251,18 +1251,10 @@ impl FilterExpression {
             FilterCondition::Modified { operator, value } => {
                 Self::evaluate_modified(*operator, value, modified_epoch, ctx.now_epoch)
             }
-            FilterCondition::Size { operator, value } => {
-                size.map_or(MatchResult::LazyMatch, |size| {
-                    MatchResult::from_bool(match operator {
-                        CompareOp::Eq => size == *value,
-                        CompareOp::Lt => size < *value,
-                        CompareOp::Gt => size > *value,
-                        CompareOp::Le => size <= *value,
-                        CompareOp::Ge => size >= *value,
-                        CompareOp::Ne => false,
-                    })
-                })
-            }
+            FilterCondition::Size { operator, value } => size
+                .map_or(MatchResult::LazyMatch, |size| {
+                    MatchResult::from_bool(operator.matches_size(size, *value))
+                }),
             FilterCondition::Extension { operator, pattern } => {
                 extension.map_or(MatchResult::LazyMatch, |extension| {
                     let is_match = pattern.matches_with(extension, GLOB_MATCH_OPTIONS);

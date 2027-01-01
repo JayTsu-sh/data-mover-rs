@@ -530,6 +530,54 @@ mod tests {
     }
 
     #[test]
+    fn directory_field_domains_preserve_compatible_progress() {
+        let mut impossible = vec!["size < 0", "size > 18446744073709551615"];
+        if !cfg!(windows) {
+            impossible.extend(["name != '*'", "name != '?*'", "extension != '*'"]);
+        }
+        for leaf in impossible {
+            for rule in [
+                leaf.to_owned(),
+                format!("type == file or {leaf}"),
+                format!("{leaf} or type == file"),
+                format!("type == dir and {leaf}"),
+                format!("({leaf} or type == file) and name == drop"),
+            ] {
+                let f = filter(Some("path == keep"), Some(&rule));
+                assert_eq!(f.selection_key(), &key_for_version(&f, 2), "{rule}");
+                assert_eq!(
+                    decide(&f, "drop", EntryKind::Directory, None, None),
+                    (false, false, false)
+                );
+            }
+            let live = format!("{leaf} or type == dir");
+            let f = filter(Some("path == keep"), Some(&live));
+            assert_eq!(f.selection_key(), &key_for_version(&f, 7), "{live}");
+        }
+    }
+
+    #[test]
+    fn possible_directory_matches_still_require_isolation() {
+        for rule in [
+            "size <= 0",
+            "size > 0",
+            "size < 1",
+            "size >= 18446744073709551615",
+            "size == 42",
+            "name != 'a*'",
+            "extension != '?*'",
+            "extension == '*'",
+            "type == dir",
+            "name == '*'",
+        ] {
+            let f = filter(Some("path == keep"), Some(rule));
+            assert_eq!(f.selection_key(), &key_for_version(&f, 7), "{rule}");
+        }
+        let root = filter(Some("path != '/'"), Some("name != '?*'"));
+        assert_eq!(root.selection_key(), &key_for_version(&root, 7));
+    }
+
+    #[test]
     fn partial_name_filters_still_isolate_changed_counts() {
         for pattern in ["?", "*??", "?*?", "*a*", "[!x]*", "a*", "*.txt"] {
             for (include, exclude) in [
