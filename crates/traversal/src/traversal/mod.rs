@@ -171,8 +171,9 @@ pub trait TraversalFilter: fmt::Debug + Send + Sync {
     fn required_metadata(&self) -> MetadataRequirements;
 
     /// Individual timestamp fields read by [`Self::decide`]. A traversal checks these against
-    /// the backend's [`crate::model::MetadataCapabilities`] before listing and refuses the
-    /// traversal when a field is not `Supported`. Any field implies a dependency on the
+    /// the backend's [`crate::model::MetadataCapabilities`] before the first listing and
+    /// refuses the traversal when a field is not `Supported`. See [`TraversalConfigurationError`]
+    /// for checks during recovery. Any field implies a dependency on the
     /// timestamps family and participates in the resume fingerprint. Return a stable set for
     /// the lifetime of this filter, including `Modified` for [`TraversalCandidate::modified`].
     /// The default is [`TimestampFields::NONE`] for filters that read no timestamps.
@@ -566,7 +567,8 @@ pub enum TraversalTerminalFailure {
     /// The request cannot resume from its checkpoint, or cannot be resumable at all; returned
     /// before any I/O.
     Resume(ResumeRefusal),
-    /// Invalid observation requirements, refused before listing or metadata I/O.
+    /// The source rejected the request at startup or during ordinary recovery.
+    /// See [`TraversalConfigurationError`] for when reads may already have occurred.
     Configuration(TraversalConfigurationError),
 }
 

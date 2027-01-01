@@ -115,6 +115,9 @@ impl TraversalRecoveryStatus {
 ///
 /// # Errors
 /// Rejects invalid operation deadlines or unavailable traversal roles before starting.
+/// After draining the stream, [`TraversalSession::finish`] can return
+/// [`TraversalTerminalFailure::Configuration`] even if earlier attempts delivered items.
+/// Ordinary recovery rechecks the replacement connection after a successful probe.
 pub fn recoverable_traversal(
     initial: &Storage,
     request: TraversalRequest,

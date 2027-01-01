@@ -103,7 +103,10 @@ NFS 和 HDFS 可读访问和修改时间。当前 NFS 适配器取到的 `ctime`
 过滤器通过 `required_timestamp_fields()` 声明读取的字段。包装器需转发依赖，组合过滤器取并集。
 声明任一时间字段就会引入 `Timestamps` 族依赖。显式省略该族时，遍历器优先报
 `OmittedFilterMetadata`。否则，任一字段为 `Unknown`、`Unsupported` 或 `NotApplicable`
-都会在列举前报 `UnsupportedTimestampField`，包括 `InlineOnly` 模式。
+都会在首次列举前报 `UnsupportedTimestampField`，包括 `InlineOnly` 模式。
+普通遍历重连时，先校验新连接的能力，再重试出错的读取操作。读取成功后再次校验，
+因为读取可能更新能力缓存。收到配置错误时，之前的连接可能已经交付了部分条目。
+被拒绝的新连接不会触发 `Resumed` 或增加成功恢复次数。
 断点指纹同时绑定字段集合和对应族的观察模式，字段改变时必须重新扫描。
 
 当前 DSL 只接入 `modified`。后续加入 `accessed` 时，在包含和排除表达式中收集

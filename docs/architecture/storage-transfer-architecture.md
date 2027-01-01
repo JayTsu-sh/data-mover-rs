@@ -365,10 +365,13 @@ traversal stays independent of any expression language.
 
 Filters declare the metadata families they read through `required_metadata()` and each timestamp
 field through `required_timestamp_fields()`. Wrappers forward both declarations. Any timestamp
-field implies the `Timestamps` family. Before listing, traversal rejects an omitted dependency
+field implies the `Timestamps` family. Before the first listing, traversal rejects an omitted dependency
 with `OmittedFilterMetadata` and leaves the caller's plan unchanged. It then checks each declared
 timestamp field against the connected metadata role. Only `Supported` passes this check, even for
-`InlineOnly`. Other states produce `UnsupportedTimestampField`.
+`InlineOnly`. Other states produce `UnsupportedTimestampField`. Ordinary recovery repeats these
+checks before probing the failed read and after a successful probe. A configuration error can
+therefore follow earlier deliveries. See [ADR 0008](../adr/0008-streaming-traversal-and-object-history.md)
+for the recovery and reporting rules.
 
 Decisions wait for the requested observations to settle. A completed observation can still lack
 an individual timestamp. For example, a filter can receive `modified: None` when an `InlineOnly`

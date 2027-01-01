@@ -7,7 +7,13 @@ use crate::model::{
 
 use super::TraversalRequest;
 
-/// A traversal configuration refused before listing or metadata I/O.
+/// A request the traversal source cannot satisfy.
+///
+/// Initial admission runs before listing or metadata I/O. During ordinary recovery,
+/// the traversal checks each replacement connection before probing the failed read
+/// and again after a successful probe. A refusal can therefore follow earlier item
+/// delivery or a probe read. The rejected connection contributes no `Resumed` event
+/// or successful recovery.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TraversalConfigurationError {
