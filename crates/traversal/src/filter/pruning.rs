@@ -84,17 +84,32 @@ fn covers_every_name(pattern: &str, may_be_empty: bool) -> bool {
     if pattern == "**" {
         return true;
     }
-    if cfg!(windows) || !pattern.contains('*') {
+    if cfg!(windows) {
         return false;
     }
-    let required = pattern.trim_matches('*');
-    required.is_empty()
-        || (!may_be_empty
-            && (required == "?"
-                || required
-                    .strip_prefix("[!")
-                    .and_then(|s| s.strip_suffix(']'))
-                    .is_some_and(|s| forbidden_set(s, false))))
+    // Unbounded length needs a real wildcard. A class is one mandatory
+    // character even if it contains '*' or is next to another class.
+    let mut wildcard = false;
+    let mut required = false;
+    for (_, atom) in super::glob_atoms(pattern) {
+        if atom == "*" {
+            wildcard = true;
+            continue;
+        }
+        if may_be_empty || required {
+            return false;
+        }
+        if atom != "?"
+            && !atom
+                .strip_prefix("[!")
+                .and_then(|s| s.strip_suffix(']'))
+                .is_some_and(|s| forbidden_set(s, false))
+        {
+            return false;
+        }
+        required = true;
+    }
+    wildcard
 }
 
 impl PathShape {
@@ -459,6 +474,38 @@ mod tests {
     use crate::AssertTestValue;
     use crate::filter::{FilterInput, parse_filter_expression, should_skip};
     use crate::time_util::now_secs;
+
+    #[test]
+    fn directory_field_domains_compare_glob_atoms_with_actual_names() {
+        let atoms = [
+            "", "*", "?", "[!/]", "[!*]", "[!z-*]", "[!z-]", "[-A]", "[!z-a]", "[!/-/]", "[!]]",
+            "[*/]", "[!a-z]", "a", "**/",
+        ];
+        let names = [
+            "a", "A", "0", "z", "*", "-", "]", ".", "猫", "ab", "xyz", r"\",
+        ];
+        for left in atoms {
+            for right in atoms {
+                for suffix in ["", "*"] {
+                    let pattern = format!("{left}{right}{suffix}");
+                    let Ok(glob) = glob::Pattern::new(&pattern) else {
+                        continue;
+                    };
+                    for may_be_empty in [false, true] {
+                        let all = names
+                            .into_iter()
+                            .chain(may_be_empty.then_some(""))
+                            .all(|s| glob.matches_with(s, crate::filter::GLOB_MATCH_OPTIONS));
+                        assert_eq!(
+                            super::covers_every_name(&pattern, may_be_empty),
+                            all,
+                            "{pattern:?}, empty={may_be_empty}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     fn decision(
         include: &str,

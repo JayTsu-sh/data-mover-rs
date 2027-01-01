@@ -678,6 +678,30 @@ mod tests {
     }
 
     #[test]
+    fn directory_field_domains_distinguish_single_characters_from_wildcards() {
+        for pat in ["[!z-*]", "[!z-a]", "[!z-][-A]*", "[!*]", "[!*/]", "[!z-*]?"] {
+            let negative = format!("name != '{pat}'");
+            let positive = format!("path == '{pat}'");
+            for f in [
+                filter(Some("path == keep"), Some(&negative)),
+                filter(Some(&positive), Some("type == dir")),
+            ] {
+                assert_eq!(f.selection_key(), &key_for_version(&f, 7), "{pat}");
+                assert_eq!(
+                    decide(&f, "drop", EntryKind::Directory, None, None),
+                    (false, false, false),
+                    "{pat}"
+                );
+            }
+        }
+        for pat in ["[!z-*]*", "*[!z-*]", "**/[!z-a]*"] {
+            let f = filter(Some("path == keep"), Some(&format!("name != '{pat}'")));
+            let version = if cfg!(windows) { 7 } else { 2 };
+            assert_eq!(f.selection_key(), &key_for_version(&f, version), "{pat}");
+        }
+    }
+
+    #[test]
     fn partial_name_filters_still_isolate_changed_counts() {
         for pattern in ["?", "*??", "?*?", "*a*", "[!x]*", "a*", "*.txt"] {
             for (include, exclude) in [
