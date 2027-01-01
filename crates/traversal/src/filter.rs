@@ -1,6 +1,7 @@
 // 标准库
 use std::fmt;
 use std::ops::{BitAnd, BitOr};
+use std::sync::Arc;
 
 // 外部crate
 use glob::{MatchOptions, Pattern};
@@ -941,8 +942,8 @@ fn parse_dir_date_value(value: &str) -> Result<i64> {
 #[derive(Clone)]
 enum FilterASTNode {
     Condition(FilterCondition),
-    And(Box<Self>, Box<Self>, DateRequirement),
-    Or(Box<Self>, Box<Self>, DateRequirement),
+    And(Arc<Self>, Arc<Self>, DateRequirement),
+    Or(Arc<Self>, Arc<Self>, DateRequirement),
 }
 
 // Checkpoints use the ordered tree spelling. Compiled facts are never part of it.
@@ -959,12 +960,12 @@ impl fmt::Debug for FilterASTNode {
 impl FilterASTNode {
     fn and(self, right: Self) -> Self {
         let dates = self.date_requirement().max(right.date_requirement());
-        Self::And(Box::new(self), Box::new(right), dates)
+        Self::And(Arc::new(self), Arc::new(right), dates)
     }
 
     fn or(self, right: Self) -> Self {
         let dates = self.date_requirement().max(right.date_requirement());
-        Self::Or(Box::new(self), Box::new(right), dates)
+        Self::Or(Arc::new(self), Arc::new(right), dates)
     }
 }
 
@@ -1070,10 +1071,22 @@ impl FilterParser {
 }
 
 // 主结构
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FilterExpression {
-    root: FilterASTNode,
+    root: Arc<FilterASTNode>,
+    // Shared immutable subset used only to reconstruct skipped parent decisions.
+    ancestor_exclusion: Option<Arc<FilterASTNode>>,
     can_prune: bool,
+}
+
+// The projection shares branches with root. Do not print the same rules twice.
+impl fmt::Debug for FilterExpression {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FilterExpression")
+            .field("root", &self.root)
+            .field("can_prune", &self.can_prune)
+            .finish_non_exhaustive()
+    }
 }
 
 /// 表达式中出现过的、需要在评估前先取得的元数据字段。见 [`FilterExpression::referenced_fields`]。
@@ -1098,7 +1111,7 @@ impl FilterExpression {
         let tokens = lexer.tokenize()?;
 
         let mut parser = FilterParser::new(tokens);
-        let root = parser.parse_expression()?;
+        let root = Arc::new(parser.parse_expression()?);
 
         trace!(
             "[FilterExpression::parse] parsed filter expression: {} => {:?}",
@@ -1106,6 +1119,11 @@ impl FilterExpression {
         );
         Ok(FilterExpression {
             can_prune: root.can_prune(),
+            ancestor_exclusion: if root.has_directory_date() {
+                root.ancestor_exclusion()
+            } else {
+                None
+            },
             root,
         })
     }

@@ -1,6 +1,7 @@
 //! Date facts belong to one candidate, including when filters are shared by workers.
 use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::{
     CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterInput, FilterMode,
@@ -53,6 +54,8 @@ struct AncestorDates<'a> {
     remaining: std::str::Split<'a, char>,
     offset: usize,
     keep_days: bool,
+    #[cfg(test)]
+    visited_nodes: usize,
 }
 
 impl<'a> Evaluation<'a> {
@@ -85,6 +88,8 @@ impl<'a> Evaluation<'a> {
                 prefixes: HashMap::new(),
                 bounds: None,
                 days: Vec::new(),
+                #[cfg(test)]
+                visited_nodes: 0,
                 keep_days: self
                     .include
                     .is_some_and(|e| e.root.date_requirement() == DateRequirement::AllDays),
@@ -102,7 +107,10 @@ impl<'a> Evaluation<'a> {
             .map(Option::is_some)
     }
 
-    pub(super) fn excluded_by_ancestor(&mut self, root: &'a FilterASTNode) -> bool {
+    pub(super) fn excluded_by_ancestor(&mut self, expr: &'a FilterExpression) -> bool {
+        let Some(root) = &expr.ancestor_exclusion else {
+            return false;
+        };
         let dates = self.ancestor_dates();
         while let Some((end, day)) = dates.next_day() {
             if root.excludes_subtree_at(dates, end, day) {
@@ -179,6 +187,36 @@ impl AncestorDates<'_> {
 }
 
 impl FilterASTNode {
+    // Local facts cannot prove exclusion at a skipped ancestor. Treat them as
+    // false in this projection only. Collapse OR chains once, even without
+    // parentheses. Keep the original ordering and share untouched subtrees.
+    pub(super) fn ancestor_exclusion(self: &Arc<Self>) -> Option<Arc<Self>> {
+        let (left, right) = match self.as_ref() {
+            Self::Condition(FilterCondition::Path { .. } | FilterCondition::DirDate { .. }) => {
+                return Some(Arc::clone(self));
+            }
+            Self::Condition(_) => return None,
+            Self::And(a, b, _) | Self::Or(a, b, _) => (a, b),
+        };
+        let is_or = matches!(self.as_ref(), Self::Or(..));
+        let children = (left.ancestor_exclusion(), right.ancestor_exclusion());
+        match children {
+            (Some(a), Some(b)) => {
+                if Arc::ptr_eq(left, &a) && Arc::ptr_eq(right, &b) {
+                    return Some(Arc::clone(self));
+                }
+                let dates = a.date_requirement().max(b.date_requirement());
+                Some(Arc::new(if is_or {
+                    Self::Or(a, b, dates)
+                } else {
+                    Self::And(a, b, dates)
+                }))
+            }
+            (a, b) if is_or => a.or(b),
+            _ => None,
+        }
+    }
+
     // A failed observation can bypass pruning. Only facts that exclude a whole
     // subtree at the SAME ancestor are inherited. Never synthesize its metadata.
     fn excludes_subtree_at<'a>(
@@ -187,6 +225,10 @@ impl FilterASTNode {
         end: usize,
         day: i64,
     ) -> bool {
+        #[cfg(test)]
+        {
+            dates.visited_nodes += 1;
+        }
         match self {
             Self::And(a, b, _) => {
                 a.excludes_subtree_at(dates, end, day) && b.excludes_subtree_at(dates, end, day)
@@ -269,7 +311,7 @@ mod tests {
     fn date_requirements_are_compiled_per_branch_and_not_in_the_selection() {
         let rule = "(size == 1 or dir_date <= 19700101) and dir_date != 19700102";
         let expr = parse_filter_expression(rule).assert_value("mixed dates");
-        let FilterASTNode::And(left, right, dates) = &expr.root else {
+        let FilterASTNode::And(left, right, dates) = expr.root.as_ref() else {
             panic!("expected AND");
         };
         assert_eq!(*dates, DateRequirement::AllDays);
@@ -300,7 +342,7 @@ mod tests {
         };
         let plain = format!("type == file and ({names})");
         let expr = parse_filter_expression(&plain).assert_value("file only");
-        let FilterASTNode::And(_, right, dates) = &expr.root else {
+        let FilterASTNode::And(_, right, dates) = expr.root.as_ref() else {
             panic!("expected AND");
         };
         assert_eq!(*dates, DateRequirement::None);
@@ -317,6 +359,73 @@ mod tests {
             assert_eq!(rule.root.date_requirement(), DateRequirement::AllDays);
             assert_eq!(
                 should_skip(None, Some(&rule), input, Some(0)),
+                (true, false, false)
+            );
+        }
+    }
+
+    #[test]
+    fn ancestor_work_ignores_entry_only_branches_in_any_order() {
+        let names = (0..128)
+            .map(|i| format!("name == v{i}"))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        let path = format!("{}20240501", "20240101/".repeat(64));
+        let input = FilterInput {
+            file_type: Some("dir"),
+            file_name: Some("20240501"),
+            file_path: Some(&path),
+            ..FilterInput::default()
+        };
+        for rule in [
+            format!("dir_date == 20240501 or ({names})"),
+            format!("dir_date == 20240501 or {names}"),
+            format!("({names}) or dir_date == 20240501"),
+            format!("dir_date == 20240501 or (({names}) and path == '20240101')"),
+            format!("(path == '20240101' and ({names})) or dir_date == 20240501"),
+        ] {
+            let expr = parse_filter_expression(&rule).assert_value("mixed rule");
+            let mut ctx = Evaluation::new(input, 0, None);
+            assert!(!ctx.excluded_by_ancestor(&expr));
+            assert_eq!(ctx.ancestor_dates().visited_nodes, 64);
+            assert_eq!(
+                should_skip(None, Some(&expr), input, Some(0)),
+                (true, false, false)
+            );
+        }
+    }
+
+    #[test]
+    fn local_conditions_cannot_prove_ancestor_exclusion_but_still_filter_entries() {
+        let input = FilterInput {
+            file_type: Some("dir"),
+            file_name: Some("pick"),
+            file_path: Some("20240101/pick"),
+            ..FilterInput::default()
+        };
+        for rule in [
+            "name == pick and dir_date == 20240101",
+            "dir_date == 20240101 and (type == dir or name == pick)",
+        ] {
+            let expr = parse_filter_expression(rule).assert_value("entry only");
+            let mut ctx = Evaluation::new(input, 0, None);
+            assert!(!ctx.excluded_by_ancestor(&expr));
+            assert!(ctx.ancestors.is_none());
+            assert_eq!(
+                should_skip(None, Some(&expr), input, Some(0)),
+                (true, true, true)
+            );
+        }
+        for rule in [
+            "(name == other or path == 20240101) and dir_date == 20240101",
+            "dir_date == 20240101 and (path == 20240101 or name == other)",
+            "path == 20240101 or (type == file and dir_date == 20240501)",
+        ] {
+            let expr = parse_filter_expression(rule).assert_value("inherited");
+            let mut ctx = Evaluation::new(input, 0, None);
+            assert!(ctx.excluded_by_ancestor(&expr));
+            assert_eq!(
+                should_skip(None, Some(&expr), input, Some(0)),
                 (true, false, false)
             );
         }

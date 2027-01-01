@@ -62,7 +62,7 @@ fn exclude<'a>(
     let expr = expression?;
     // Files already treat every date leaf as true. Only a directory can
     // contradict a date proof made at an ancestor skipped after a failure.
-    if is_dir && expr.root.has_directory_date() && ctx.excluded_by_ancestor(&expr.root) {
+    if is_dir && ctx.excluded_by_ancestor(expr) {
         return Some((true, false, false));
     }
     let match_result = expr.evaluate(ctx, FilterMode::Exclude);
