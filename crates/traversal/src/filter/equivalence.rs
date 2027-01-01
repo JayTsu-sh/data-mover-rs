@@ -556,8 +556,8 @@ mod tests {
 
     fn boolean_combinations(left: &FilterASTNode, right: &FilterASTNode) -> [FilterASTNode; 2] {
         [
-            left.clone().and(right.clone()),
-            left.clone().or(right.clone()),
+            FilterASTNode::join(left.clone().into(), right.clone().into(), true),
+            FilterASTNode::join(left.clone().into(), right.clone().into(), false),
         ]
     }
 

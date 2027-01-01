@@ -140,24 +140,13 @@ impl DirectoryEffects {
     }
 }
 
-impl FilterASTNode {
-    // An include OR must rule out both branches. An AND can be ruled out by either.
-    // Cache this at parse time so hiding a directory never walks a name-only tree.
-    pub(super) fn can_prune(&self) -> bool {
-        match self {
-            Self::And(a, b, _) => a.can_prune() || b.can_prune(),
-            Self::Or(a, b, _) => a.can_prune() && b.can_prune(),
-            Self::Condition(FilterCondition::Path {
-                operator,
-                pattern_parts,
-                ..
-            }) => {
-                *operator == CompareOp::Ne || PathShape::of(pattern_parts).can_reject_descendants()
-            }
-            Self::Condition(c) => matches!(c, FilterCondition::DirDate { .. }),
-        }
+impl FilterExpression {
+    pub(super) fn path_can_prune(parts: &[PathSegment]) -> bool {
+        PathShape::of(parts).can_reject_descendants()
     }
+}
 
+impl FilterASTNode {
     // A positive single-component path can be partial only on an unnamed
     // root. There, only a negated matching path can reject the whole tree.
     fn can_prune_root(&self) -> bool {

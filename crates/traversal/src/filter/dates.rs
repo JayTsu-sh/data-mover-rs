@@ -1,7 +1,6 @@
 //! Date facts belong to one candidate, including when filters are shared by workers.
 use std::cell::OnceCell;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use super::{
     CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterInput, FilterMode,
@@ -187,36 +186,6 @@ impl AncestorDates<'_> {
 }
 
 impl FilterASTNode {
-    // Local facts cannot prove exclusion at a skipped ancestor. Treat them as
-    // false in this projection only. Collapse OR chains once, even without
-    // parentheses. Keep the original ordering and share untouched subtrees.
-    pub(super) fn ancestor_exclusion(self: &Arc<Self>) -> Option<Arc<Self>> {
-        let (left, right) = match self.as_ref() {
-            Self::Condition(FilterCondition::Path { .. } | FilterCondition::DirDate { .. }) => {
-                return Some(Arc::clone(self));
-            }
-            Self::Condition(_) => return None,
-            Self::And(a, b, _) | Self::Or(a, b, _) => (a, b),
-        };
-        let is_or = matches!(self.as_ref(), Self::Or(..));
-        let children = (left.ancestor_exclusion(), right.ancestor_exclusion());
-        match children {
-            (Some(a), Some(b)) => {
-                if Arc::ptr_eq(left, &a) && Arc::ptr_eq(right, &b) {
-                    return Some(Arc::clone(self));
-                }
-                let dates = a.date_requirement().max(b.date_requirement());
-                Some(Arc::new(if is_or {
-                    Self::Or(a, b, dates)
-                } else {
-                    Self::And(a, b, dates)
-                }))
-            }
-            (a, b) if is_or => a.or(b),
-            _ => None,
-        }
-    }
-
     // A failed observation can bypass pruning. Only facts that exclude a whole
     // subtree at the SAME ancestor are inherited. Never synthesize its metadata.
     fn excludes_subtree_at<'a>(
@@ -419,7 +388,6 @@ mod tests {
         for rule in [
             "(name == other or path == 20240101) and dir_date == 20240101",
             "dir_date == 20240101 and (path == 20240101 or name == other)",
-            "path == 20240101 or (type == file and dir_date == 20240501)",
         ] {
             let expr = parse_filter_expression(rule).assert_value("inherited");
             let mut ctx = Evaluation::new(input, 0, None);
@@ -427,6 +395,53 @@ mod tests {
             assert_eq!(
                 should_skip(None, Some(&expr), input, Some(0)),
                 (true, false, false)
+            );
+        }
+    }
+
+    #[test]
+    fn flat_date_chain_compiles_without_a_recursive_projection() {
+        let rule = "name == entry or ".repeat(8000) + "dir_date == 20240101";
+        let expr = parse_filter_expression(&rule).assert_value("flat disjunction");
+        assert!(!expr.has_relative_time_condition());
+        assert!(matches!(
+            expr.ancestor_exclusion.as_deref(),
+            Some(FilterASTNode::Condition(FilterCondition::DirDate { .. }))
+        ));
+    }
+
+    #[test]
+    fn path_only_projection_reuses_the_regular_path_matcher() {
+        let paths = (0..128)
+            .map(|i| format!("path == v{i}"))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        let path = format!("{}20240501", "20240101/".repeat(64));
+        let input = FilterInput {
+            file_type: Some("dir"),
+            file_path: Some(&path),
+            file_name: Some("20240501"),
+            ..FilterInput::default()
+        };
+        let inherited =
+            parse_filter_expression("path == 20240101 or (type == file and dir_date == 20240501)")
+                .assert_value("inherited");
+        assert!(inherited.ancestor_exclusion.is_none());
+        assert_eq!(
+            should_skip(None, Some(&inherited), input, Some(0)),
+            (true, false, false)
+        );
+        for rule in [
+            format!("{paths} or (type == file and dir_date == 20240501)"),
+            format!("(dir_date == 20240501 and type == file) or ({paths})"),
+        ] {
+            let expr = parse_filter_expression(&rule).assert_value("path only");
+            let mut ctx = Evaluation::new(input, 0, None);
+            assert!(!ctx.excluded_by_ancestor(&expr));
+            assert_eq!(ctx.ancestors.map_or(0, |dates| dates.visited_nodes), 0);
+            assert_eq!(
+                should_skip(None, Some(&expr), input, Some(0)),
+                (false, true, true)
             );
         }
     }

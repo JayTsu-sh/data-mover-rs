@@ -958,14 +958,62 @@ impl fmt::Debug for FilterASTNode {
 }
 
 impl FilterASTNode {
-    fn and(self, right: Self) -> Self {
-        let dates = self.date_requirement().max(right.date_requirement());
-        Self::And(Arc::new(self), Arc::new(right), dates)
+    fn join(left: Arc<Self>, right: Arc<Self>, conjunction: bool) -> Self {
+        let dates = left.date_requirement().max(right.date_requirement());
+        if conjunction {
+            Self::And(left, right, dates)
+        } else {
+            Self::Or(left, right, dates)
+        }
+    }
+}
+
+impl FilterExpression {
+    fn leaf(condition: FilterCondition) -> Self {
+        let can_prune = match &condition {
+            FilterCondition::Path {
+                operator,
+                pattern_parts,
+                ..
+            } => *operator == CompareOp::Ne || Self::path_can_prune(pattern_parts),
+            FilterCondition::DirDate { .. } => true,
+            _ => false,
+        };
+        let inherited = matches!(
+            condition,
+            FilterCondition::Path { .. } | FilterCondition::DirDate { .. }
+        );
+        let root = Arc::new(FilterASTNode::Condition(condition));
+        Self {
+            ancestor_exclusion: inherited.then(|| root.clone()),
+            root,
+            can_prune,
+        }
     }
 
-    fn or(self, right: Self) -> Self {
-        let dates = self.date_requirement().max(right.date_requirement());
-        Self::Or(Arc::new(self), Arc::new(right), dates)
+    // Compile both proofs while the parser reduces each operator. An AND
+    // needs either rejection for inclusion, but both proofs for exclusion.
+    fn join(self, right: Self, conjunction: bool) -> Self {
+        let can_prune = if conjunction {
+            self.can_prune || right.can_prune
+        } else {
+            self.can_prune && right.can_prune
+        };
+        let join = |a, b| Arc::new(FilterASTNode::join(a, b, conjunction));
+        let root = join(self.root.clone(), right.root.clone());
+        let ancestor_exclusion = match (self.ancestor_exclusion, right.ancestor_exclusion) {
+            (Some(a), Some(b)) if Arc::ptr_eq(&a, &self.root) && Arc::ptr_eq(&b, &right.root) => {
+                Some(root.clone())
+            }
+            (Some(a), Some(b)) => Some(join(a, b)),
+            (a, b) if !conjunction => a.or(b),
+            _ => None,
+        };
+        Self {
+            root,
+            ancestor_exclusion,
+            can_prune,
+        }
     }
 }
 
@@ -1001,7 +1049,7 @@ impl FilterParser {
         }
     }
 
-    fn parse_expression(&mut self) -> Result<FilterASTNode> {
+    fn parse_expression(&mut self) -> Result<FilterExpression> {
         let expr = self.parse_or_expr()?;
 
         // 检查是否还有剩余的token
@@ -1015,38 +1063,38 @@ impl FilterParser {
     }
 
     // 解析 OR 表达式 (优先级最低)
-    fn parse_or_expr(&mut self) -> Result<FilterASTNode> {
+    fn parse_or_expr(&mut self) -> Result<FilterExpression> {
         let mut left = self.parse_and_expr()?;
 
         while let Some(Token::Or) = self.current_token() {
             self.consume(); // 消费 'or'
             let right = self.parse_and_expr()?;
-            left = left.or(right);
+            left = left.join(right, false);
         }
 
         Ok(left)
     }
 
     // 解析 AND 表达式 (优先级较高)
-    fn parse_and_expr(&mut self) -> Result<FilterASTNode> {
+    fn parse_and_expr(&mut self) -> Result<FilterExpression> {
         let mut left = self.parse_primary()?;
 
         while let Some(Token::And) = self.current_token() {
             self.consume(); // 消费 'and'
             let right = self.parse_primary()?;
-            left = left.and(right);
+            left = left.join(right, true);
         }
 
         Ok(left)
     }
 
     // 解析基础表达式：变量和括号表达式
-    fn parse_primary(&mut self) -> Result<FilterASTNode> {
+    fn parse_primary(&mut self) -> Result<FilterExpression> {
         match self.current_token() {
             Some(Token::Condition(condition)) => {
                 let condition_clone = condition.clone();
                 self.consume();
-                Ok(FilterASTNode::Condition(condition_clone))
+                Ok(FilterExpression::leaf(condition_clone))
             }
             Some(Token::LParen) => {
                 self.consume(); // 消费 '('
@@ -1111,21 +1159,16 @@ impl FilterExpression {
         let tokens = lexer.tokenize()?;
 
         let mut parser = FilterParser::new(tokens);
-        let root = Arc::new(parser.parse_expression()?);
-
+        let mut parsed = parser.parse_expression()?;
+        // A path-only projection is already covered by ordinary path inheritance.
+        parsed.ancestor_exclusion = parsed
+            .ancestor_exclusion
+            .filter(|node| node.has_directory_date());
         trace!(
             "[FilterExpression::parse] parsed filter expression: {} => {:?}",
-            expr, root
+            expr, parsed.root
         );
-        Ok(FilterExpression {
-            can_prune: root.can_prune(),
-            ancestor_exclusion: if root.has_directory_date() {
-                root.ancestor_exclusion()
-            } else {
-                None
-            },
-            root,
-        })
+        Ok(parsed)
     }
 
     /// 评估过滤表达式对文件的匹配情况
