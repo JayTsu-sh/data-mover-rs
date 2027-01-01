@@ -67,11 +67,11 @@ fn request(order: TraversalOrder, include: &str, exclude: Option<&str>) -> Trave
 }
 
 fn assert_completed(scan: &Scan) {
-    assert!(
-        matches!(scan.outcome, Ok(TraversalOutcome::Completed(_))),
-        "{:?}",
-        scan.outcome
-    );
+    let Ok(TraversalOutcome::Completed(completion)) = &scan.outcome else {
+        panic!("{:?}", scan.outcome);
+    };
+    assert!(completion.totals.is_balanced());
+    super::assert_session_paths(&scan.paths, completion.totals.emitted);
 }
 
 #[tokio::test]
@@ -407,6 +407,7 @@ async fn old_checkpoints_cannot_skip_a_previously_pruned_subtree() -> io::Result
                     )
             };
             let mut old = make();
+            // This simulates a version mismatch on the current AST.
             old.selection_key = super::key_for_version(&old, version);
             let scan_before = scan(
                 root.path(),

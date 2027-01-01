@@ -212,6 +212,14 @@ impl TraversalFilter for DslTraversalFilter {
     }
 }
 
+// A saved cursor can replay a prefix across sessions. These stable,
+// single-version fixtures must deliver each path once within a session.
+#[cfg(test)]
+pub(crate) fn assert_session_paths(paths: &[String], emitted: u64) {
+    assert_eq!(paths.len() as u64, emitted);
+    assert!(paths.windows(2).all(|pair| pair[0] < pair[1]), "{paths:?}");
+}
+
 #[cfg(test)]
 fn key_for_version(filter: &DslTraversalFilter, version: u8) -> [u8; 32] {
     let mut key =
@@ -622,6 +630,15 @@ mod tests {
                 &key_for_version(&f, version.max(4)),
                 "{exclude}"
             );
+        }
+        if !cfg!(windows) {
+            let include = filter(Some("path == '[!\0]*'"), Some("type == dir"));
+            assert_eq!(include.selection_key(), &key_for_version(&include, 2));
+            let exclude = filter(
+                Some("path == keep"),
+                Some("path != '[!\0]*' and type == dir"),
+            );
+            assert_eq!(exclude.selection_key(), &key_for_version(&exclude, 4));
         }
         for (include, exclude, version) in [
             (

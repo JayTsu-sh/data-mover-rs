@@ -84,7 +84,7 @@ fn unavailable_in_class(c: char) -> bool {
     c == '\0' || std::path::is_separator(c)
 }
 
-fn covers_every_name(pattern: &str, may_be_empty: bool) -> bool {
+fn covers_every_name(pattern: &str, may_be_empty: bool, unavailable: fn(char) -> bool) -> bool {
     let pattern = component_pattern(pattern);
     if pattern == "**" {
         return true;
@@ -108,7 +108,7 @@ fn covers_every_name(pattern: &str, may_be_empty: bool) -> bool {
             && !atom
                 .strip_prefix("[!")
                 .and_then(|s| s.strip_suffix(']'))
-                .is_some_and(|s| class_all(s, unavailable_in_class))
+                .is_some_and(|s| class_all(s, unavailable))
         {
             return false;
         }
@@ -126,7 +126,7 @@ fn has_fixed_parent(parts: &[PathSegment]) -> bool {
 }
 
 impl PathShape {
-    fn of(parts: &[PathSegment]) -> Self {
+    fn of(parts: &[PathSegment], unavailable: fn(char) -> bool) -> Self {
         let Some((last, parents)) = parts.split_last() else {
             return Self::Universal;
         };
@@ -135,7 +135,7 @@ impl PathShape {
             if suffix == "**" || (!parents.is_empty() && suffix == "*") {
                 return Self::Universal;
             }
-            if covers_every_name(suffix, false) {
+            if covers_every_name(suffix, false, unavailable) {
                 return Self::EveryName;
             }
         }
@@ -216,7 +216,9 @@ impl DirectoryEffects {
 
 impl FilterExpression {
     pub(super) fn path_can_prune(parts: &[PathSegment]) -> bool {
-        PathShape::of(parts).can_reject_descendants()
+        // Raw FilterInput has no StoragePath validation. Only separators
+        // are excluded by glob itself, even inside a negated class.
+        PathShape::of(parts, std::path::is_separator).can_reject_descendants()
     }
 }
 
@@ -240,7 +242,7 @@ impl FilterASTNode {
                     } else if *operator == CompareOp::Ne {
                         possible_path_match(pattern.as_str(), pattern_parts)
                     } else {
-                        FilterExpression::path_can_prune(pattern_parts)
+                        PathShape::of(pattern_parts, unavailable_in_class).can_reject_descendants()
                     }
                 }
                 _ => false,
@@ -344,7 +346,7 @@ impl FilterCondition {
                 (operator.accepts_match(true)
                     && possible_component(pattern.as_str(), extension, may_be_empty))
                     || (operator.accepts_match(false)
-                        && !covers_every_name(pattern.as_str(), may_be_empty))
+                        && !covers_every_name(pattern.as_str(), may_be_empty, unavailable_in_class))
             }
             // Missing mtime never excludes. Relative day comparisons are
             // monotone or constant across the full range of elapsed seconds.
@@ -380,7 +382,7 @@ impl FilterCondition {
                 has_double_wildcard,
                 ..
             } => {
-                let shape = PathShape::of(pattern_parts);
+                let shape = PathShape::of(pattern_parts, unavailable_in_class);
                 let negative = *operator == CompareOp::Ne;
                 // A partial path can hide an unnamed root or a directory
                 // before another recursive suffix, even without a full match.
@@ -584,7 +586,11 @@ mod tests {
                             .chain(may_be_empty.then_some(""))
                             .all(|s| glob.matches_with(s, crate::filter::GLOB_MATCH_OPTIONS));
                         assert_eq!(
-                            super::covers_every_name(&pattern, may_be_empty),
+                            super::covers_every_name(
+                                &pattern,
+                                may_be_empty,
+                                std::path::is_separator
+                            ),
                             all,
                             "{pattern:?}, empty={may_be_empty}"
                         );
@@ -616,6 +622,22 @@ mod tests {
             },
             None,
         )
+    }
+
+    #[test]
+    fn directory_field_domains_do_not_restrict_raw_filter_inputs() {
+        for (pattern, path) in [("[!\0]*", "\0x"), ("*[!\0]", "x\0")] {
+            for suffix in ["", " or path == other"] {
+                let include = format!("path == '{pattern}'{suffix}");
+                for exclude in [None, Some("type == dir")] {
+                    assert_eq!(
+                        decision(&include, exclude, path, "dir", None),
+                        (true, false, false),
+                        "{include:?} {exclude:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
