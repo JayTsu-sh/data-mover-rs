@@ -537,6 +537,9 @@ mod tests {
             "size > 18446744073709551615",
             "extension == '*.zip'",
             "extension == 'a.b'",
+            "extension == '*[.]zip'",
+            "name == '[/]'",
+            "extension == '**/[./]'",
         ];
         if !cfg!(windows) {
             impossible.extend([
@@ -545,6 +548,12 @@ mod tests {
                 "extension != '*'",
                 "name == 'a/b'",
                 "extension == 'a/b'",
+                "name != '**/*'",
+                "extension != '**/*'",
+                "extension != '**/**'",
+                "name != '**/?*'",
+                "name != '*[!//]'",
+                "name != '**/**/*'",
             ]);
         }
         for leaf in impossible {
@@ -583,6 +592,10 @@ mod tests {
             "name == '[a/]*'",
             "name == '**/drop'",
             "extension == '**/zip'",
+            "extension != '**/zip'",
+            "extension != '**/?*'",
+            "name != '**/a*'",
+            "name == '**/a'",
             "extension == '*'",
             "type == dir",
             "name == '*'",

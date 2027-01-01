@@ -1603,26 +1603,26 @@ impl FilterCondition {
 
 // Character classes can contain literal separators and dots. Pattern::new
 // has already checked the syntax, including leading ! and a literal first ].
-fn outside_classes(pattern: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+fn glob_atoms(pattern: &str) -> impl Iterator<Item = (usize, &str)> {
     let mut chars = pattern.char_indices().peekable();
     std::iter::from_fn(move || {
-        while let Some((index, ch)) = chars.next() {
-            if ch != '[' {
-                return Some((index, ch));
-            }
+        let (index, ch) = chars.next()?;
+        let end = if ch == '[' {
             chars.next_if(|&(_, c)| c == '!');
             chars.next();
-            chars.find(|&(_, c)| c == ']');
-        }
-        None
+            chars.find(|&(_, c)| c == ']')?.0 + 1
+        } else {
+            index + ch.len_utf8()
+        };
+        Some((index, &pattern[index..end]))
     })
 }
 
 fn split_glob_components(pattern: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut start = 0;
-    for (index, ch) in outside_classes(pattern) {
-        if std::path::is_separator(ch) {
+    for (index, atom) in glob_atoms(pattern) {
+        if atom.starts_with(std::path::is_separator) {
             parts.push(pattern[start..index].to_owned());
             start = index + 1;
         }

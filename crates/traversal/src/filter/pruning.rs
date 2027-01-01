@@ -38,16 +38,40 @@ enum PathShape {
     Anchored,
 }
 
-// On slash-only platforms a named component is a nonempty sequence of
-// non-separators. A star supplies arbitrary length. At most one unrestricted
-// character may be required. Windows globs also split on backslashes, which
-// can occur inside an object name, so retain conservative pruning there.
+// A recursive prefix may consume zero segments. For one component we
+// can discard it before checking either required or universal characters.
+// Windows object names can themselves contain a glob separator.
+fn component_pattern(pattern: &str) -> &str {
+    if cfg!(windows) {
+        return pattern;
+    }
+    let suffix = pattern.trim_start_matches("**/");
+    if suffix.is_empty() && !pattern.is_empty() {
+        "**"
+    } else {
+        suffix
+    }
+}
+
+// Only simple literal sets prove a character is forbidden. Ranges and
+// classes containing other characters remain conservative.
+fn forbidden_set(chars: &str, extension: bool) -> bool {
+    !chars.is_empty() && chars.chars().all(|c| c == '/' || (extension && c == '.'))
+}
+
 fn covers_every_name(pattern: &str, may_be_empty: bool) -> bool {
+    let pattern = component_pattern(pattern);
     if cfg!(windows) || !pattern.contains('*') {
         return false;
     }
     let required = pattern.trim_matches('*');
-    required.is_empty() || (!may_be_empty && matches!(required, "?" | "[!/]"))
+    required.is_empty()
+        || (!may_be_empty
+            && (required == "?"
+                || required
+                    .strip_prefix("[!")
+                    .and_then(|s| s.strip_suffix(']'))
+                    .is_some_and(|s| forbidden_set(s, false))))
 }
 
 impl PathShape {
@@ -189,13 +213,16 @@ impl FilterASTNode {
     }
 }
 
-// The last name never contains a storage slash, and its extension cannot
-// contain a dot. In a glob, **/ can consume zero components. On Windows a
-// literal slash can also match a backslash in an object name.
+// A literal slash is impossible in a storage name, except on Windows
+// where glob can also match a backslash. A character class cannot match
+// either separator. Extensions never contain a literal dot.
 fn possible_component(pattern: &str, extension: bool) -> bool {
-    !super::outside_classes(pattern).any(|(index, ch)| {
-        (extension && ch == '.')
-            || (!cfg!(windows) && ch == '/' && !pattern[..index].ends_with("**"))
+    super::glob_atoms(component_pattern(pattern)).all(|(_, atom)| {
+        if let Some(class) = atom.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            !forbidden_set(class, extension)
+        } else {
+            !(atom == "/" && !cfg!(windows) || atom == "." && extension)
+        }
     })
 }
 
