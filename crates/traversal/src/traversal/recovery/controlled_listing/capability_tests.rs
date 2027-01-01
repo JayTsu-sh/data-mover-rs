@@ -10,6 +10,7 @@ use crate::traversal::recovery::tests::{permanent_item, waiting_recovery};
 use crate::traversal::{
     RemoteScanFailure, TraversalCandidate, TraversalConfigurationError, TraversalDecision,
     TraversalFilter, TraversalOrder, TraversalReconnect, TraversalRecoveryCounters,
+    TraversalRecoveryStatus, TraversalSession,
 };
 
 fn reconnect(storage: Storage) -> TraversalReconnect {
@@ -52,6 +53,31 @@ async fn assert_refused_activity(
     ));
 }
 
+async fn assert_field_refusal(
+    session: TraversalSession,
+    status: TraversalRecoveryStatus,
+    field: TimestampField,
+    attempts: u64,
+) {
+    assert_eq!(
+        session.finish().await,
+        Err(TraversalTerminalFailure::Configuration(
+            TraversalConfigurationError::UnsupportedTimestampField(field)
+        ))
+    );
+    // Even a subscriber joining after finish must be able to observe closure.
+    assert_refused_activity(status.subscribe(), attempts).await;
+    assert_eq!(
+        status.counters(),
+        TraversalRecoveryCounters {
+            network_faults: 1,
+            reconnect_attempts: attempts,
+            successful_recoveries: 0,
+        }
+    );
+    assert!(status.failure_signal().failure().is_none());
+}
+
 #[tokio::test(start_paused = true)]
 async fn reconnect_refuses_missing_fields_before_probing_or_reporting_success() {
     for resume in [
@@ -76,33 +102,13 @@ async fn reconnect_refuses_missing_fields_before_probing_or_reporting_success() 
             )
             .unwrap();
             let updates = status.subscribe();
-            let mut resumed = 0;
             while let Some(item) = session.next_item(&mut Vec::new()).await {
-                if matches!(item, TraversalItem::Resumed(_)) {
-                    resumed += 1;
-                }
+                assert!(!matches!(item, TraversalItem::Resumed(_)));
             }
-            assert_eq!(
-                session.finish().await,
-                Err(TraversalTerminalFailure::Configuration(
-                    TraversalConfigurationError::UnsupportedTimestampField(
-                        TimestampField::Modified
-                    )
-                ))
-            );
+            assert_field_refusal(session, status, TimestampField::Modified, 1).await;
             assert_refused_activity(updates, 1).await;
-            assert_refused_activity(status.subscribe(), 1).await;
-            assert_eq!((after.listings.load(Ordering::Relaxed), resumed), (0, 0));
+            assert_eq!(after.listings.load(Ordering::Relaxed), 0);
             assert_eq!(after.stats.load(Ordering::Relaxed), 0);
-            assert_eq!(
-                status.counters(),
-                TraversalRecoveryCounters {
-                    network_faults: 1,
-                    reconnect_attempts: 1,
-                    successful_recoveries: 0,
-                }
-            );
-            assert!(status.failure_signal().failure().is_none());
         }
     }
 }
@@ -173,24 +179,9 @@ async fn every_probe_checks_all_fields_before_reading_the_failed_page() {
     )
     .unwrap();
     assert!(session.next_item(&mut Vec::new()).await.is_none());
-    assert_eq!(
-        session.finish().await,
-        Err(TraversalTerminalFailure::Configuration(
-            TraversalConfigurationError::UnsupportedTimestampField(TimestampField::Accessed)
-        ))
-    );
-    assert_refused_activity(status.subscribe(), 2).await;
+    assert_field_refusal(session, status, TimestampField::Accessed, 2).await;
     assert_eq!(first.listings.load(Ordering::Relaxed), 1);
     assert_eq!(second.listings.load(Ordering::Relaxed), 0);
-    assert_eq!(
-        status.counters(),
-        TraversalRecoveryCounters {
-            network_faults: 1,
-            reconnect_attempts: 2,
-            successful_recoveries: 0,
-        }
-    );
-    assert!(status.failure_signal().failure().is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -290,16 +281,9 @@ async fn metadata_probe_cannot_run_on_a_rejected_connection() {
             entries.is_empty() || (name == "file" && entries == ["file"]),
             "{entries:?}"
         );
-        assert_eq!(
-            session.finish().await,
-            Err(TraversalTerminalFailure::Configuration(
-                TraversalConfigurationError::UnsupportedTimestampField(TimestampField::Modified)
-            ))
-        );
+        assert_field_refusal(session, status, TimestampField::Modified, 1).await;
         assert_eq!(after.stats.load(Ordering::Relaxed), 0);
         assert_eq!(after.listings.load(Ordering::Relaxed), 0);
-        assert_eq!(status.counters().successful_recoveries, 0);
-        assert!(status.failure_signal().failure().is_none());
     }
 }
 
@@ -481,15 +465,8 @@ async fn ordinary_recovery_refuses_a_downgrade_during_the_probe_before_reporting
             }
         };
         tokio::join!(drain, assert_refused_activity(status.subscribe(), 1));
-        assert_eq!(
-            session.finish().await,
-            Err(TraversalTerminalFailure::Configuration(
-                TraversalConfigurationError::UnsupportedTimestampField(TimestampField::Modified)
-            ))
-        );
+        assert_field_refusal(session, status, TimestampField::Modified, 1).await;
         assert_eq!(roles.listings.load(Ordering::Relaxed), 1);
-        assert_eq!(status.counters().successful_recoveries, 0);
-        assert!(status.failure_signal().failure().is_none());
     }
 }
 
