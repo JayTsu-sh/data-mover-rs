@@ -591,6 +591,14 @@ mod tests {
     #[test]
     fn directory_field_domains_apply_to_visible_paths_in_both_lists() {
         for (pattern, version) in [
+            (".", 2),
+            ("[.][.]", 2),
+            ("[.-/].", 6),
+            ("**/.", if cfg!(windows) { 7 } else { 2 }),
+            ("**/[.][.]", if cfg!(windows) { 7 } else { 2 }),
+            ("...", 7),
+            (".*", 7),
+            ("[.a]", 7),
             (".data-mover-*", 2),
             ("[z-a]", 2),
             ("**/[z-a]", 2),
@@ -670,6 +678,15 @@ mod tests {
         let mut impossible = vec![
             "name == ''",
             "name == '[/-/]'",
+            "name == '.'",
+            "name == '..'",
+            "name == '[.]'",
+            "name == '[.][.]'",
+            "name == '[.-/].'",
+            "name == 'a\0*'",
+            "name == '[\0]'",
+            "extension == '[\0]'",
+            "extension == 'a\0'",
             "name > x",
             "name >= x",
             "extension < zip",
@@ -703,6 +720,9 @@ mod tests {
                 "extension == 'a/b'",
                 "name != '**/?*'",
                 "name != '*[!//]'",
+                "name != '*[!\0]'",
+                "name == '**/.'",
+                "name == '**/[.][.]'",
             ]);
         }
         for leaf in impossible {
@@ -732,6 +752,12 @@ mod tests {
         let version = if cfg!(windows) { 7 } else { 2 };
         assert_eq!(nested.selection_key(), &key_for_version(&nested, version));
         for rule in [
+            "name == '[.a]'",
+            "name == '...'",
+            "name == '.*'",
+            "name == '..?'",
+            "name == '[.][.]*'",
+            "name == '[\0a]'",
             "name == 'x.data-mover-*'",
             "name == '*.data-mover-*'",
             "name == '.data-mover'",

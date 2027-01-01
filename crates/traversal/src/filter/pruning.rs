@@ -79,6 +79,11 @@ fn class_all(chars: &str, accepts: impl Fn(char) -> bool) -> bool {
     true
 }
 
+// Glob classes never consume separators. Storage paths also forbid NUL.
+fn unavailable_in_class(c: char) -> bool {
+    c == '\0' || std::path::is_separator(c)
+}
+
 fn covers_every_name(pattern: &str, may_be_empty: bool) -> bool {
     let pattern = component_pattern(pattern);
     if pattern == "**" {
@@ -103,7 +108,7 @@ fn covers_every_name(pattern: &str, may_be_empty: bool) -> bool {
             && !atom
                 .strip_prefix("[!")
                 .and_then(|s| s.strip_suffix(']'))
-                .is_some_and(|s| class_all(s, std::path::is_separator))
+                .is_some_and(|s| class_all(s, unavailable_in_class))
         {
             return false;
         }
@@ -270,32 +275,37 @@ impl FilterASTNode {
     }
 }
 
-// Listings hide transfer artifacts before the traversal adapter sees them.
-// Only prove this for a forced prefix. On Windows a recursive prefix can
-// consume a backslash within a visible storage name.
-fn forces_artifact_name(pattern: &str) -> bool {
-    let mut atoms = super::glob_atoms(if cfg!(windows) {
+// Match the listing contract for ordinary child segments. Only rule out
+// names forced by every possible character choice. On Windows a recursive
+// prefix could instead consume a backslash within a visible storage name.
+fn forces_unlisted_name(pattern: &str) -> bool {
+    let pattern = if cfg!(windows) {
         pattern
     } else {
         component_pattern(pattern)
-    });
-    ARTIFACT_PREFIX.chars().all(|expected| {
-        atoms.next().is_some_and(|(_, atom)| {
-            if let Some(class) = atom.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                !class.starts_with('!')
-                    && class_all(class, |c| std::path::is_separator(c) || c == expected)
-            } else {
-                atom.starts_with(expected)
-            }
-        })
-    })
+    };
+    let forces = |text: &str, prefix: bool| {
+        let mut atoms = super::glob_atoms(pattern);
+        let fixed = text.chars().all(|expected| {
+            atoms.next().is_some_and(|(_, atom)| {
+                if let Some(class) = atom.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                    !class.starts_with('!')
+                        && class_all(class, |c| unavailable_in_class(c) || c == expected)
+                } else {
+                    atom.starts_with(expected)
+                }
+            })
+        });
+        fixed && (prefix || atoms.next().is_none())
+    };
+    forces(".", false) || forces("..", false) || forces(ARTIFACT_PREFIX, true)
 }
 
 // A literal slash is impossible in a storage name, except on Windows
 // where glob can also match a backslash. A character class cannot match
 // either separator. Extensions never contain a literal dot.
 fn possible_component(pattern: &str, extension: bool, may_be_empty: bool) -> bool {
-    if !extension && forces_artifact_name(pattern) {
+    if !extension && forces_unlisted_name(pattern) {
         return false;
     }
     let pattern = component_pattern(pattern);
@@ -304,10 +314,10 @@ fn possible_component(pattern: &str, extension: bool, may_be_empty: bool) -> boo
             if let Some(class) = atom.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
                 class.starts_with('!')
                     || !class_all(class, |c| {
-                        std::path::is_separator(c) || (extension && c == '.')
+                        unavailable_in_class(c) || (extension && c == '.')
                     })
             } else {
-                !(atom == "/" && !cfg!(windows) || atom == "." && extension)
+                !(atom == "\0" || atom == "/" && !cfg!(windows) || atom == "." && extension)
             }
         })
 }
