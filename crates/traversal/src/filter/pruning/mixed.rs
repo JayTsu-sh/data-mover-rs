@@ -1,5 +1,7 @@
 //! Which outer conjunctions can lose a subtree proof after an OR miss?
-use super::{CompareOp, FilterASTNode, FilterCondition, PathShape, listed_path_effects};
+use super::{
+    CompareOp, FilterASTNode, FilterCondition, PathShape, listed_path_effects, path_rejects_root,
+};
 
 // max joins alternative sources of evidence. min requires both sources.
 // Direct callers can supply raw names that storage listings cannot expose.
@@ -77,12 +79,10 @@ impl Branch {
                 ..
             } => {
                 if at_root {
-                    if *operator == CompareOp::Ne {
-                        if pattern.matches_with("", super::super::GLOB_MATCH_OPTIONS) {
-                            branch.proof = Mixed::Listed;
-                        } else {
-                            branch.local = Mixed::Listed;
-                        }
+                    if path_rejects_root(*operator, pattern) {
+                        branch.proof = Mixed::Listed;
+                    } else if *operator == CompareOp::Ne {
+                        branch.local = Mixed::Listed;
                     }
                     return branch;
                 }

@@ -285,8 +285,7 @@ impl FilterASTNode {
                     ..
                 } => {
                     if root_only {
-                        *operator == CompareOp::Ne
-                            && pattern.matches_with("", super::GLOB_MATCH_OPTIONS)
+                        path_rejects_root(*operator, pattern)
                     } else {
                         listed_path_effects(*operator, pattern, pattern_parts).1
                     }
@@ -372,6 +371,12 @@ fn possible_component(pattern: &str, extension: bool, may_be_empty: bool) -> boo
 // backslash within a name. Its suffix still needs a possible character.
 fn possible_path_match(pattern: &str, parts: &[PathSegment]) -> bool {
     has_fixed_parent(parts) || possible_component(pattern, false, true)
+}
+
+// A positive path can still match below the unnamed root. Only a
+// negative path matching the empty key can reject the entire subtree.
+fn path_rejects_root(operator: CompareOp, pattern: &glob::Pattern) -> bool {
+    operator == CompareOp::Ne && pattern.matches_with("", super::GLOB_MATCH_OPTIONS)
 }
 
 fn listed_path_effects(
