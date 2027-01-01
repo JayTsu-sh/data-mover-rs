@@ -20,7 +20,9 @@
 //! semantics; an observation still pending must never be mistaken for a final missing value.
 
 use crate::filter::{FilterExpression, FilterInput, parse_filter_expression, should_skip};
-use crate::model::{EntryKind, MetadataFamily, MetadataRequirements};
+use crate::model::{
+    EntryKind, MetadataFamily, MetadataRequirements, TimestampField, TimestampFields,
+};
 use crate::time_util::unix_nanos_to_secs;
 use crate::traversal::{TraversalCandidate, TraversalDecision, TraversalFilter};
 
@@ -35,7 +37,7 @@ mod local_tests;
 pub struct DslTraversalFilter {
     match_expressions: Option<FilterExpression>,
     exclude_expressions: Option<FilterExpression>,
-    requirements: MetadataRequirements,
+    timestamp_fields: TimestampFields,
     /// 有序遍历策略指纹；checkpoint 在有固定时钟时还须绑定时间基准。
     selection_key: [u8; 32],
     time_anchor: Option<i64>,
@@ -69,20 +71,23 @@ impl DslTraversalFilter {
         match_expressions: Option<FilterExpression>,
         exclude_expressions: Option<FilterExpression>,
     ) -> Self {
-        let needs_modified = [&match_expressions, &exclude_expressions]
+        // Collect the union from both expressions. A family alone cannot tell us
+        // which timestamps a decision reads.
+        let mut timestamp_fields = TimestampFields::NONE;
+        for expression in [&match_expressions, &exclude_expressions]
             .into_iter()
             .flatten()
-            .any(|expression| expression.referenced_fields().modified);
-        let requirements = if needs_modified {
-            MetadataRequirements::NONE.with(MetadataFamily::Timestamps)
-        } else {
-            MetadataRequirements::NONE
-        };
+        {
+            let referenced = expression.referenced_fields();
+            if referenced.modified {
+                timestamp_fields = timestamp_fields.with(TimestampField::Modified);
+            }
+        }
         Self {
             selection_key: selection_key(match_expressions.as_ref(), exclude_expressions.as_ref()),
             match_expressions,
             exclude_expressions,
-            requirements,
+            timestamp_fields,
             time_anchor: None,
         }
     }
@@ -171,7 +176,15 @@ fn filter_input<'a>(candidate: &TraversalCandidate<'a>) -> FilterInput<'a> {
 
 impl TraversalFilter for DslTraversalFilter {
     fn required_metadata(&self) -> MetadataRequirements {
-        self.requirements
+        if self.timestamp_fields == TimestampFields::NONE {
+            MetadataRequirements::NONE
+        } else {
+            MetadataRequirements::NONE.with(MetadataFamily::Timestamps)
+        }
+    }
+
+    fn required_timestamp_fields(&self) -> TimestampFields {
+        self.timestamp_fields
     }
 
     fn resume_key(&self) -> Option<Vec<u8>> {
@@ -347,21 +360,29 @@ mod tests {
 
     #[test]
     fn needs_modified_only_when_referenced() {
-        assert!(
-            !filter(Some("name == \"*.log\""), None)
-                .required_metadata()
-                .contains(MetadataFamily::Timestamps)
-        );
-        assert!(
-            filter(Some("modified < 7d"), None)
-                .required_metadata()
-                .contains(MetadataFamily::Timestamps)
-        );
-        assert!(
-            filter(None, Some("size > 1 and modified > \"2024-01-01\""))
-                .required_metadata()
-                .contains(MetadataFamily::Timestamps)
-        );
+        for (include, exclude, fields) in [
+            (Some("name == \"*.log\""), None, TimestampFields::NONE),
+            (Some("modified < 7d"), None, TimestampFields::MODIFIED),
+            (
+                None,
+                Some("size > 1 and modified > \"2024-01-01\""),
+                TimestampFields::MODIFIED,
+            ),
+            (
+                Some("modified < 7d"),
+                Some("modified < 1d"),
+                TimestampFields::MODIFIED,
+            ),
+        ] {
+            let filter = filter(include, exclude);
+            assert_eq!(filter.required_timestamp_fields(), fields);
+            assert_eq!(
+                filter
+                    .required_metadata()
+                    .contains(MetadataFamily::Timestamps),
+                fields != TimestampFields::NONE
+            );
+        }
     }
 
     #[test]

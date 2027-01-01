@@ -2,7 +2,7 @@
 
 use crate::model::{
     MetadataCapabilities, MetadataFamily as F, ObservationMode, ObservationPlan,
-    ObservationSupport as S,
+    ObservationSupport as S, TimestampField as T,
 };
 
 pub(super) fn observation_capabilities() -> MetadataCapabilities {
@@ -32,7 +32,9 @@ pub(super) fn observation_capabilities() -> MetadataCapabilities {
                 S::NotApplicable
             },
         )
-        .with(F::Timestamps, S::Supported)
+        .with_timestamp_field(T::Accessed, S::Supported)
+        .with_timestamp_field(T::Modified, S::Supported)
+        .with_timestamp_field(T::Created, S::Supported)
 }
 
 pub(super) fn copied_metadata_observation_plan() -> ObservationPlan {

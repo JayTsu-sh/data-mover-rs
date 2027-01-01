@@ -8,7 +8,7 @@ use crate::model::{
     FailureClass, MetadataCapabilities, MetadataFamily as F, MetadataObservation,
     MetadataObservations, MetadataProvenance, ObservationMode, ObservationPlan,
     ObservationSupport as S, Operation, SourceVersion, StoragePath, StorageTimestamp,
-    TimePrecision, TimestampMetadata, Transience,
+    TimePrecision, TimestampField as T, TimestampMetadata, Transience,
 };
 use crate::storage::{Metadata, MetadataMutation, StorageRoleFailure};
 
@@ -34,7 +34,9 @@ impl Metadata for HdfsMetadata {
             .with(F::Xattrs, S::Unsupported)
             .with(F::Tags, S::NotApplicable)
             .with(F::OwnershipMode, S::Unsupported)
-            .with(F::Timestamps, S::Supported)
+            .with_timestamp_field(T::Accessed, S::Supported)
+            .with_timestamp_field(T::Modified, S::Supported)
+            .with_timestamp_field(T::Created, S::NotApplicable)
     }
 
     async fn permissions(

@@ -9,6 +9,10 @@ struct InlineFailure {
 
 #[async_trait]
 impl Metadata for InlineFailure {
+    fn observation_capabilities(&self) -> crate::model::MetadataCapabilities {
+        modified_capabilities()
+    }
+
     fn observe_listed(
         &self,
         _descriptor: &SourceDescriptor,

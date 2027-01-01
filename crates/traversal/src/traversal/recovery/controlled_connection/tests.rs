@@ -106,6 +106,7 @@ fn fixture(reconnect: TraversalReconnect) -> Connection {
         Arc::new(RecoveryCounters::default()),
         CancellationToken::new(),
     )
+    .unwrap()
 }
 
 #[tokio::test(start_paused = true)]

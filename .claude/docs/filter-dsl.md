@@ -80,8 +80,40 @@ DSL 续扫指纹绑定解析后的表达式和过滤语义版本（当前为 v2�
 | `extension` | 与 `Path::extension` 一致：最后一个 `.` 之后，且该 `.` 前必须有内容，所以 `.bashrc` 没有扩展名。永不为 `None` |
 | `size` | 目录取 `Some(0)`，否则 `size` 条件会退化成放行的 `LazyMatch`。S3 版本化桶上一个 key 一项（P7 C11b）：`size` = 当前版本的大小，`modified` = 最新一条记录的时间；当前已删的 key（最新是删除标记）`size` 取 `None`、`modified` 是删除标记的时间（会命中“最近修改”类条件），**有意保留**这个 `LazyMatch`（用户决定 2026-09-25）：`size` 条件本身从不滤掉标记（表达式里的其他条件照常判断），这样历史迁移会带上大文件的删除记录 —— 标记不带数据；目的端该 key 上没有对象时，重放一个从没拷过的 key 的删除不改任何数据（有对象时重放会把它藏到新标记后面，是否重放由调用方判断） |
 
-**待观察的 `modified` 不能先评估**：`FilterExpression::referenced_fields().modified`
-为真时，适配器通过 `TraversalFilter::required_metadata()` 声明 `Timestamps` 依赖。
+### 按存储实例判断时间字段能力
+
+从已连接的 `Storage` 获取元数据角色，无需列举目录或探测某个文件。调用方可枚举全部字段、查询单个字段或校验过滤器用到的组合。
+
+```rust
+use data_mover::model::{ObservationSupport, TimestampField, TimestampFields};
+
+let caps = storage.metadata()?.observation_capabilities();
+let fields = TimestampField::ALL.map(|field| (field, caps.timestamp_field_support(field)));
+let can_read_atime =
+    caps.timestamp_field_support(TimestampField::Accessed) == ObservationSupport::Supported;
+let required = TimestampFields::ACCESSED.with(TimestampField::Modified);
+let admission = caps.validate_timestamp_fields(required); // Ok(()) 或 Err(首个不可用字段)
+```
+
+内置后端逐项声明能力。Local 和 CIFS 可读访问、修改和创建时间，Local 的创建时间受文件系统限制。
+NFS 和 HDFS 可读访问和修改时间。当前 NFS 适配器取到的 `ctime` 是属性变更时间，所以创建时间标为
+`Unsupported`。HDFS 的创建时间、S3 的访问和创建时间为 `NotApplicable`。S3 的修改时间来自
+`Last-Modified`。能力只说明后端能否提供此类信息，具体条目仍可能缺值，访问时间也可能因挂载策略滞后。
+
+过滤器通过 `required_timestamp_fields()` 声明读取的字段。包装器需转发依赖，组合过滤器取并集。
+声明任一时间字段就会引入 `Timestamps` 族依赖。显式省略该族时，遍历器优先报
+`OmittedFilterMetadata`。否则，任一字段为 `Unknown`、`Unsupported` 或 `NotApplicable`
+都会在首次列举前报 `UnsupportedTimestampField`，包括 `InlineOnly` 模式。
+普通遍历重连时，先校验新连接的能力，再重试出错的读取操作。读取成功后再次校验，
+因为读取可能更新能力缓存。收到配置错误时，之前的连接可能已经交付了部分条目。
+被拒绝的新连接不会触发 `Resumed` 或增加成功恢复次数。
+断点指纹同时绑定字段集合和对应族的观察模式，字段改变时必须重新扫描。
+
+当前 DSL 只接入 `modified`。后续加入 `accessed` 时，在包含和排除表达式中收集
+`TimestampField::Accessed`，从 `candidate.metadata.timestamps().value()` 读取 `accessed`。
+准入与续扫逻辑无需按协议增加分支。
+
+**待观察的 `modified` 不能先评估**。适配器根据表达式引用声明 `Modified` 字段和 `Timestamps` 族。
 调用方必须在 `ObservationPlan` 中显式选择 timestamps 模式；`Omit` 在列举前报配置错误，
 过滤器不会自动扩大观察计划。`InlineOnly` 仅复用列举信息；`BestEffort` / `Required`
 在信息不足时允许额外观察。依赖已由 inline 信息确定的条目立即决策，被过滤的条目不做仅为输出准备的观察；

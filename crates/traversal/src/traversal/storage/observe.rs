@@ -24,7 +24,7 @@ use tokio::sync::{OnceCell, mpsc};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use super::{Deferred, Shared, entry_failure, throttling_scoped_to};
+use super::{Deferred, MetadataView, Policy, Shared, entry_failure, throttling_scoped_to};
 use crate::model::{
     EntryKind, EntryOperationFailure, FailureClass, MAX_MODEL_FIELD_BYTES, MetadataObservation,
     MetadataObservations, MetadataProvenance, MetadataRequirements, ObjectHistory, ObservationMode,
@@ -102,7 +102,7 @@ fn failed_observations(
 /// traversal. Cancelled part way, the key is abandoned (the traversal is ending and delivers
 /// nothing more). The entry's own metadata is its current version's, or what the listing said.
 async fn observe_history(
-    metadata_role: &dyn Metadata,
+    view: MetadataView<'_>,
     mut descriptor: SourceDescriptor,
     mut history: Box<ObjectHistory>,
     plan: ObservationPlan,
@@ -117,7 +117,7 @@ async fn observe_history(
             ))
         })?;
     let path = &history_path;
-    let capabilities = metadata_role.observation_capabilities();
+    let capabilities = view.capabilities;
     let mut observations = Vec::new();
     for record in history.records_mut() {
         if record.is_delete_marker() || (latest_only && !record.is_latest()) {
@@ -138,7 +138,8 @@ async fn observe_history(
         let Some(version) = record.source() else {
             continue;
         };
-        let observed = metadata_role
+        let observed = view
+            .role
             .observe_copy_bound_version(path, record.identity(), &version, requested)
             .await
             .map_err(|failure| throttling_scoped_to(path, Operation::Observe, failure))
@@ -171,7 +172,7 @@ async fn observe_history(
     }
     let mut metadata = match history.current().and_then(VersionRecord::metadata) {
         Some(current) => current.clone(),
-        None => match metadata::inline(metadata_role, &descriptor, plan) {
+        None => match metadata::inline(view, &descriptor, plan) {
             Ok(metadata) => metadata,
             Err(failure) => {
                 return Err(ObservationError {
@@ -334,22 +335,22 @@ impl Listed {
 /// Observes `descriptor` without I/O, inside the listing's task, when nothing about it needs
 /// any.
 pub(super) fn observe_listed(
-    metadata_role: &dyn Metadata,
+    view: MetadataView<'_>,
     mut descriptor: SourceDescriptor,
     plan: ObservationPlan,
 ) -> Listed {
     if let Some(marker) = descriptor.listing.directory_marker.take() {
-        return marker::listed(metadata_role, descriptor, *marker, plan);
+        return marker::listed(view, descriptor, *marker, plan);
     }
     if descriptor.kind == EntryKind::Symlink {
         return Listed::Unobserved(Box::new(descriptor));
     }
-    match metadata_without_io(metadata_role, plan, &descriptor) {
+    match metadata_without_io(view, plan, &descriptor) {
         Some(Ok(metadata)) => {
             if plan != ObservationPlan::default()
                 && let Some(history) = descriptor.listing.history.as_deref_mut()
             {
-                let capabilities = metadata_role.observation_capabilities();
+                let capabilities = view.capabilities;
                 for record in history.records_mut() {
                     if !record.is_delete_marker() {
                         record.set_metadata(metadata::record_inline(
@@ -371,28 +372,24 @@ pub(super) fn observe_listed(
 /// the traversal's: a key's history stops being observed once it fires.
 pub(super) async fn observe(
     namespace: &dyn Namespace,
-    metadata_role: &dyn Metadata,
+    role: &dyn Metadata,
     mut descriptor: SourceDescriptor,
-    plan: ObservationPlan,
+    policy: &Policy,
     latest_only: bool,
     cancel: &CancellationToken,
     consumer: Option<MetadataRequirements>,
 ) -> Result<ObservedEntry, ObservationError> {
+    // Deferred jobs carry the descriptor. Apply the same per-entry policy as inline
+    // observation before dispatching to any role, including after a reconnect.
+    let plan = policy.observation_plan_for(&descriptor);
+    let view = policy.bind(role);
     if let Some(marker) = descriptor.listing.directory_marker.take() {
-        return marker::observe(namespace, metadata_role, descriptor, *marker, plan).await;
+        return marker::observe(namespace, view, descriptor, *marker, plan).await;
     }
     if let Some(history) = descriptor.listing.history.take() {
-        return observe_history(
-            metadata_role,
-            descriptor,
-            history,
-            plan,
-            latest_only,
-            cancel,
-        )
-        .await;
+        return observe_history(view, descriptor, history, plan, latest_only, cancel).await;
     }
-    observe_entry(namespace, metadata_role, descriptor, plan, consumer, None).await
+    observe_entry(namespace, view, descriptor, plan, consumer, None).await
 }
 
 pub(super) struct LinkSnapshot<'a> {
@@ -402,22 +399,13 @@ pub(super) struct LinkSnapshot<'a> {
 
 pub(super) async fn observe_entry(
     namespace: &dyn Namespace,
-    metadata_role: &dyn Metadata,
+    view: MetadataView<'_>,
     descriptor: SourceDescriptor,
     plan: ObservationPlan,
     consumer: Option<MetadataRequirements>,
     cached: Option<&LinkSnapshot<'_>>,
 ) -> Result<ObservedEntry, ObservationError> {
-    match observe_io(
-        namespace,
-        metadata_role,
-        &descriptor,
-        plan,
-        consumer,
-        cached,
-    )
-    .await
-    {
+    match observe_io(namespace, view, &descriptor, plan, consumer, cached).await {
         Ok((metadata, target)) => assemble(descriptor, metadata, target),
         Err(mut error) => {
             error.failure = confirm_vanished(namespace, &descriptor.path, error.failure).await;
@@ -429,13 +417,13 @@ pub(super) async fn observe_entry(
 /// The metadata and link target of `descriptor` that need backend I/O.
 async fn observe_io(
     namespace: &dyn Namespace,
-    metadata_role: &dyn Metadata,
+    view: MetadataView<'_>,
     descriptor: &SourceDescriptor,
     plan: ObservationPlan,
     consumer: Option<MetadataRequirements>,
     cached: Option<&LinkSnapshot<'_>>,
 ) -> Result<(MetadataObservations, Option<SymlinkTarget>), ObservationError> {
-    let read = || observe_metadata(metadata_role, descriptor, plan, consumer);
+    let read = || observe_metadata(view, descriptor, plan, consumer);
     let metadata = match cached {
         Some(snapshot) => snapshot
             .metadata
@@ -662,6 +650,7 @@ async fn observe_block(
     let latest_only = shared.request.latest_metadata_only;
     let namespace = shared.namespace.as_ref();
     let metadata = shared.metadata.as_ref();
+    let policy = &shared.policy;
     let cancel = &shared.request.cancel;
     let mut inflight = FuturesUnordered::new();
     let mut open = true;
@@ -672,11 +661,10 @@ async fn observe_block(
                 // holds no handle, so it is simply not started.
                 Some(_) if shared.request.cancel.is_cancelled() => {}
                 Some(Job { sequence, descriptor, deferred }) => {
-                    let plan = shared.policy.observation_plan_for(&descriptor);
                     inflight.push(async move {
-                    let kind = descriptor.kind;
-                    let result = observe(namespace, metadata, *descriptor, plan, latest_only, cancel, None).await;
-                    (sequence, result.map(Box::new), deferred, kind)
+                        let kind = descriptor.kind;
+                        let result = observe(namespace, metadata, *descriptor, policy, latest_only, cancel, None).await;
+                        (sequence, result.map(Box::new), deferred, kind)
                     });
                 },
                 None => open = false,
@@ -696,19 +684,20 @@ async fn observe_block(
 mod fact_ownership_tests;
 
 async fn observe_metadata(
-    metadata_role: &dyn Metadata,
+    view: MetadataView<'_>,
     descriptor: &SourceDescriptor,
     plan: ObservationPlan,
     consumer: Option<MetadataRequirements>,
 ) -> Result<MetadataObservations, ObservationError> {
     // A throttled request is this child's failure, never the traversal's end (P7 §8).
     let scoped = |failure| throttling_scoped_to(&descriptor.path, Operation::Observe, failure);
-    let metadata = if let Some(metadata) = metadata_without_io(metadata_role, plan, descriptor) {
+    let metadata = if let Some(metadata) = metadata_without_io(view, plan, descriptor) {
         metadata?
     } else {
-        let inline = metadata::inline(metadata_role, descriptor, plan)?;
-        let requested = metadata::io_plan(plan, &inline, metadata_role.observation_capabilities());
-        let observed = match metadata_role
+        let inline = metadata::inline(view, descriptor, plan)?;
+        let requested = metadata::io_plan(plan, &inline, view.capabilities);
+        let observed = match view
+            .role
             .observe(&descriptor.path, requested)
             .await
             .map_err(scoped)

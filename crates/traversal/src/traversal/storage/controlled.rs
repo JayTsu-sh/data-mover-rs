@@ -15,6 +15,7 @@ use super::{DirectoryWork, Shared, StorageTraversalSource, root_work};
 use crate::model::{BackendIdentity, EntryKind, EntrySnapshot, FailureClass};
 use crate::storage::{ListRequest, ListingStream, StorageRoleFailure};
 use crate::traversal::channel::{self, ItemSender};
+use crate::traversal::configuration;
 use crate::traversal::consumer::ConsumerState;
 use crate::traversal::recovery::{
     controlled_connection::Connection,
@@ -73,11 +74,12 @@ pub(super) fn start_recovering(
     if let Some(error) = refusal {
         return super::refuse(&request, TraversalTerminalFailure::Configuration(error));
     }
-    let requirements = match crate::traversal::configuration::validate(
-        &request,
-        source.metadata.observation_capabilities(),
-    ) {
-        Ok(requirements) => requirements,
+    let capabilities = recovery.as_ref().map_or_else(
+        || source.metadata.observation_capabilities(),
+        Connection::initial_metadata,
+    );
+    let admission = match configuration::validate(&request, capabilities) {
+        Ok(admission) => admission,
         Err(error) => {
             return super::refuse(&request, TraversalTerminalFailure::Configuration(error));
         }
@@ -89,7 +91,7 @@ pub(super) fn start_recovering(
         source.namespace.clone(),
         source.metadata.clone(),
         request,
-        requirements,
+        admission,
         None,
         source.probe.clone(),
     );

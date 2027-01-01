@@ -19,8 +19,24 @@ use crate::storage::{
 /// Metadata observation and application role. It never implicitly refetches omitted facts.
 #[async_trait]
 pub trait Metadata: Send + Sync {
-    /// Instance-specific observation support, queried without backend I/O. Unknown by default
-    /// so external roles can continue to determine support while observing individual entries.
+    /// Instance-specific observation support, queried without backend I/O. Ordinary observations
+    /// may resolve `Unknown` per entry. Traversal filters require explicit or inherited
+    /// `Supported` for each timestamp they read, even with `InlineOnly`. The default declares
+    /// no such support. Wrappers must forward the connected role's capabilities.
+    ///
+    /// ```
+    /// use data_mover_storage_core::model::{ObservationSupport, TimestampField, TimestampFields};
+    /// use data_mover_storage_core::storage::Storage;
+    /// # fn check(storage: &Storage) -> Result<(), Box<dyn std::error::Error>> {
+    /// let caps = storage.metadata()?.observation_capabilities();
+    /// let atime = caps.timestamp_field_support(TimestampField::Accessed);
+    /// let required = TimestampFields::ACCESSED.with(TimestampField::Modified);
+    /// if let Err(field) = caps.validate_timestamp_fields(required) {
+    ///     assert_ne!(caps.timestamp_field_support(field), ObservationSupport::Supported);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     fn observation_capabilities(&self) -> MetadataCapabilities {
         MetadataCapabilities::default()
     }

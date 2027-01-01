@@ -1,6 +1,6 @@
 //! Reuse listed observations, authorize additional calls, and validate required results.
 
-use super::entry_failure;
+use super::{MetadataView, entry_failure};
 
 use crate::model::{
     EntryOperationFailure, FailureClass, MetadataCapabilities, MetadataFamily as F,
@@ -8,7 +8,7 @@ use crate::model::{
     ObservationMode as M, ObservationPlan, ObservationSupport as S, Operation, StorageTimestamp,
     TimestampMetadata, Transience,
 };
-use crate::storage::{Metadata, SourceDescriptor, StorageRoleFailure};
+use crate::storage::{SourceDescriptor, StorageRoleFailure};
 
 fn known<T>(mode: M, support: S, value: O<T>) -> O<T> {
     if mode == M::Omit {
@@ -85,11 +85,11 @@ pub(super) fn record_inline(
 
 /// A completed snapshot of only information that can be obtained without another call.
 pub(super) fn inline(
-    role: &dyn Metadata,
+    view: MetadataView<'_>,
     descriptor: &SourceDescriptor,
     plan: ObservationPlan,
 ) -> Result<MetadataObservations, StorageRoleFailure> {
-    let capabilities = role.observation_capabilities();
+    let capabilities = view.capabilities;
     if !descriptor.listing.listing_only {
         let inline_plan = F::ALL
             .into_iter()
@@ -103,7 +103,7 @@ pub(super) fn inline(
                     },
                 )
             });
-        if let Some(answer) = role.observe_listed(descriptor, inline_plan) {
+        if let Some(answer) = view.role.observe_listed(descriptor, inline_plan) {
             return answer.map(|metadata| apply_support(metadata, plan, capabilities));
         }
     }
@@ -255,8 +255,8 @@ pub(super) fn validate(
     Ok(metadata)
 }
 
-pub(crate) fn without_io(
-    role: &dyn Metadata,
+pub(in crate::traversal::storage) fn without_io(
+    view: MetadataView<'_>,
     plan: ObservationPlan,
     descriptor: &SourceDescriptor,
 ) -> Option<Result<MetadataObservations, StorageRoleFailure>> {
@@ -276,13 +276,13 @@ pub(crate) fn without_io(
     {
         return None;
     }
-    dependency_without_io(role, plan, descriptor)
+    dependency_without_io(view, plan, descriptor)
 }
 
 /// A filter reads the key's current metadata. Older versions needed only for output must not
 /// delay its decision when the listing already answers those dependencies.
-pub(crate) fn dependency_without_io(
-    role: &dyn Metadata,
+pub(in crate::traversal::storage) fn dependency_without_io(
+    view: MetadataView<'_>,
     plan: ObservationPlan,
     descriptor: &SourceDescriptor,
 ) -> Option<Result<MetadataObservations, StorageRoleFailure>> {
@@ -290,22 +290,21 @@ pub(crate) fn dependency_without_io(
         return Some(Ok(MetadataObservations::default()));
     }
     if !descriptor.listing.listing_only
-        && let Some(answer) = role.observe_listed(descriptor, plan)
+        && let Some(answer) = view.role.observe_listed(descriptor, plan)
     {
         return Some(answer.and_then(|metadata| {
             validate(
                 descriptor,
                 plan,
-                apply_support(metadata, plan, role.observation_capabilities()),
+                apply_support(metadata, plan, view.capabilities),
             )
         }));
     }
-    let metadata = match inline(role, descriptor, plan) {
+    let metadata = match inline(view, descriptor, plan) {
         Ok(metadata) => metadata,
         Err(error) => return Some(Err(error)),
     };
-    if !descriptor.listing.listing_only
-        && io_plan(plan, &metadata, role.observation_capabilities()).permits_io()
+    if !descriptor.listing.listing_only && io_plan(plan, &metadata, view.capabilities).permits_io()
     {
         return None;
     }

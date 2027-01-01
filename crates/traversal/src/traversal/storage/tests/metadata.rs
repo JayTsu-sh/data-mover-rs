@@ -60,7 +60,9 @@ struct Observed {
 #[async_trait]
 impl Metadata for Observed {
     fn observation_capabilities(&self) -> MetadataCapabilities {
-        MetadataCapabilities::default().with(F::Tags, self.support)
+        MetadataCapabilities::default()
+            .with(F::Tags, self.support)
+            .with_timestamp_field(crate::model::TimestampField::Modified, S::Supported)
     }
 
     async fn observe(
@@ -201,6 +203,14 @@ struct Depends {
 impl TraversalFilter for Depends {
     fn required_metadata(&self) -> MetadataRequirements {
         MetadataRequirements::NONE.with(self.family)
+    }
+
+    fn required_timestamp_fields(&self) -> crate::model::TimestampFields {
+        if self.family == F::Timestamps {
+            crate::model::TimestampFields::MODIFIED
+        } else {
+            crate::model::TimestampFields::NONE
+        }
     }
 
     fn decide(&self, candidate: &TraversalCandidate<'_>) -> TraversalDecision {
@@ -555,3 +565,4 @@ async fn a_required_dependency_failure_on_a_directory_still_visits_its_subtree()
 
 mod directory_objects;
 mod observation_failures;
+mod timestamps;

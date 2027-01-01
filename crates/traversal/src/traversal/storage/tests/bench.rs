@@ -18,6 +18,13 @@ use super::super::observe::{Listed, observe_listed};
 use super::*;
 use crate::model::{ObservationMode, StorageTimestamp, TimePrecision};
 
+fn fake_metadata() -> MetadataView<'static> {
+    MetadataView {
+        role: &FakeMetadata,
+        capabilities: FakeMetadata.observation_capabilities(),
+    }
+}
+
 /// Listings built once, handed out by clone: the clone is what a real listing's construction
 /// roughly costs, and it is the same before and after any change to the driver.
 struct PrebuiltNamespace {
@@ -209,7 +216,7 @@ fn assembly_cost_per_entry() {
         let started = Instant::now();
         let mut assembled = Vec::with_capacity(count);
         for descriptor in batch {
-            match observe_listed(&FakeMetadata, descriptor, plan) {
+            match observe_listed(fake_metadata(), descriptor, plan) {
                 Listed::Observed(Ok(entry)) => assembled.push(entry),
                 _ => panic!("a plain file needs no I/O"),
             }
@@ -241,7 +248,7 @@ fn describe_and_assemble_cost_per_entry() {
         let mut assembled = Vec::with_capacity(paths.len());
         for (seed, value) in (0_u64..).zip(&paths) {
             let descriptor = nfs_like(&identity, value, EntryKind::File, seed);
-            match observe_listed(&FakeMetadata, descriptor, ObservationPlan::default()) {
+            match observe_listed(fake_metadata(), descriptor, ObservationPlan::default()) {
                 Listed::Observed(Ok(entry)) => assembled.push(entry),
                 _ => panic!("a plain file needs no I/O"),
             }
@@ -273,7 +280,7 @@ fn describe_and_assemble_on_four_threads() {
                         let value = format!("dir-{:05}/file-{seed:07}.dat", seed / 100);
                         let descriptor = nfs_like(identity, &value, EntryKind::File, seed);
                         let Listed::Observed(Ok(entry)) =
-                            observe_listed(&FakeMetadata, descriptor, ObservationPlan::default())
+                            observe_listed(fake_metadata(), descriptor, ObservationPlan::default())
                         else {
                             panic!("a plain file needs no I/O")
                         };

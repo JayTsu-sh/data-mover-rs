@@ -15,7 +15,7 @@ use crate::model::{
     AclEncoding, AclMetadata, BackendIdentity, FailureClass, MetadataCapabilities,
     MetadataFamily as F, MetadataObservation, MetadataObservations, MetadataProvenance,
     ObservationMode, ObservationPlan, ObservationSupport as S, Operation, StoragePath,
-    StorageTimestamp, TimePrecision, TimestampMetadata,
+    StorageTimestamp, TimePrecision, TimestampField as T, TimestampMetadata,
 };
 use crate::storage::{Metadata, MetadataMutation, StorageRoleFailure};
 
@@ -180,7 +180,9 @@ impl Metadata for CifsMetadata {
             .with(F::Xattrs, S::Unsupported)
             .with(F::Tags, S::NotApplicable)
             .with(F::OwnershipMode, S::NotApplicable)
-            .with(F::Timestamps, S::Supported)
+            .with_timestamp_field(T::Accessed, S::Supported)
+            .with_timestamp_field(T::Modified, S::Supported)
+            .with_timestamp_field(T::Created, S::Supported)
     }
 
     fn copied_metadata_observation_plan(&self) -> Option<ObservationPlan> {
@@ -725,10 +727,19 @@ mod tests {
         let observed = adapter
             .observe_bound(&path, &descriptor.source_identity, plan)
             .await?;
-        assert!(matches!(
-            observed.timestamps(),
-            MetadataObservation::Value { .. }
-        ));
+        let capabilities = adapter.observation_capabilities();
+        let times = observed
+            .timestamps()
+            .value()
+            .ok_or("missing SMB timestamps")?;
+        for (field, value) in [
+            (T::Accessed, times.accessed),
+            (T::Modified, times.modified),
+            (T::Created, times.created),
+        ] {
+            assert_eq!(capabilities.timestamp_field_support(field), S::Supported);
+            assert!(value.is_some(), "{field:?}");
+        }
         assert_eq!(
             observed.ownership_mode(),
             &MetadataObservation::NotApplicable

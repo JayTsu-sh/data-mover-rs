@@ -99,6 +99,10 @@ pub(super) struct TimesMetadata {
 
 #[async_trait]
 impl Metadata for TimesMetadata {
+    fn observation_capabilities(&self) -> crate::model::MetadataCapabilities {
+        modified_capabilities()
+    }
+
     async fn observe(
         &self,
         observed: &StoragePath,
@@ -142,6 +146,10 @@ pub(super) struct ByTime;
 impl TraversalFilter for ByTime {
     fn required_metadata(&self) -> MetadataRequirements {
         MetadataRequirements::NONE.with(MetadataFamily::Timestamps)
+    }
+
+    fn required_timestamp_fields(&self) -> crate::model::TimestampFields {
+        crate::model::TimestampFields::MODIFIED
     }
 
     fn decide(&self, candidate: &TraversalCandidate<'_>) -> TraversalDecision {
@@ -426,6 +434,10 @@ struct EveryModified;
 impl TraversalFilter for EveryModified {
     fn required_metadata(&self) -> MetadataRequirements {
         MetadataRequirements::NONE.with(MetadataFamily::Timestamps)
+    }
+
+    fn required_timestamp_fields(&self) -> crate::model::TimestampFields {
+        crate::model::TimestampFields::MODIFIED
     }
 
     fn decide(&self, candidate: &TraversalCandidate<'_>) -> TraversalDecision {

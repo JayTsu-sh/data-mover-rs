@@ -361,10 +361,22 @@ A traversal may also carry an admission policy (`TraversalFilter`) and a depth b
 decides, per enumerated child, whether the entry is emitted, whether the directory is listed, and
 whether the policy still applies below it; a directory that is not emitted may still be listed, and
 a subtree admitted unconditionally is never consulted again. The policy is expressed as a trait, so
-traversal stays independent of any expression language. When a policy needs the modification time,
-the traversal observes the entry before deciding and, if the plan omitted timestamps, raises them to
-`InlineOnly` for that traversal; it never evaluates a policy against an absent timestamp. A listing
-that already returns timestamps satisfies a timestamps-only plan without a second call.
+traversal stays independent of any expression language.
+
+Filters declare the metadata families they read through `required_metadata()` and each timestamp
+field through `required_timestamp_fields()`. Wrappers forward both declarations. Any timestamp
+field implies the `Timestamps` family. Before the first listing, traversal rejects an omitted dependency
+with `OmittedFilterMetadata` and leaves the caller's plan unchanged. It then checks each declared
+timestamp field against the connected metadata role. Only `Supported` passes this check, even for
+`InlineOnly`. Other states produce `UnsupportedTimestampField`. Ordinary recovery repeats these
+checks before probing the failed read and after a successful probe. A configuration error can
+therefore follow earlier deliveries. See [ADR 0008](../adr/0008-streaming-traversal-and-object-history.md)
+for the recovery and reporting rules.
+
+Decisions wait for the requested observations to settle. A completed observation can still lack
+an individual timestamp. For example, a filter can receive `modified: None` when an `InlineOnly`
+listing supplies no modification time. A listing that supplies the requested timestamp family
+satisfies a timestamps-only plan without a second call.
 All states, provenance, empty values, and failures are retained in the opaque entry snapshot.
 
 ### Object history
@@ -426,11 +438,15 @@ and `all_versions_bytes` counts all stored versions (or the file's size without 
 
 ### Scan checkpoints
 
-`Resumable::On` emits checkpoints around its configured interval and on early termination;
-`resume_from` restarts from a checkpoint only when its fingerprint matches the backend, root,
-filter, observation plan, depth, order and connected history capability. Checkpoint format v2
-rejects old versions. The fingerprint uses the caller's filter digest; it is not inferred from a
-trait object. The checkpoint is deliberately conservative: replay is allowed, omission is not.
+`Resumable::On` emits checkpoints around its configured interval and on early termination.
+`resume_from` requires a supported checkpoint version and a matching fingerprint. The fingerprint
+binds the backend identity, listing semantics, root, depth, order, directory object options and
+object history options.
+For a filtered scan it also binds the filter's `resume_key()`, any explicitly required timestamp
+fields and the observation modes of the families the filter depends on. A field requirement
+implies a dependency on the timestamps family. Changes to unrelated observation modes still
+undergo admission checks but leave the fingerprint unchanged. The filter supplies the key for
+its decision logic. Resume may replay entries and must never skip them.
 Blocks advances only beyond delivered blocks; Unordered records queued and active directories.
 An oversized frontier disables checkpoint emission rather than recording incomplete progress.
 

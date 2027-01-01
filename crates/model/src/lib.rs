@@ -25,7 +25,8 @@ pub use metadata_observation::{
     ObjectTag, ObservationMode, ObservationPlan, OwnershipMode, TimestampMetadata,
 };
 pub use metadata_requirements::{
-    MetadataCapabilities, MetadataFamily, MetadataRequirements, ObservationSupport,
+    MetadataCapabilities, MetadataFamily, MetadataRequirements, ObservationSupport, TimestampField,
+    TimestampFields,
 };
 pub use observation::{
     EntryIdentityKey, EntrySnapshot, IdentityStrength, ObservedEntry, SnapshotDecodeError,

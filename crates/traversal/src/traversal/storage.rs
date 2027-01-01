@@ -8,18 +8,20 @@ use std::time::Instant;
 use tokio::sync::oneshot;
 
 use super::channel;
+use super::configuration::MetadataAdmission;
 use super::recovery::controlled_connection::Connection;
 use super::recovery::controlled_listing::DirectoryOrigin;
 
 use super::{
-    DirectoryObjectMetadata, ScanFailure, TraversalCandidate, TraversalDecision, TraversalFilter,
-    TraversalItem, TraversalOrder, TraversalRequest, TraversalSession, TraversalSource,
-    TraversalTerminalFailure, relative_to,
+    DirectoryObjectMetadata, ScanFailure, TraversalCandidate, TraversalConfigurationError,
+    TraversalDecision, TraversalFilter, TraversalItem, TraversalOrder, TraversalRequest,
+    TraversalSession, TraversalSource, TraversalTerminalFailure, relative_to,
 };
 use crate::model::{
     BackendIdentity, EntryKind, EntryOperationFailure, FailureClass, MAX_HISTORY_RECORDS,
-    MetadataFamily, MetadataObservations, MetadataRequirements, ObservationMode, ObservationPlan,
-    ObservationSupport, ObservedEntry, Operation, StoragePath, Transience,
+    MetadataCapabilities, MetadataFamily, MetadataObservations, MetadataRequirements,
+    ObservationMode, ObservationPlan, ObservationSupport, ObservedEntry, Operation, StoragePath,
+    Transience,
 };
 use crate::storage::{
     CapabilityUnavailable, DescentHint, Metadata, Namespace, SourceDescriptor, Storage,
@@ -151,6 +153,14 @@ impl StorageTraversalSource {
         })
     }
 
+    /// Use the connected metadata role before any initial or recovery read.
+    pub(super) fn validate_metadata(
+        &self,
+        request: &TraversalRequest,
+    ) -> Result<MetadataAdmission, TraversalConfigurationError> {
+        super::configuration::validate(request, self.metadata.observation_capabilities())
+    }
+
     pub(super) fn traverse_recovering(
         &self,
         request: TraversalRequest,
@@ -237,11 +247,21 @@ impl TraversalSource for StorageTraversalSource {
         if request.consumer_completion_budget.is_some() {
             return controlled::start(self, request);
         }
-        let capabilities = self.metadata.observation_capabilities();
-        let requirements = match super::configuration::validate(&request, capabilities) {
-            Ok(requirements) => requirements,
+        let admission = match self.validate_metadata(&request) {
+            Ok(admission) => admission,
             Err(error) => return refuse(&request, TraversalTerminalFailure::Configuration(error)),
         };
+        self.traverse_admitted(request, admission)
+    }
+}
+
+impl StorageTraversalSource {
+    /// Start the ordinary attempt with the exact admission accepted before publishing recovery.
+    pub(super) fn traverse_admitted(
+        &self,
+        request: TraversalRequest,
+        admission: MetadataAdmission,
+    ) -> TraversalSession {
         let listing_resume_key = self.namespace.listing_resume_key();
         let resume = match Resume::prepare(&request, &self.identity, listing_resume_key, || {
             self.probe.clock()
@@ -260,7 +280,7 @@ impl TraversalSource for StorageTraversalSource {
             namespace,
             metadata,
             request,
-            requirements,
+            admission,
             resume,
             probe.clone(),
         ));
@@ -329,6 +349,7 @@ struct Deferred {
 
 /// Per-traversal admission policy derived once from the request.
 struct Policy {
+    capabilities: MetadataCapabilities,
     filter: Option<Arc<dyn TraversalFilter>>,
     /// Families that must settle before a filtered child's decision.
     requirements: MetadataRequirements,
@@ -337,14 +358,13 @@ struct Policy {
 }
 
 impl Policy {
-    fn new(
-        request: &TraversalRequest,
-        requirements: MetadataRequirements,
-        metadata: &dyn Metadata,
-    ) -> Self {
+    fn new(request: &TraversalRequest, admission: MetadataAdmission) -> Self {
         // Known unavailable families cannot justify a call. Keep their completed state in the
         // result while preserving the caller's mode for request validation and checkpoints.
-        let capabilities = metadata.observation_capabilities();
+        let MetadataAdmission {
+            requirements,
+            capabilities,
+        } = admission;
         let observation_plan =
             MetadataFamily::ALL
                 .into_iter()
@@ -361,10 +381,18 @@ impl Policy {
                     }
                 });
         Self {
+            capabilities,
             filter: request.filter.clone(),
             requirements,
             observation_plan,
             directory_object_metadata: request.directory_object_metadata,
+        }
+    }
+
+    fn bind<'a>(&self, role: &'a dyn Metadata) -> MetadataView<'a> {
+        MetadataView {
+            role,
+            capabilities: self.capabilities,
         }
     }
 
@@ -406,6 +434,14 @@ impl Policy {
     }
 }
 
+/// The role follows the current lease. Planning must keep the admitted capabilities
+/// even if a disconnected role has already invalidated its own cache.
+#[derive(Clone, Copy)]
+struct MetadataView<'a> {
+    role: &'a dyn Metadata,
+    capabilities: MetadataCapabilities,
+}
+
 /// What the driver and the tasks it starts share for one traversal.
 struct Shared {
     namespace: Arc<dyn Namespace>,
@@ -425,16 +461,20 @@ struct Shared {
 }
 
 impl Shared {
+    fn metadata(&self) -> MetadataView<'_> {
+        self.policy.bind(self.metadata.as_ref())
+    }
+
     fn new(
         namespace: Arc<dyn Namespace>,
         metadata: Arc<dyn Metadata>,
         request: TraversalRequest,
-        requirements: MetadataRequirements,
+        admission: MetadataAdmission,
         resume: Option<Resume>,
         probe: Probe,
     ) -> Self {
         let parked_listing_limit = namespace.parked_listing_limit().map(NonZeroUsize::get);
-        let policy = Policy::new(&request, requirements, metadata.as_ref());
+        let policy = Policy::new(&request, admission);
         Self {
             namespace,
             metadata,
@@ -465,7 +505,7 @@ fn immediate_decision(
         MetadataRequirements::NONE
     };
     let metadata = observe::dependency_without_io(
-        shared.metadata.as_ref(),
+        shared.metadata(),
         shared.policy.observation_plan.only(requirements),
         descriptor,
     )?

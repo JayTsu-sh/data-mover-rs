@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::super::acl;
 use super::super::source::role_failure;
 use super::*;
-use crate::model::{FailureClass, Transience};
+use crate::model::{FailureClass, TimestampField, TimestampFields, Transience};
 
 #[path = "metadata_cancel_tests.rs"]
 mod metadata_cancel_tests;
@@ -36,6 +36,39 @@ fn xattr_removal_adapter(supported: bool) -> (NfsMetadataAdapter, Arc<Cancelling
         NfsMetadataAdapter::new(protocol.clone(), identity),
         protocol,
     )
+}
+
+#[tokio::test]
+async fn nfs_change_time_does_not_satisfy_a_birth_time_filter()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (adapter, protocol) = xattr_removal_adapter(false);
+    let capabilities = adapter.observation_capabilities();
+    assert_eq!(capabilities.support(F::Timestamps), S::Supported);
+    assert_eq!(
+        capabilities
+            .validate_timestamp_fields(TimestampFields::ACCESSED.with(TimestampField::Modified)),
+        Ok(())
+    );
+    assert_eq!(
+        capabilities.validate_timestamp_fields(TimestampFields::CREATED),
+        Err(TimestampField::Created)
+    );
+    assert_eq!(
+        capabilities.timestamp_field_support(TimestampField::Created),
+        S::Unsupported
+    );
+    assert_eq!(protocol.sets.load(Ordering::SeqCst), 0);
+
+    let facts = adapter
+        .observe(
+            &StoragePath::new("file")?,
+            ObservationPlan::default().with_timestamps(ObservationMode::Required),
+        )
+        .await?;
+    let times = facts.timestamps().value().ok_or("missing timestamps")?;
+    assert_eq!(times.accessed, timestamp(1_700_000_000_123_456_789));
+    assert_eq!(times.modified, timestamp(1_700_000_001_123_456_789));
+    Ok(())
 }
 
 #[tokio::test]

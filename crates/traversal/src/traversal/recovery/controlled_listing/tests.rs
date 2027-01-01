@@ -2,12 +2,13 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use parking_lot::RwLock;
 use tokio::sync::watch;
 
 use super::*;
 use crate::model::{
-    BackendIdentity, MetadataObservations, ObservationMode, ObservationPlan, SourceIdentity,
-    SymlinkTarget, SymlinkTargetEncoding,
+    BackendIdentity, MetadataCapabilities, MetadataObservations, ObservationMode, ObservationPlan,
+    SourceIdentity, SymlinkTarget, SymlinkTargetEncoding,
 };
 use crate::storage::backends::local::test_identity;
 use crate::storage::{
@@ -22,6 +23,9 @@ use crate::traversal::{
 };
 
 struct Fixture {
+    capabilities: RwLock<MetadataCapabilities>,
+    on_list: RwLock<Option<MetadataCapabilities>>,
+    observation: RwLock<Option<Result<MetadataObservations, StorageRoleFailure>>>,
     pages: Vec<Result<ListingPage, StorageRoleFailure>>,
     replace_after: Option<usize>,
     replace_child: AtomicBool,
@@ -100,6 +104,9 @@ impl Namespace for Fixture {
 
     fn list(&self, request: ListRequest) -> ListingStream {
         self.listings.fetch_add(1, Ordering::Relaxed);
+        if let Some(next) = self.on_list.write().take() {
+            *self.capabilities.write() = next;
+        }
         if self.stall.load(Ordering::Relaxed) {
             return ListingStream::from_producer(request.path, |_| async {
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -119,11 +126,18 @@ impl Namespace for Fixture {
 
 #[async_trait]
 impl Metadata for Fixture {
+    fn observation_capabilities(&self) -> MetadataCapabilities {
+        *self.capabilities.read()
+    }
+
     fn observe_listed(
         &self,
         descriptor: &SourceDescriptor,
         _: ObservationPlan,
     ) -> Option<Result<MetadataObservations, StorageRoleFailure>> {
+        if self.observation.read().is_some() {
+            return None;
+        }
         if descriptor.path.as_str() == "other" {
             return Some(Err(network_failure()));
         }
@@ -209,7 +223,10 @@ impl Metadata for Fixture {
         _: &StoragePath,
         _: ObservationPlan,
     ) -> Result<MetadataObservations, StorageRoleFailure> {
-        Ok(MetadataObservations::default())
+        self.observation
+            .read()
+            .clone()
+            .unwrap_or_else(|| Ok(MetadataObservations::default()))
     }
 
     async fn apply(
@@ -234,7 +251,18 @@ fn fixture(
     pages: Vec<Result<ListingPage, StorageRoleFailure>>,
     replace_after: Option<usize>,
 ) -> (Storage, Arc<Fixture>) {
+    fixture_with_capabilities(pages, replace_after, MetadataCapabilities::default())
+}
+
+fn fixture_with_capabilities(
+    pages: Vec<Result<ListingPage, StorageRoleFailure>>,
+    replace_after: Option<usize>,
+    capabilities: MetadataCapabilities,
+) -> (Storage, Arc<Fixture>) {
     let fixture = Arc::new(Fixture {
+        capabilities: RwLock::new(capabilities),
+        on_list: RwLock::new(None),
+        observation: RwLock::new(None),
         pages,
         replace_after,
         replace_child: AtomicBool::new(false),
@@ -313,7 +341,8 @@ fn setup(
         failure.clone(),
         counters.clone(),
         cancel.clone(),
-    );
+    )
+    .unwrap();
     let origin = DirectoryOrigin::new(connection.lease().generation(), &source("root"));
     let request = ListRequest::new(StoragePath::root(), cancel)
         .with_descent_hint(Some(DescentHint::copied_from(b"initial lease hint")));
@@ -791,6 +820,9 @@ async fn a_metadata_timeout_does_not_hide_an_independent_permission_failure() {
         RemoteScanFailureKind::OperationTimedOut
     );
 }
+
+#[path = "capability_tests.rs"]
+mod capability_tests;
 
 #[path = "session_tests.rs"]
 mod session_tests;

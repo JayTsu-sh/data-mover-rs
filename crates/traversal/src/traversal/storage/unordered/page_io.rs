@@ -109,7 +109,7 @@ async fn run(
                         shared.namespace.as_ref(),
                         shared.metadata.as_ref(),
                         *descriptor,
-                        shared.policy.observation_plan,
+                        &shared.policy,
                         shared.request.latest_metadata_only,
                         halt,
                         retention,

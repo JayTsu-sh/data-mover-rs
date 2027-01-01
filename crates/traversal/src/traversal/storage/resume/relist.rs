@@ -179,20 +179,17 @@ async fn decide_pending(
         // get a slot because they have no child's path. Do not repeat output-only I/O.
         Listed::Observed(result) => result,
         Listed::Unobserved(_) if hint.is_none() => return Ok(None),
-        Listed::Unobserved(descriptor) => {
-            let plan = shared.policy.observation_plan;
-            observe(
-                shared.namespace.as_ref(),
-                shared.metadata.as_ref(),
-                *descriptor,
-                plan,
-                shared.request.latest_metadata_only,
-                &shared.request.cancel,
-                None,
-            )
-            .await
-            .map(Box::new)
-        }
+        Listed::Unobserved(descriptor) => observe(
+            shared.namespace.as_ref(),
+            shared.metadata.as_ref(),
+            *descriptor,
+            &shared.policy,
+            shared.request.latest_metadata_only,
+            &shared.request.cancel,
+            None,
+        )
+        .await
+        .map(Box::new),
     };
     if let Ok(entry) = &result {
         observations.extend(observation_failures(entry));

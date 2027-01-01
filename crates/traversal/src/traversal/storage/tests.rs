@@ -25,6 +25,13 @@ enum MetadataFailureMode {
 struct FailingMetadata(MetadataFailureMode);
 struct BlockingMetadata;
 
+fn modified_capabilities() -> crate::model::MetadataCapabilities {
+    crate::model::MetadataCapabilities::default().with_timestamp_field(
+        crate::model::TimestampField::Modified,
+        crate::model::ObservationSupport::Supported,
+    )
+}
+
 fn path(value: &str) -> StoragePath {
     StoragePath::new(value).unwrap_or_else(|error| panic!("{error}"))
 }

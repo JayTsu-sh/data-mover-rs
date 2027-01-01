@@ -8,6 +8,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
 use super::channel;
+use super::configuration::MetadataAdmission;
 use super::scan::{RecoveryBudget, ScanFailureSignal};
 use super::{
     Checkpoint, DEFAULT_MAX_BUFFERED_ITEMS, RemoteScanFailure, RemoteScanFailureKind, Resumable,
@@ -85,6 +86,11 @@ impl TraversalRecoveryStatus {
     }
 
     /// Observes recovery independently of traversal output backpressure.
+    ///
+    /// This watch coalesces activity and retains its last value after closure. For example,
+    /// a rejected replacement can leave `Recovering` as the last activity without publishing
+    /// a network failure. Stop observing when `changed()` returns an error. Drain the item
+    /// stream independently and use [`TraversalSession::finish`] for the session outcome.
     #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<TraversalRecoveryState> {
         self.state.clone()
@@ -109,6 +115,9 @@ impl TraversalRecoveryStatus {
 ///
 /// # Errors
 /// Rejects invalid operation deadlines or unavailable traversal roles before starting.
+/// After draining the stream, [`TraversalSession::finish`] can return
+/// [`TraversalTerminalFailure::Configuration`] even if earlier attempts delivered items.
+/// Ordinary recovery rechecks the replacement connection after a successful probe.
 pub fn recoverable_traversal(
     initial: &Storage,
     request: TraversalRequest,
@@ -148,7 +157,7 @@ pub fn recoverable_traversal(
             failure,
             counters,
             request.cancel.clone(),
-        );
+        )?;
         return Ok((source.traverse_recovering(request, connection), status));
     }
     let (source, signal) = ScanFailureSignal::source(initial, policy.operation_timeout)?;
@@ -181,6 +190,13 @@ pub fn recoverable_traversal(
     Ok((session, status))
 }
 
+/// Keep the approved snapshot with its connection while the previous attempt drains.
+struct Ready {
+    source: StorageTraversalSource,
+    signal: ScanFailureSignal,
+    admission: MetadataAdmission,
+}
+
 struct Window {
     first: RemoteScanFailure,
     budget: RecoveryBudget,
@@ -204,18 +220,34 @@ struct Recovery {
 type Outcome = Result<TraversalOutcome, TraversalTerminalFailure>;
 
 impl Recovery {
-    async fn run(mut self, mut source: StorageTraversalSource, mut signal: ScanFailureSignal) {
+    async fn run(mut self, source: StorageTraversalSource, signal: ScanFailureSignal) {
+        let mut ready = match source.validate_metadata(&self.request) {
+            Ok(admission) => Ready {
+                source,
+                signal,
+                admission,
+            },
+            Err(error) => {
+                return self.producer.finish(if self.request.cancel.is_cancelled() {
+                    Ok(TraversalOutcome::Cancelled)
+                } else {
+                    Err(TraversalTerminalFailure::Configuration(error))
+                });
+            }
+        };
         let outcome = loop {
-            let result = self.attempt(source, &signal).await;
+            let result = self
+                .attempt(ready.source, ready.admission, &ready.signal)
+                .await;
             if self.request.cancel.is_cancelled() {
                 break Ok(TraversalOutcome::Cancelled);
             }
-            if !self.retryable(&result, &signal) {
+            if !self.retryable(&result, &ready.signal) {
                 break result;
             }
             match self.reconnect_source().await {
                 Some(next) => {
-                    (source, signal) = next;
+                    ready = next;
                     if !self.begin_reconnected_attempt().await {
                         break Ok(TraversalOutcome::Cancelled);
                     }
@@ -290,7 +322,7 @@ impl Recovery {
                 budget: budget.clone(),
                 operation_timeout: self.policy.operation_timeout,
                 reconnect: self.reconnect.clone(),
-                cancel: self.request.cancel.child_token(),
+                request: self.request.clone(),
                 state: self.state.clone(),
                 failure: self.failure.clone(),
                 recoveries: self.recoveries.saturating_add(1),
@@ -321,6 +353,9 @@ impl Recovery {
         let Some(window) = &self.window else {
             return Err(TraversalTerminalFailure::Internal);
         };
+        if let Some(error) = window.budget.refusal() {
+            return Err(TraversalTerminalFailure::Configuration(error));
+        }
         self.failure.publish_failure(window.first.clone());
         self.state.send_replace(TraversalRecoveryState::Failed {
             failure: window.first.clone(),
@@ -330,7 +365,7 @@ impl Recovery {
         )))
     }
 
-    async fn reconnect_source(&mut self) -> Option<(StorageTraversalSource, ScanFailureSignal)> {
+    async fn reconnect_source(&mut self) -> Option<Ready> {
         let result = {
             let window = self.window.as_mut()?;
             tokio::select! {

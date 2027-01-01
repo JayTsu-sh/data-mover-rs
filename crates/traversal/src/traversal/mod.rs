@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::model::{
     BackendSessionFailure, EntryKind, EntryOperationFailure, MetadataObservations,
-    MetadataRequirements, ObservationPlan, StoragePath, StorageTimestamp,
+    MetadataRequirements, ObservationPlan, StoragePath, StorageTimestamp, TimestampFields,
 };
 
 mod channel;
@@ -121,11 +121,13 @@ pub struct TraversalCandidate<'a> {
     pub name: &'a str,
     pub kind: EntryKind,
     pub size: Option<u64>,
-    /// Present only when the enumerating operation or a metadata observation already
-    /// supplied it. Even a completed timestamp observation can have no modification time.
+    /// Declare `Modified` in [`TraversalFilter::required_timestamp_fields`] when reading
+    /// this value. Even a completed timestamp observation can have no modification time.
     pub modified: Option<StorageTimestamp>,
-    /// Completed observations available to this decision. Declare every family read here in
-    /// [`TraversalFilter::required_metadata`]; undeclared families may not yet be observed.
+    /// Completed observations available to this decision. Declare each timestamp read here
+    /// in [`TraversalFilter::required_timestamp_fields`], which implies the `Timestamps` family.
+    /// Declare other families in [`TraversalFilter::required_metadata`]. Undeclared families
+    /// may not yet be observed.
     pub metadata: &'a MetadataObservations,
 }
 
@@ -160,12 +162,25 @@ impl TraversalDecision {
 /// The trait keeps the traversal independent of any concrete expression language; the
 /// crate's DSL adapter lives outside this module.
 pub trait TraversalFilter: fmt::Debug + Send + Sync {
-    /// Metadata families read by [`Self::decide`], including `Timestamps` when it reads
-    /// [`TraversalCandidate::modified`]. Every dependency must be enabled in the caller's
+    /// Metadata families read by [`Self::decide`]. Individual timestamp dependencies declared
+    /// by [`Self::required_timestamp_fields`] imply the `Timestamps` family even when omitted
+    /// here. Every dependency must be enabled in the caller's
     /// observation plan. This declaration never changes that plan or authorizes extra I/O.
     /// Decisions wait until dependencies have settled, including unsupported, failed and
     /// not-applicable results; a settled dependency does not guarantee a value is present.
     fn required_metadata(&self) -> MetadataRequirements;
+
+    /// Individual timestamp fields read by [`Self::decide`]. A traversal checks these against
+    /// the backend's [`crate::model::MetadataCapabilities`] before the first listing and
+    /// refuses the traversal when a field is not `Supported`. See [`TraversalConfigurationError`]
+    /// for checks during recovery. Any field implies a dependency on the
+    /// timestamps family and participates in the resume fingerprint. Return a stable set for
+    /// the lifetime of this filter, including `Modified` for [`TraversalCandidate::modified`].
+    /// The default is [`TimestampFields::NONE`] for filters that read no timestamps.
+    /// Wrappers must forward the dependencies of every filter they compose.
+    fn required_timestamp_fields(&self) -> TimestampFields {
+        TimestampFields::NONE
+    }
 
     /// Decides one candidate. May be called in any order, concurrently from several tasks (each
     /// listing decides its own children as it arrives), before the entry is admitted, and for
@@ -552,7 +567,8 @@ pub enum TraversalTerminalFailure {
     /// The request cannot resume from its checkpoint, or cannot be resumable at all; returned
     /// before any I/O.
     Resume(ResumeRefusal),
-    /// Invalid observation requirements, refused before listing or metadata I/O.
+    /// The source rejected the request at startup or during ordinary recovery.
+    /// See [`TraversalConfigurationError`] for when reads may already have occurred.
     Configuration(TraversalConfigurationError),
 }
 

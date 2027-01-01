@@ -61,16 +61,41 @@ emitted == files + directories + symlinks + other
 
 `TraversalRequest.observation_plan` selects the existing five metadata families and their
 `Omit / InlineOnly / BestEffort / Required` modes. `Metadata::observation_capabilities` exposes
-instance-specific support without I/O; unknown support is checked at runtime, and a family
-not applicable to the backend can be answered without a call. Known unsupported `Required`
+instance-specific support without I/O. Ordinary observations can resolve unknown support per entry.
+Families marked `NotApplicable` need no call. Known unsupported `Required`
 requests fail before listing. Unsupported best-effort observations retain their state without
 sending a futile request.
 
-`TraversalFilter::required_metadata` declares families read by a decision. An omitted dependency
-is a configuration refusal; filters never upgrade the caller's plan. The DSL maps `modified`
-conditions to `Timestamps`, so callers explicitly select at least `InlineOnly`. Listed information
-can settle a decision before unrelated observations. Pending dependencies wait for observation;
-missing, unsupported, failed and not-applicable results are final states, not pending work.
+`TraversalFilter::required_metadata` declares families read by a decision.
+`required_timestamp_fields` declares individual timestamps and implies the `Timestamps` family.
+The DSL collects `Modified` from both inclusion and exclusion conditions. Wrappers forward the
+fields read by their inner filters. An omitted dependency is refused first. Filters never upgrade
+the caller's plan.
+
+Before listing, every declared timestamp field must be `Supported`, even for `InlineOnly`.
+Otherwise traversal returns `UnsupportedTimestampField`. Built-in adapters declare each field
+individually so a new field defaults to `Unknown`. An adapter declaring a family-wide default
+applies it to every field without an explicit override. Support does not guarantee a value on a
+particular entry.
+
+Ordinary recovery repeats admission on each fresh connection before probing the failed read.
+The probe may update the role's capability cache. After a successful probe, admission runs
+again before reporting recovery. Replay uses that final snapshot, even when draining the old
+output delays handoff. A refusal at either check ends the attempt with a configuration error.
+It produces no `Resumed` event, successful recovery count or terminal network failure.
+The recovery watch describes activity. After closure, its last value can still be `Recovering`.
+Observers stop when `changed()` returns an error. Consumers drain the item stream independently
+and use `TraversalSession::finish()` to distinguish configuration refusal, cancellation and failure.
+
+Consumer-completed traversal uses one metadata capability snapshot for admission, observation
+policy and all subsequent reconnects. Inline decisions and additional reads use the admitted
+capabilities with the current role. A disconnected role may invalidate its cached capabilities.
+Each replacement must match the original effective support for every family and timestamp field,
+including retries during verification and later recovery windows. Inherited and explicit declarations
+of the same support are equivalent. A change in effective support remains a conflict.
+
+Listed information can settle a decision before unrelated observations. Pending dependencies
+wait for observation. Missing, unsupported, failed and not-applicable results are final states.
 The candidate exposes these states through `MetadataObservations`.
 
 Only missing families authorized for additional calls are sent to the metadata role. Listed
@@ -82,7 +107,7 @@ records. Symlink targets remain mandatory entry data read through `Namespace::re
 `TraversalRequest.directory_object_metadata(false)` lets a consumer omit output metadata
 for known nonempty trailing-slash file objects it will not transfer. The default is true.
 The traversal keeps the entry, history, marker handling and descendants; metadata needed
-by `TraversalFilter::required_metadata` retains its explicitly requested mode. Both immediate
+by either filter dependency declaration retains its explicitly requested mode. Both immediate
 and deferred observation paths use the same per-entry policy. Unknown size and empty
 objects keep the original observation plan. `latest_metadata_only` still selects how many
 history records need observation, independently of whether output metadata is omitted.
@@ -110,8 +135,10 @@ that precedes it. Replay is allowed; advancing beyond uncommitted output is forb
 Blocks checkpoints follow delivered blocks. Unordered checkpoints retain queued and active
 directories. Resume re-lists the necessary directories and preserves failure exclusions. Backend,
 root, filter, depth, order and the connected history capability form the fingerprint. The
-filter's metadata dependencies and their observation modes also form the fingerprint. Modes for
-unrelated metadata families, concurrency, buffering and checkpoint interval remain tunable.
+filter's metadata families, their observation modes and the individual timestamp fields also
+form the fingerprint. Changing from modification time to access time invalidates a checkpoint
+even when the filter key is unchanged. Modes for unrelated metadata families, concurrency,
+buffering and checkpoint interval remain tunable.
 The latest-history metadata scope and directory-object output-metadata policy also bind the fingerprint.
 A mismatch refuses resume. Oversized frontiers suppress checkpoint emission rather than
 dropping pending work. The initial checkpoint format is v1, including these fingerprint rules.

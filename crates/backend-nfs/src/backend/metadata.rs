@@ -13,7 +13,7 @@ use crate::model::{
     IdentityStrength, MetadataCapabilities, MetadataFamily as F, MetadataObservation,
     MetadataObservations, MetadataProvenance, ObservationMode, ObservationPlan,
     ObservationSupport as S, Operation, OwnershipMode, SourceIdentity, SourceVersion, StoragePath,
-    StorageTimestamp, TimePrecision, TimestampMetadata, Transience,
+    StorageTimestamp, TimePrecision, TimestampField as T, TimestampMetadata, Transience,
 };
 use crate::storage::{
     CopiedMetadataObservation, InlineOwnership, Metadata, MetadataBatchFailure, MetadataMutation,
@@ -440,7 +440,10 @@ impl Metadata for NfsMetadataAdapter {
             )
             .with(F::Tags, S::NotApplicable)
             .with(F::OwnershipMode, S::Supported)
-            .with(F::Timestamps, S::Supported)
+            .with_timestamp_field(T::Accessed, S::Supported)
+            .with_timestamp_field(T::Modified, S::Supported)
+            // Both READDIR and GETATTR carry ctime for change detection, never birth time.
+            .with_timestamp_field(T::Created, S::Unsupported)
     }
 
     async fn remove_xattr(
