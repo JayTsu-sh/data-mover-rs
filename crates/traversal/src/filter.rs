@@ -1730,16 +1730,29 @@ fn first_matching_prefix(
 struct FixedPrefix {
     offset: usize,
     depth: usize,
-    disjoint: bool,
+    relation: PrefixRelation,
     empty_segment: bool,
+}
+
+// A dated storage name can end in a Windows glob separator. Its final
+// empty component is examined now, but a later call can supply the name
+// needed to confirm the mismatch. Save the evidence alongside the cursor.
+#[derive(Default, PartialEq, Eq)]
+enum PrefixRelation {
+    #[default]
+    Matching,
+    EmptyMismatch,
+    Disjoint,
 }
 
 impl FixedPrefix {
     fn disjoint_through(&mut self, path: &str, parts: &[PathSegment]) -> bool {
-        if self.disjoint || self.offset >= path.len() || self.depth >= parts.len() {
-            return self.disjoint;
+        if self.relation == PrefixRelation::Disjoint
+            || self.offset >= path.len()
+            || self.depth >= parts.len()
+        {
+            return self.relation == PrefixRelation::Disjoint;
         }
-        let mut differs = false;
         for (PathSegment(part), name) in parts[self.depth..]
             .iter()
             .zip(path[self.offset..].split(std::path::is_separator))
@@ -1747,7 +1760,9 @@ impl FixedPrefix {
             if part.as_str() == "**" {
                 // The remaining path contains a name. Only mismatches BEFORE
                 // the globstar count, never the unexamined suffix.
-                self.disjoint = differs;
+                if self.relation == PrefixRelation::EmptyMismatch {
+                    self.relation = PrefixRelation::Disjoint;
+                }
                 self.depth = parts.len();
                 break;
             }
@@ -1756,17 +1771,22 @@ impl FixedPrefix {
             if self.depth == parts.len() && !storage_boundary(path, self.offset - 1) {
                 // The fixed pattern ends inside a storage name. No current
                 // or later ancestor can inherit a match at this position.
-                self.disjoint = true;
+                self.relation = PrefixRelation::Disjoint;
                 break;
             }
             self.empty_segment |= name.is_empty();
-            differs |= !part.matches_with(name, GLOB_MATCH_OPTIONS);
-            if differs && !name.is_empty() {
-                self.disjoint = true;
-                break;
+            if self.relation == PrefixRelation::EmptyMismatch
+                || !part.matches_with(name, GLOB_MATCH_OPTIONS)
+            {
+                if name.is_empty() {
+                    self.relation = PrefixRelation::EmptyMismatch;
+                } else {
+                    self.relation = PrefixRelation::Disjoint;
+                    break;
+                }
             }
         }
-        self.disjoint
+        self.relation == PrefixRelation::Disjoint
     }
 }
 

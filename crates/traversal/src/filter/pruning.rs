@@ -41,15 +41,19 @@ enum PathShape {
 // A recursive prefix may consume zero segments. For one component we
 // can discard it before checking either required or universal characters.
 // Windows object names can themselves contain a glob separator.
-fn component_pattern(pattern: &str) -> &str {
-    if cfg!(windows) {
-        return pattern;
+fn component_pattern(mut pattern: &str) -> &str {
+    let mut recursive = false;
+    while let Some(rest) = pattern
+        .strip_prefix("**")
+        .and_then(|s| s.strip_prefix(std::path::is_separator))
+    {
+        recursive = true;
+        pattern = rest;
     }
-    let suffix = pattern.trim_start_matches("**/");
-    if suffix.is_empty() && !pattern.is_empty() {
+    if recursive && matches!(pattern, "" | "*") {
         "**"
     } else {
-        suffix
+        pattern
     }
 }
 
@@ -61,6 +65,9 @@ fn forbidden_set(chars: &str, extension: bool) -> bool {
 
 fn covers_every_name(pattern: &str, may_be_empty: bool) -> bool {
     let pattern = component_pattern(pattern);
+    if pattern == "**" {
+        return true;
+    }
     if cfg!(windows) || !pattern.contains('*') {
         return false;
     }
@@ -380,6 +387,15 @@ impl FilterExpression {
                 }
                 FilterASTNode::Condition(_) => 2,
             }
+        }
+        // A Windows name ending in a glob separator can split a fixed
+        // negative proof across two dates. Earlier cursors lost that evidence.
+        if cfg!(windows)
+            && exclude
+                .and_then(|expr| expr.ancestor_exclusion.as_deref())
+                .is_some_and(FilterASTNode::can_split_negative_prefix)
+        {
+            return 12;
         }
         let effects = exclude.map(|x| {
             x.root.directory_effects(

@@ -56,6 +56,7 @@ pub struct DslTraversalFilter {
 /// through the epoch day. v8 binds lossless multi-component path matching.
 /// v9 binds corrected root inheritance and named negative prefix proofs.
 /// v11 isolates Windows fixed prefixes whose glob and storage depths can differ.
+/// v12 binds incremental Windows negative proofs across dated ancestors.
 /// The checkpoint encoding is unchanged.
 fn selection_key(
     match_expressions: Option<&FilterExpression>,
@@ -535,6 +536,12 @@ mod tests {
         let mut impossible = vec![
             "size < 0",
             "size > 18446744073709551615",
+            "name != '**'",
+            "extension != '**'",
+            "name != '**/*'",
+            "extension != '**/*'",
+            "extension != '**/**'",
+            "name != '**/**/*'",
             "extension == '*.zip'",
             "extension == 'a.b'",
             "extension == '*[.]zip'",
@@ -548,12 +555,8 @@ mod tests {
                 "extension != '*'",
                 "name == 'a/b'",
                 "extension == 'a/b'",
-                "name != '**/*'",
-                "extension != '**/*'",
-                "extension != '**/**'",
                 "name != '**/?*'",
                 "name != '*[!//]'",
-                "name != '**/**/*'",
             ]);
         }
         for leaf in impossible {
@@ -731,7 +734,7 @@ mod tests {
             (
                 "type == dir",
                 "path != 'a/x/*' and dir_date == 20240101",
-                NEGATED_FIXED,
+                if cfg!(windows) { 12 } else { NEGATED_FIXED },
             ),
             ("type == dir", "path != '*/a'", NEGATED_FIXED),
             (

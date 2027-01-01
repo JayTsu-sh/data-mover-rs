@@ -380,3 +380,63 @@ fn glob_separator_preserves_directory_emission_and_failed_parent_proofs() {
         assert_eq!(directory("path != 'a/b/**/c'", path), (true, same, same));
     }
 }
+
+#[test]
+fn glob_separator_incremental_proofs_equal_a_fresh_check() {
+    use super::super::{FixedPrefix, PathSegment, split_glob_components};
+    for pat in [
+        "*/x/*", "*/x/?*", "*/x/**/f", "*/x", "*/*/*", "*/x//*/f", "a/x/*/**",
+    ] {
+        let parts = split_glob_components(pat)
+            .into_iter()
+            .map(|s| PathSegment(glob::Pattern::new(&s).assert_value("segment")))
+            .collect::<Vec<_>>();
+        for path in [
+            "a//20240101/next",
+            "a///20240101/next",
+            r"20240301\/20240101/20240501",
+            r"20240301\\/20240101/20240501",
+            r"a/20240301\/20240101/next",
+        ] {
+            let mut cursor = FixedPrefix::default();
+            for end in path.match_indices('/').map(|(i, _)| i).chain([path.len()]) {
+                assert_eq!(
+                    cursor.disjoint_through(&path[..end], &parts),
+                    FixedPrefix::default().disjoint_through(&path[..end], &parts),
+                    "{pat} {path} {end}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn glob_separator_rebuilds_the_same_exclusion_across_dates() {
+    for pat in ["*/x/*", "*/x/**/f", "*/x/?*"] {
+        let term = format!("path != '{pat}'");
+        for rule in [
+            format!("{term} and dir_date == 20240101"),
+            format!("dir_date == 20240101 and {term}"),
+        ] {
+            let f = parse_filter_expression(&rule).assert_value("dated negative");
+            assert_eq!(
+                FilterExpression::selection_version(None, Some(&f)),
+                if cfg!(windows) { 12 } else { 9 }
+            );
+            for path in [r"20240301\/20240101", r"20240301\/20240101/20240501"] {
+                let d = should_skip(
+                    None,
+                    Some(&f),
+                    FilterInput {
+                        file_path: Some(path),
+                        file_type: Some("dir"),
+                        file_name: path.rsplit('/').next(),
+                        ..FilterInput::default()
+                    },
+                    Some(0),
+                );
+                assert_eq!(d, (true, false, false), "{rule} {path}");
+            }
+        }
+    }
+}
