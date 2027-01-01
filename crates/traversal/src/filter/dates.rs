@@ -339,6 +339,7 @@ mod tests {
             .map(|i| format!("name == v{i}"))
             .collect::<Vec<_>>()
             .join(" or ");
+        let paths = names.replace("name", "path");
         let path = format!("{}20240501", "20240101/".repeat(64));
         let input = FilterInput {
             file_type: Some("dir"),
@@ -347,6 +348,9 @@ mod tests {
             ..FilterInput::default()
         };
         for rule in [
+            format!("dir_date == 20240501 or ({paths})"),
+            format!("dir_date == 20240501 or {paths}"),
+            format!("{paths} or dir_date == 20240501"),
             format!("dir_date == 20240501 or ({names})"),
             format!("dir_date == 20240501 or {names}"),
             format!("({names}) or dir_date == 20240501"),

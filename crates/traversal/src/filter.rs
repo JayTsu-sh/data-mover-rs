@@ -968,14 +968,23 @@ impl FilterASTNode {
     }
 }
 
-impl FilterExpression {
+// A path can constrain a date in an enclosing AND. Keep it until the
+// parser knows whether this branch stands on its own in a disjunction.
+struct ParsedExpression {
+    root: Arc<FilterASTNode>,
+    inherited: Option<Arc<FilterASTNode>>,
+    dated: Option<Arc<FilterASTNode>>,
+    can_prune: bool,
+}
+
+impl ParsedExpression {
     fn leaf(condition: FilterCondition) -> Self {
         let can_prune = match &condition {
             FilterCondition::Path {
                 operator,
                 pattern_parts,
                 ..
-            } => *operator == CompareOp::Ne || Self::path_can_prune(pattern_parts),
+            } => *operator == CompareOp::Ne || FilterExpression::path_can_prune(pattern_parts),
             FilterCondition::DirDate { .. } => true,
             _ => false,
         };
@@ -985,7 +994,8 @@ impl FilterExpression {
         );
         let root = Arc::new(FilterASTNode::Condition(condition));
         Self {
-            ancestor_exclusion: inherited.then(|| root.clone()),
+            inherited: inherited.then(|| root.clone()),
+            dated: root.has_directory_date().then(|| root.clone()),
             root,
             can_prune,
         }
@@ -1001,7 +1011,7 @@ impl FilterExpression {
         };
         let join = |a, b| Arc::new(FilterASTNode::join(a, b, conjunction));
         let root = join(self.root.clone(), right.root.clone());
-        let ancestor_exclusion = match (self.ancestor_exclusion, right.ancestor_exclusion) {
+        let project = |a, b| match (a, b) {
             (Some(a), Some(b)) if Arc::ptr_eq(&a, &self.root) && Arc::ptr_eq(&b, &right.root) => {
                 Some(root.clone())
             }
@@ -1009,9 +1019,21 @@ impl FilterExpression {
             (a, b) if !conjunction => a.or(b),
             _ => None,
         };
+        let inherited = project(self.inherited, right.inherited);
+        // Under AND, a path and a date must be true at the same ancestor.
+        // Independent path alternatives are handled by normal inheritance.
+        let dated = if conjunction {
+            inherited
+                .as_ref()
+                .filter(|n| n.has_directory_date())
+                .cloned()
+        } else {
+            project(self.dated, right.dated)
+        };
         Self {
             root,
-            ancestor_exclusion,
+            inherited,
+            dated,
             can_prune,
         }
     }
@@ -1049,7 +1071,7 @@ impl FilterParser {
         }
     }
 
-    fn parse_expression(&mut self) -> Result<FilterExpression> {
+    fn parse_expression(&mut self) -> Result<ParsedExpression> {
         let expr = self.parse_or_expr()?;
 
         // 检查是否还有剩余的token
@@ -1063,7 +1085,7 @@ impl FilterParser {
     }
 
     // 解析 OR 表达式 (优先级最低)
-    fn parse_or_expr(&mut self) -> Result<FilterExpression> {
+    fn parse_or_expr(&mut self) -> Result<ParsedExpression> {
         let mut left = self.parse_and_expr()?;
 
         while let Some(Token::Or) = self.current_token() {
@@ -1076,7 +1098,7 @@ impl FilterParser {
     }
 
     // 解析 AND 表达式 (优先级较高)
-    fn parse_and_expr(&mut self) -> Result<FilterExpression> {
+    fn parse_and_expr(&mut self) -> Result<ParsedExpression> {
         let mut left = self.parse_primary()?;
 
         while let Some(Token::And) = self.current_token() {
@@ -1089,12 +1111,12 @@ impl FilterParser {
     }
 
     // 解析基础表达式：变量和括号表达式
-    fn parse_primary(&mut self) -> Result<FilterExpression> {
+    fn parse_primary(&mut self) -> Result<ParsedExpression> {
         match self.current_token() {
             Some(Token::Condition(condition)) => {
                 let condition_clone = condition.clone();
                 self.consume();
-                Ok(FilterExpression::leaf(condition_clone))
+                Ok(ParsedExpression::leaf(condition_clone))
             }
             Some(Token::LParen) => {
                 self.consume(); // 消费 '('
@@ -1159,16 +1181,16 @@ impl FilterExpression {
         let tokens = lexer.tokenize()?;
 
         let mut parser = FilterParser::new(tokens);
-        let mut parsed = parser.parse_expression()?;
-        // A path-only projection is already covered by ordinary path inheritance.
-        parsed.ancestor_exclusion = parsed
-            .ancestor_exclusion
-            .filter(|node| node.has_directory_date());
+        let parsed = parser.parse_expression()?;
         trace!(
             "[FilterExpression::parse] parsed filter expression: {} => {:?}",
             expr, parsed.root
         );
-        Ok(parsed)
+        Ok(Self {
+            root: parsed.root,
+            ancestor_exclusion: parsed.dated,
+            can_prune: parsed.can_prune,
+        })
     }
 
     /// 评估过滤表达式对文件的匹配情况
