@@ -651,8 +651,10 @@ impl<'a> Lexer<'a> {
             return Ok(ModifiedValue::AbsoluteEpoch(epoch));
         }
 
-        // 先按字面量分流，整数溢出或前导零都不能让紧凑日期回退成相对天数。
-        if unquoted.len() >= 8 && unquoted.bytes().all(|b| b.is_ascii_digit()) {
+        // 非负长整数一律校验原始日期。前导加号曾被整数解析接受，
+        // 不能让它、前导零或整数溢出把日期静默改成相对天数。
+        let digits = unquoted.strip_prefix('+').unwrap_or(unquoted);
+        if digits.len() >= 8 && digits.bytes().all(|b| b.is_ascii_digit()) {
             let epoch = parse_compact_date_to_epoch(unquoted)?;
             return Ok(ModifiedValue::AbsoluteEpoch(epoch));
         }
@@ -2922,6 +2924,41 @@ mod tests {
     fn test_parse_modified_compact_date() {
         let expr = FilterExpression::parse("modified > 20250115");
         assert!(expr.is_ok(), "Should parse compact date YYYYMMDD");
+    }
+
+    #[test]
+    fn modified_long_integers_cannot_fall_back_to_days() {
+        for op in ["==", "!=", "<", "<=", ">", ">="] {
+            for value in [
+                "+20211011",
+                "'+20240101'",
+                "\"+00000030\"",
+                "+123456789",
+                "+18446744073709551616",
+            ] {
+                let rule = format!("modified {op} {value}");
+                for expr in [
+                    rule.clone(),
+                    format!("name == a or ({rule} and type == file)"),
+                ] {
+                    assert!(
+                        matches!(
+                            FilterExpression::parse(&expr),
+                            Err(StorageError::InvalidFilterExpression(_))
+                        ),
+                        "{expr}"
+                    );
+                }
+            }
+            let date = FilterExpression::parse(&format!("modified {op} 20211011"))
+                .assert_value("absolute");
+            assert!(!date.has_relative_time_condition());
+        }
+        for value in ["+30", "'+1234567'", "20211011d", "0.5"] {
+            let days =
+                FilterExpression::parse(&format!("modified > {value}")).assert_value("relative");
+            assert!(days.has_relative_time_condition(), "{value}");
+        }
     }
 
     #[test]
