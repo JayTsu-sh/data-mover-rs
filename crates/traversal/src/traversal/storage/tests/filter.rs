@@ -71,10 +71,7 @@ impl CountingMetadata {
 #[async_trait]
 impl Metadata for CountingMetadata {
     fn observation_capabilities(&self) -> crate::model::MetadataCapabilities {
-        crate::model::MetadataCapabilities::default().with_timestamp_field(
-            crate::model::TimestampField::Modified,
-            crate::model::ObservationSupport::Supported,
-        )
+        modified_capabilities()
     }
 
     async fn observe(
