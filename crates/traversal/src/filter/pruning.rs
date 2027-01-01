@@ -57,10 +57,26 @@ fn component_pattern(mut pattern: &str) -> &str {
     }
 }
 
-// Only simple literal sets prove a character is forbidden. Ranges and
-// classes containing other characters remain conservative.
+// glob consumes a character range as one specifier. Empty (reversed)
+// ranges supply no candidates. Character classes cannot match separators.
 fn forbidden_set(chars: &str, extension: bool) -> bool {
-    !chars.is_empty() && chars.chars().all(|c| c == '/' || (extension && c == '.'))
+    let forbidden = |c| std::path::is_separator(c) || (extension && c == '.');
+    let mut chars = chars.chars();
+    while let Some(start) = chars.next() {
+        let mut tail = chars.clone();
+        if let (Some('-'), Some(end)) = (tail.next(), tail.next()) {
+            chars = tail;
+            // Only '.' and '/' are adjacent forbidden characters.
+            if start <= end
+                && (!forbidden(start) || !forbidden(end) || u32::from(end) - u32::from(start) > 1)
+            {
+                return false;
+            }
+        } else if !forbidden(start) {
+            return false;
+        }
+    }
+    true
 }
 
 fn covers_every_name(pattern: &str, may_be_empty: bool) -> bool {
@@ -222,14 +238,16 @@ impl FilterASTNode {
 // A literal slash is impossible in a storage name, except on Windows
 // where glob can also match a backslash. A character class cannot match
 // either separator. Extensions never contain a literal dot.
-fn possible_component(pattern: &str, extension: bool) -> bool {
-    super::glob_atoms(component_pattern(pattern)).all(|(_, atom)| {
-        if let Some(class) = atom.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            !forbidden_set(class, extension)
-        } else {
-            !(atom == "/" && !cfg!(windows) || atom == "." && extension)
-        }
-    })
+fn possible_component(pattern: &str, extension: bool, may_be_empty: bool) -> bool {
+    let pattern = component_pattern(pattern);
+    (may_be_empty || !pattern.is_empty())
+        && super::glob_atoms(pattern).all(|(_, atom)| {
+            if let Some(class) = atom.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                class.starts_with('!') || !forbidden_set(class, extension)
+            } else {
+                !(atom == "/" && !cfg!(windows) || atom == "." && extension)
+            }
+        })
 }
 
 impl FilterCondition {
@@ -242,22 +260,15 @@ impl FilterCondition {
             Self::Size { operator, value } => [0, *value, u64::MAX]
                 .into_iter()
                 .any(|size| operator.matches_size(size, *value)),
-            Self::Name {
-                operator: CompareOp::Eq,
-                pattern,
-            } => possible_component(pattern.as_str(), false),
-            Self::Extension {
-                operator: CompareOp::Eq,
-                pattern,
-            } => possible_component(pattern.as_str(), true),
-            Self::Name {
-                operator: CompareOp::Ne,
-                pattern,
-            } => !covers_every_name(pattern.as_str(), check_root),
-            Self::Extension {
-                operator: CompareOp::Ne,
-                pattern,
-            } => !covers_every_name(pattern.as_str(), true),
+            Self::Name { operator, pattern } | Self::Extension { operator, pattern } => {
+                let extension = matches!(self, Self::Extension { .. });
+                let may_be_empty = extension || check_root;
+                match operator {
+                    CompareOp::Eq => possible_component(pattern.as_str(), extension, may_be_empty),
+                    CompareOp::Ne => !covers_every_name(pattern.as_str(), may_be_empty),
+                    _ => true,
+                }
+            }
             _ => true,
         }
     }

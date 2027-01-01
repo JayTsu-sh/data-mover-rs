@@ -591,6 +591,10 @@ mod tests {
     #[test]
     fn directory_field_domains_preserve_compatible_progress() {
         let mut impossible = vec![
+            "name == ''",
+            "name == '[/-/]'",
+            "extension == '[.-/]'",
+            "extension == '[z-a]'",
             "size < 0",
             "size > 18446744073709551615",
             "name != '**'",
@@ -640,6 +644,10 @@ mod tests {
     #[test]
     fn possible_directory_matches_still_require_isolation() {
         for rule in [
+            "extension == ''",
+            "name == '**/'",
+            "extension == '[.-0]'",
+            "name == '[!/-/]'",
             "size <= 0",
             "size > 0",
             "size < 1",
@@ -663,8 +671,10 @@ mod tests {
             let f = filter(Some("path == keep"), Some(rule));
             assert_eq!(f.selection_key(), &key_for_version(&f, 7), "{rule}");
         }
-        let root = filter(Some("path != '/'"), Some("name != '?*'"));
-        assert_eq!(root.selection_key(), &key_for_version(&root, 7));
+        for leaf in ["name != '?*'", "name == ''"] {
+            let root = filter(Some("path != '/'"), Some(leaf));
+            assert_eq!(root.selection_key(), &key_for_version(&root, 7));
+        }
     }
 
     #[test]
