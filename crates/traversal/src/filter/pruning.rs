@@ -1,5 +1,8 @@
 use data_mover_storage_core::storage::artifacts::ARTIFACT_PREFIX;
 
+mod mixed;
+pub(super) use mixed::Mixed;
+
 use self::DirectoryExclusion::{AlwaysPrunes, MayHide, Never, SubtreeOnly};
 use super::{
     CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterMode, MatchResult,
@@ -215,6 +218,13 @@ impl DirectoryEffects {
 }
 
 impl FilterExpression {
+    pub(crate) fn for_listing(mut self) -> Self {
+        if self.mixed == Mixed::RawOnly {
+            self.mixed = Mixed::Never;
+        }
+        self
+    }
+
     pub(super) fn path_can_prune(parts: &[PathSegment]) -> bool {
         // Raw FilterInput has no StoragePath validation. Only separators
         // are excluded by glob itself, even inside a negated class.
@@ -517,6 +527,11 @@ impl FilterExpression {
         // Previously hidden entries only consulted an include with dates. Other
         // path includes may have saved extra listings and failures in their totals.
         let included = include.map_or(2, |e| {
+            // A previous scan could descend after a mixed OR miss and
+            // persist extra listings or failures before the saved cursor.
+            if e.mixed == Mixed::Listed {
+                return 14;
+            }
             let path_version = if e.can_prune
                 && !e.root.has_directory_date()
                 && effects.is_some_and(|plan| matches!(plan.exclusion, DirectoryExclusion::MayHide))
@@ -533,26 +548,6 @@ impl FilterExpression {
             .max(excluded)
             .max(if changed_prefix { 9 } else { 2 })
     }
-}
-
-/// Only positive path matches are inherited by every descendant of a matched directory.
-/// A negative path match can become false below it when `**` precedes another component.
-pub(super) fn allows_unfiltered_descendants(node: &FilterASTNode) -> bool {
-    node.fold(
-        (),
-        |(), _| (),
-        |condition, ()| {
-            matches!(
-                condition,
-                FilterCondition::Path {
-                    operator: CompareOp::Eq,
-                    ..
-                }
-            )
-        },
-        |(), _, left, _| !*left,
-        |_, _, right| right,
-    )
 }
 
 #[cfg(test)]

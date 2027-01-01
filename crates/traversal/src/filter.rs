@@ -232,7 +232,7 @@ pub fn get_filter_field_definitions() -> Vec<FilterFieldDef> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FilterMode {
     Include,
-    IncludeInOr,
+    IncludeSubtree,
     Exclude,
 }
 
@@ -1002,6 +1002,7 @@ struct ParsedExpression {
     inherited: Option<Arc<FilterASTNode>>,
     dated: Option<Arc<FilterASTNode>>,
     can_prune: bool,
+    positive_paths_only: bool,
 }
 
 impl ParsedExpression {
@@ -1019,12 +1020,20 @@ impl ParsedExpression {
             condition,
             FilterCondition::Path { .. } | FilterCondition::DirDate { .. }
         );
+        let positive_paths_only = matches!(
+            condition,
+            FilterCondition::Path {
+                operator: CompareOp::Eq,
+                ..
+            }
+        );
         let root = Arc::new(FilterASTNode::Condition(condition));
         Self {
             inherited: inherited.then(|| root.clone()),
             dated: root.has_directory_date().then(|| root.clone()),
             root,
             can_prune,
+            positive_paths_only,
         }
     }
 
@@ -1062,6 +1071,7 @@ impl ParsedExpression {
             inherited,
             dated,
             can_prune,
+            positive_paths_only: self.positive_paths_only && right.positive_paths_only,
         }
     }
 }
@@ -1174,6 +1184,8 @@ pub struct FilterExpression {
     // Shared immutable subset used only to reconstruct skipped parent decisions.
     ancestor_exclusion: Option<Arc<FilterASTNode>>,
     can_prune: bool,
+    mixed: pruning::Mixed,
+    positive_paths_only: bool,
 }
 
 // The projection shares branches with root. Do not print the same rules twice.
@@ -1214,9 +1226,11 @@ impl FilterExpression {
             expr, parsed.root
         );
         Ok(Self {
+            mixed: pruning::Mixed::compile(&parsed.root, parsed.can_prune),
             root: parsed.root,
             ancestor_exclusion: parsed.dated,
             can_prune: parsed.can_prune,
+            positive_paths_only: parsed.positive_paths_only,
         })
     }
 
@@ -1238,8 +1252,8 @@ impl FilterExpression {
         let result = self.root.fold(
             mode,
             |mode, and| {
-                if !and && mode == FilterMode::Include {
-                    FilterMode::IncludeInOr
+                if mode == FilterMode::Include && (!and || self.mixed != pruning::Mixed::Never) {
+                    FilterMode::IncludeSubtree
                 } else {
                     mode
                 }
@@ -1256,11 +1270,12 @@ impl FilterExpression {
                 }
             },
             |mode, and, left, right| match (and, left) {
-                // An AND inside an include OR must keep subtree evidence.
+                // A local miss cannot settle a mixed include with a subtree proof.
                 (true, MatchResult::MisMatch(reason)) => {
                     mode == FilterMode::Exclude
                         || !is_dir
                         || *reason == MisMatchAddon::FullPathNotMatch
+                        || !right.has_subtree_filter
                         || (mode == FilterMode::Include && !right.has_directory_date())
                 }
                 // Merely hiding this directory cannot settle an exclusion OR.
@@ -1275,6 +1290,14 @@ impl FilterExpression {
             |and, left, right| if and { left & right } else { left | right },
         );
 
+        // In a mixed include, a disjoint fixed prefix is just as decisive
+        // as a full path miss. A possible recursive suffix is not.
+        if mode == FilterMode::Include
+            && self.mixed != pruning::Mixed::Never
+            && result == MatchResult::MisMatch(MisMatchAddon::DisjointPrefix)
+        {
+            return MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch);
+        }
         trace!(
             "[FilterExpression::evaluate] evaluated filter expression result: {:?}",
             result

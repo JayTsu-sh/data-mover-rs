@@ -3,7 +3,7 @@ use tracing::trace;
 
 use super::{
     Evaluation, FilterExpression, FilterInput, FilterMode, excluded_entry_decision,
-    included_entry_decision, pruning,
+    included_entry_decision,
 };
 
 pub(super) fn trace_input(
@@ -88,8 +88,6 @@ fn include(
     let (skip_entry, continue_scan, check_children) =
         included_entry_decision(&match_result, is_dir)?;
     let check_children = check_children
-        || (is_dir
-            && !skip_entry
-            && (exclude.is_some() || !pruning::allows_unfiltered_descendants(&expr.root)));
+        || (is_dir && !skip_entry && (exclude.is_some() || !expr.positive_paths_only));
     Some((skip_entry, continue_scan, check_children))
 }

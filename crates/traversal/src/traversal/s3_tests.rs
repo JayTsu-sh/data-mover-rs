@@ -639,6 +639,8 @@ async fn filter_disjoint_glob_prefix_never_lists_deeper_children() -> TestResult
     for include in [
         "path == keep or path == 'logs/**/archive'",
         "path == 'logs/**/archive' or path == keep",
+        "(name == archive or path == keep) and path != drop",
+        "path != drop and (name == archive or path == keep)",
     ] {
         check_filter_and_resume(
             &protocol,

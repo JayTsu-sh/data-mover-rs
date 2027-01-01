@@ -57,6 +57,7 @@ pub struct DslTraversalFilter {
 /// v9 binds corrected root inheritance and named negative prefix proofs.
 /// v13 isolates Windows multi-component glob boundaries, including empty
 /// components in both direct checks and reconstructed ancestor proofs.
+/// v14 binds mixed include proofs across outer conjunctions.
 /// The checkpoint encoding is unchanged.
 fn selection_key(
     match_expressions: Option<&FilterExpression>,
@@ -78,6 +79,7 @@ impl DslTraversalFilter {
         match_expressions: Option<FilterExpression>,
         exclude_expressions: Option<FilterExpression>,
     ) -> Self {
+        let match_expressions = match_expressions.map(FilterExpression::for_listing);
         let needs_modified = [&match_expressions, &exclude_expressions]
             .into_iter()
             .flatten()

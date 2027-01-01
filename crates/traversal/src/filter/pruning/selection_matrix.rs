@@ -513,3 +513,89 @@ fn glob_separator_empty_components_need_a_name_to_confirm_disjointness() {
         }
     }
 }
+
+#[test]
+fn pruning_after_an_alternative_survives_grouping_and_operand_order() {
+    let input = FilterInput {
+        file_path: Some("drop"),
+        file_name: Some("drop"),
+        file_type: Some("dir"),
+        ..Default::default()
+    };
+    let hidden = parse_filter_expression("type == dir").assert_value("hidden");
+    for group in [
+        "(name == extra or path == keep or path == logs)",
+        "(path == logs or (path == keep or name == extra))",
+        "((path == keep or name == extra) and type == file)",
+        "(dir_date == 20240101 or name == extra or path == keep)",
+    ] {
+        for proof in [
+            "path != drop",
+            "path == keep",
+            "path != '**/drop'",
+            "path == 'keep/pick'",
+            "path == 'logs/**/a'",
+        ] {
+            for rule in [
+                format!("{group} and {proof}"),
+                format!("{proof} and {group}"),
+            ] {
+                let include = parse_filter_expression(&rule).assert_value("include");
+                for exclude in [None, Some(&hidden)] {
+                    assert_eq!(
+                        should_skip(Some(&include), exclude, input, None),
+                        (true, false, false),
+                        "{rule}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pruning_after_an_alternative_preserves_reachable_descendants() {
+    let group = "(name == extra or path == keep)";
+    for (rhs, version, reaches) in [
+        ("path != drop", 14, false),
+        ("path != '[z-a]'", 5, true),
+        ("path != '.data-mover-*'", 5, true),
+        ("(path != drop or dir_date == 20240101)", 5, true),
+        ("(name == extra and path != drop)", 14, false),
+        ("path != '**/private'", 14, true),
+        ("path == '**/extra'", 5, true),
+        ("type == file", 5, true),
+        ("dir_date == 20240101", 5, true),
+    ] {
+        let rule = format!("{group} and {rhs}");
+        let f = parse_filter_expression(&rule).assert_value("include");
+        assert_eq!(
+            reaches_file(&f, None, "drop/y/extra", None),
+            reaches,
+            "{rule}"
+        );
+        assert_eq!(
+            FilterExpression::selection_version(Some(&f), None),
+            version,
+            "{rule}"
+        );
+    }
+}
+
+#[test]
+fn pruning_after_an_alternative_preserves_listing_short_circuits() {
+    let input = FilterInput {
+        file_name: Some("drop"),
+        file_path: Some("drop"),
+        file_type: Some("dir"),
+        ..Default::default()
+    };
+    for rhs in ["[z-a]", ".data-mover-*"] {
+        let rule = format!("type == file and (path == keep or path == logs) and path != '{rhs}'");
+        let f = parse_filter_expression(&rule)
+            .assert_value("include")
+            .for_listing();
+        assert_eq!(FilterExpression::selection_version(Some(&f), None), 5);
+        assert_eq!(should_skip(Some(&f), None, input, None), (true, true, true));
+    }
+}
