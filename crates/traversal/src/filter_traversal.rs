@@ -55,8 +55,8 @@ pub struct DslTraversalFilter {
 /// v7 binds path pruning behind a hidden directory and UTC day comparisons
 /// through the epoch day. v8 binds lossless multi-component path matching.
 /// v9 binds corrected root inheritance and named negative prefix proofs.
-/// v11 isolates Windows fixed prefixes whose glob and storage depths can differ.
-/// v12 binds incremental Windows negative proofs across dated ancestors.
+/// v13 isolates Windows multi-component glob boundaries, including empty
+/// components in both direct checks and reconstructed ancestor proofs.
 /// The checkpoint encoding is unchanged.
 fn selection_key(
     match_expressions: Option<&FilterExpression>,
@@ -630,8 +630,8 @@ mod tests {
         }
     }
 
-    const FIXED: u8 = if cfg!(windows) { 11 } else { 8 };
-    const NEGATED_FIXED: u8 = if cfg!(windows) { 11 } else { 9 };
+    const FIXED: u8 = if cfg!(windows) { 13 } else { 8 };
+    const NEGATED_FIXED: u8 = if cfg!(windows) { 13 } else { 9 };
 
     #[test]
     fn recursive_directory_effects_preserve_unaffected_checkpoints() {
@@ -734,7 +734,7 @@ mod tests {
             (
                 "type == dir",
                 "path != 'a/x/*' and dir_date == 20240101",
-                if cfg!(windows) { 12 } else { NEGATED_FIXED },
+                NEGATED_FIXED,
             ),
             ("type == dir", "path != '*/a'", NEGATED_FIXED),
             (

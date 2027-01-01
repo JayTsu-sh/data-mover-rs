@@ -421,7 +421,7 @@ fn glob_separator_rebuilds_the_same_exclusion_across_dates() {
             let f = parse_filter_expression(&rule).assert_value("dated negative");
             assert_eq!(
                 FilterExpression::selection_version(None, Some(&f)),
-                if cfg!(windows) { 12 } else { 9 }
+                if cfg!(windows) { 13 } else { 9 }
             );
             for path in [r"20240301\/20240101", r"20240301\/20240101/20240501"] {
                 let d = should_skip(
@@ -436,6 +436,79 @@ fn glob_separator_rebuilds_the_same_exclusion_across_dates() {
                     Some(0),
                 );
                 assert_eq!(d, (true, false, false), "{rule} {path}");
+            }
+        }
+    }
+}
+
+#[test]
+fn glob_separator_empty_components_need_a_name_to_confirm_disjointness() {
+    use super::super::{FixedPrefix, PathSegment, split_glob_components};
+
+    for (pat, named_confirms) in [("*/x", false), ("*/x/*", false), ("*/x/**/f", true)] {
+        let parts = split_glob_components(pat)
+            .into_iter()
+            .map(|s| PathSegment(glob::Pattern::new(&s).assert_value("segment")))
+            .collect::<Vec<_>>();
+        // Exercise the proof itself on every platform, even where the
+        // public entry point normalizes away trailing storage separators.
+        let mut cursor = FixedPrefix::default();
+        for (key, expected) in [
+            ("a/", false),
+            ("a//", false),
+            ("a///", false),
+            ("a////b", named_confirms),
+        ] {
+            assert_eq!(
+                cursor.disjoint_through(key, &parts),
+                expected,
+                "{pat} {key}"
+            );
+            assert_eq!(
+                FixedPrefix::default().disjoint_through(key, &parts),
+                expected,
+                "{pat} {key}"
+            );
+        }
+        if !cfg!(windows) {
+            continue;
+        }
+        let term = format!("path != '{pat}'");
+        for rule in [
+            term.clone(),
+            format!("{term} and dir_date == 20240101"),
+            format!("dir_date == 20240101 and {term}"),
+        ] {
+            let f = parse_filter_expression(&rule).assert_value("negative");
+            let decide = |path: &str| {
+                should_skip(
+                    None,
+                    Some(&f),
+                    FilterInput {
+                        file_path: Some(path),
+                        file_type: Some("dir"),
+                        file_name: path.rsplit('/').next(),
+                        ..FilterInput::default()
+                    },
+                    Some(0),
+                )
+            };
+            for count in 2..=4 {
+                let parent = format!("20240101{}", "\\".repeat(count));
+                assert_eq!(decide(&parent), (true, true, true), "{rule} {parent}");
+                let next = format!("{parent}/20240501");
+                let expected = if rule == term {
+                    (true, !named_confirms, !named_confirms)
+                } else {
+                    (false, true, true)
+                };
+                assert_eq!(decide(&next), expected, "{rule} {next}");
+                let same = format!("{parent}/20240101");
+                assert_eq!(
+                    decide(&same),
+                    (true, !named_confirms, !named_confirms),
+                    "{rule} {same}"
+                );
             }
         }
     }

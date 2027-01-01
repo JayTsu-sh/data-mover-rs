@@ -1758,9 +1758,13 @@ impl FixedPrefix {
             .zip(path[self.offset..].split(std::path::is_separator))
         {
             if part.as_str() == "**" {
-                // The remaining path contains a name. Only mismatches BEFORE
-                // the globstar count, never the unexamined suffix.
+                // A globstar can consume any number of empty components.
+                // Only a name beyond the pending mismatch confirms it.
                 if self.relation == PrefixRelation::EmptyMismatch {
+                    if !path[self.offset..].contains(|c| !std::path::is_separator(c)) {
+                        self.offset = path.len() + 1;
+                        break;
+                    }
                     self.relation = PrefixRelation::Disjoint;
                 }
                 self.depth = parts.len();
@@ -1768,7 +1772,10 @@ impl FixedPrefix {
             }
             self.depth += 1;
             self.offset += name.len() + 1;
-            if self.depth == parts.len() && !storage_boundary(path, self.offset - 1) {
+            if self.depth == parts.len()
+                && !name.is_empty()
+                && !storage_boundary(path, self.offset - 1)
+            {
                 // The fixed pattern ends inside a storage name. No current
                 // or later ancestor can inherit a match at this position.
                 self.relation = PrefixRelation::Disjoint;

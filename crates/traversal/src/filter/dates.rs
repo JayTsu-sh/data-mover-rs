@@ -186,25 +186,6 @@ impl AncestorDates<'_> {
 }
 
 impl FilterASTNode {
-    // Only the compiled exclusion tree reaches this check. A name and
-    // the empty component consume two fixed segments. Another segment
-    // must remain for a later date to confirm the mismatch.
-    pub(super) fn can_split_negative_prefix(&self) -> bool {
-        match self {
-            Self::And(a, b, _) | Self::Or(a, b, _) => {
-                a.can_split_negative_prefix() || b.can_split_negative_prefix()
-            }
-            Self::Condition(FilterCondition::Path {
-                operator: CompareOp::Ne,
-                pattern_parts,
-                ..
-            }) => {
-                matches!(pattern_parts.as_slice(), [a,b,_,..] if a.0.as_str()!="**" && b.0.as_str()!="**")
-            }
-            Self::Condition(_) => false,
-        }
-    }
-
     // A failed observation can bypass pruning. Only facts that exclude a whole
     // subtree at the SAME ancestor are inherited. Never synthesize its metadata.
     fn excludes_subtree_at<'a>(

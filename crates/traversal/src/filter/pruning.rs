@@ -353,7 +353,7 @@ impl FilterExpression {
                     }) =>
                 {
                     if cfg!(windows) {
-                        11
+                        13
                     } else {
                         8
                     }
@@ -387,15 +387,6 @@ impl FilterExpression {
                 }
                 FilterASTNode::Condition(_) => 2,
             }
-        }
-        // A Windows name ending in a glob separator can split a fixed
-        // negative proof across two dates. Earlier cursors lost that evidence.
-        if cfg!(windows)
-            && exclude
-                .and_then(|expr| expr.ancestor_exclusion.as_deref())
-                .is_some_and(FilterASTNode::can_split_negative_prefix)
-        {
-            return 12;
         }
         let effects = exclude.map(|x| {
             x.root.directory_effects(
