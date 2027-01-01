@@ -58,7 +58,8 @@ pub struct DslTraversalFilter {
 /// v13 isolates Windows multi-component glob boundaries, including empty
 /// components in both direct checks and reconstructed ancestor proofs.
 /// v14 binds mixed include proofs across outer conjunctions.
-/// The checkpoint encoding is unchanged.
+/// Ambiguous post-v2 glob keys also bind the separator policy independently
+/// of version priority. The checkpoint encoding is unchanged.
 fn selection_key(
     match_expressions: Option<&FilterExpression>,
     exclude_expressions: Option<&FilterExpression>,
@@ -66,6 +67,11 @@ fn selection_key(
     let version = FilterExpression::selection_version(match_expressions, exclude_expressions);
     let mut hasher =
         blake3::Hasher::new_derive_key(&format!("data-mover DSL traversal filter v{version}"));
+    if let Some(windows) =
+        FilterExpression::selection_separator(match_expressions, exclude_expressions, version)
+    {
+        hasher.update(&[u8::from(windows)]);
+    }
     hasher.update(FilterExpression::selection_repr(match_expressions).as_bytes());
     hasher.update(&[0]);
     hasher.update(FilterExpression::selection_repr(exclude_expressions).as_bytes());
@@ -224,8 +230,21 @@ pub(crate) fn assert_session_paths(paths: &[String], emitted: u64) {
 
 #[cfg(test)]
 fn key_for_version(filter: &DslTraversalFilter, version: u8) -> [u8; 32] {
+    let separator = FilterExpression::selection_separator(
+        filter.match_expressions.as_ref(),
+        filter.exclude_expressions.as_ref(),
+        version,
+    );
+    fixture_key(filter, version, separator)
+}
+
+#[cfg(test)]
+fn fixture_key(filter: &DslTraversalFilter, version: u8, separator: Option<bool>) -> [u8; 32] {
     let mut key =
         blake3::Hasher::new_derive_key(&format!("data-mover DSL traversal filter v{version}"));
+    if let Some(windows) = separator {
+        key.update(&[u8::from(windows)]);
+    }
     key.update(FilterExpression::selection_repr(filter.match_expressions.as_ref()).as_bytes());
     key.update(&[0]);
     key.update(FilterExpression::selection_repr(filter.exclude_expressions.as_ref()).as_bytes());

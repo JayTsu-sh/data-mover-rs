@@ -64,22 +64,56 @@ fn component_pattern(mut pattern: &str) -> &str {
 
 // glob consumes a character range as one specifier. Empty (reversed)
 // ranges supply no candidates. Character classes cannot match separators.
-fn class_all(chars: &str, accepts: impl Fn(char) -> bool) -> bool {
+fn class_ranges(chars: &str) -> impl Iterator<Item = (char, char)> {
     let mut chars = chars.chars();
-    while let Some(start) = chars.next() {
+    std::iter::from_fn(move || {
+        let start = chars.next()?;
         let mut tail = chars.clone();
         if let (Some('-'), Some(end)) = (tail.next(), tail.next()) {
             chars = tail;
-            // Each predicate accepts only a few characters, so even a
-            // full Unicode range short-circuits after a handful of steps.
-            if !(start..=end).all(&accepts) {
-                return false;
-            }
-        } else if !accepts(start) {
+            Some((start, end))
+        } else {
+            Some((start, start))
+        }
+    })
+}
+
+// Each predicate accepts only a few characters. Even a full Unicode gap
+// therefore short-circuits without enumerating the entire character set.
+fn ranges_all(chars: &str, accepts: impl Fn(char) -> bool) -> bool {
+    class_ranges(chars).all(|(start, end)| (start..=end).all(&accepts))
+}
+
+fn class_all(class: &str, accepts: impl Fn(char) -> bool) -> bool {
+    let Some(excluded) = class.strip_prefix('!') else {
+        return ranges_all(class, accepts);
+    };
+    complement_all(excluded, accepts)
+}
+
+// Check the gaps in a union of scalar ranges. Both an impossible negated
+// class and a universal positive class leave no usable character here.
+fn complement_all(excluded: &str, accepts: impl Fn(char) -> bool) -> bool {
+    // An ordinary negated class leaves the maximum scalar available.
+    if !excluded.contains(char::MAX) && !accepts(char::MAX) {
+        return false;
+    }
+    let mut ranges: Vec<_> = class_ranges(excluded).collect();
+    ranges.sort_unstable();
+    let mut cursor = char::MIN;
+    for (start, end) in ranges {
+        if start > end || end < cursor {
+            continue;
+        }
+        if !(cursor..start).all(&accepts) {
             return false;
         }
+        let Some(next) = (end..=char::MAX).nth(1) else {
+            return true;
+        };
+        cursor = next;
     }
-    true
+    (cursor..=char::MAX).all(accepts)
 }
 
 // Glob classes never consume separators. Storage paths also forbid NUL.
@@ -107,13 +141,17 @@ fn covers_every_name(pattern: &str, may_be_empty: bool, unavailable: fn(char) ->
         if may_be_empty || required {
             return false;
         }
-        if atom != "?"
-            && !atom
-                .strip_prefix("[!")
-                .and_then(|s| s.strip_suffix(']'))
-                .is_some_and(|s| class_all(s, unavailable))
-        {
-            return false;
+        if atom != "?" {
+            let Some(class) = atom.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+                return false;
+            };
+            let covers = match class.strip_prefix('!') {
+                Some(excluded) => ranges_all(excluded, unavailable),
+                None => complement_all(class, unavailable),
+            };
+            if !covers {
+                return false;
+            }
         }
         required = true;
     }
@@ -249,10 +287,8 @@ impl FilterASTNode {
                     if root_only {
                         *operator == CompareOp::Ne
                             && pattern.matches_with("", super::GLOB_MATCH_OPTIONS)
-                    } else if *operator == CompareOp::Ne {
-                        possible_path_match(pattern.as_str(), pattern_parts)
                     } else {
-                        PathShape::of(pattern_parts, unavailable_in_class).can_reject_descendants()
+                        listed_path_effects(*operator, pattern, pattern_parts).1
                     }
                 }
                 _ => false,
@@ -301,8 +337,7 @@ fn forces_unlisted_name(pattern: &str) -> bool {
         let fixed = text.chars().all(|expected| {
             atoms.next().is_some_and(|(_, atom)| {
                 if let Some(class) = atom.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                    !class.starts_with('!')
-                        && class_all(class, |c| unavailable_in_class(c) || c == expected)
+                    class_all(class, |c| unavailable_in_class(c) || c == expected)
                 } else {
                     atom.starts_with(expected)
                 }
@@ -324,10 +359,9 @@ fn possible_component(pattern: &str, extension: bool, may_be_empty: bool) -> boo
     (may_be_empty || !pattern.is_empty())
         && super::glob_atoms(pattern).all(|(_, atom)| {
             if let Some(class) = atom.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                class.starts_with('!')
-                    || !class_all(class, |c| {
-                        unavailable_in_class(c) || (extension && c == '.')
-                    })
+                !class_all(class, |c| {
+                    unavailable_in_class(c) || (extension && c == '.')
+                })
             } else {
                 !(atom == "\0" || atom == "/" && !cfg!(windows) || atom == "." && extension)
             }
@@ -340,22 +374,36 @@ fn possible_path_match(pattern: &str, parts: &[PathSegment]) -> bool {
     has_fixed_parent(parts) || possible_component(pattern, false, true)
 }
 
+fn listed_path_effects(
+    operator: CompareOp,
+    pattern: &glob::Pattern,
+    parts: &[PathSegment],
+) -> (PathShape, bool) {
+    let shape = PathShape::of(parts, unavailable_in_class);
+    let can_prune = if operator == CompareOp::Ne {
+        possible_path_match(pattern.as_str(), parts)
+    } else {
+        shape.can_reject_descendants()
+    };
+    (shape, can_prune)
+}
+
 impl FilterCondition {
     // Only the traversal adapter supplies these guarantees. A size comparison
     // is constant between its threshold and either end of the unsigned range.
     // An extension can be empty even on a named entry.
-    fn may_match_directory(&self, check_root: bool) -> bool {
+    fn directory_match_possible(&self, check_root: bool, expected: bool) -> bool {
         match self {
-            Self::Type { operator, value } => operator.accepts_match(value == "dir"),
+            Self::Type { operator, value } => operator.accepts_match(value == "dir") == expected,
             Self::Size { operator, value } => [0, *value, u64::MAX]
                 .into_iter()
-                .any(|size| operator.matches_size(size, *value)),
+                .any(|size| operator.matches_size(size, *value) == expected),
             Self::Name { operator, pattern } | Self::Extension { operator, pattern } => {
                 let extension = matches!(self, Self::Extension { .. });
                 let may_be_empty = extension || check_root;
-                (operator.accepts_match(true)
+                (operator.accepts_match(true) == expected
                     && possible_component(pattern.as_str(), extension, may_be_empty))
-                    || (operator.accepts_match(false)
+                    || (operator.accepts_match(false) == expected
                         && !covers_every_name(pattern.as_str(), may_be_empty, unavailable_in_class))
             }
             // Missing mtime never excludes. Relative day comparisons are
@@ -369,7 +417,7 @@ impl FilterCondition {
                     matches!(
                         FilterExpression::evaluate_modified(*operator, value, Some(file), now),
                         MatchResult::Match(_)
-                    )
+                    ) == expected
                 }),
             _ => true,
         }
@@ -382,7 +430,7 @@ impl FilterCondition {
             cached_root: false,
         };
         match self {
-            _ if !self.may_match_directory(check_root) => {
+            _ if !self.directory_match_possible(check_root, true) => {
                 effects.exclusion = Never;
             }
             Self::Path {
@@ -445,6 +493,49 @@ impl FilterExpression {
             None => "None".to_owned(),
             Some(expr) => format!("Some(FilterExpression {{ root: {:?} }})", expr.root),
         }
+    }
+
+    // Old v2 tasks keep their existing contract. For newer keys, the
+    // ordered spelling of a glob alone cannot identify its separator rules.
+    // A fixed parent already selects distinct versions on Windows and Unix
+    // unless a mixed include takes precedence over both expressions.
+    pub(crate) fn selection_separator(
+        include: Option<&Self>,
+        exclude: Option<&Self>,
+        version: u8,
+    ) -> Option<bool> {
+        if version == 2 {
+            return None;
+        }
+        let mixed = include.is_some_and(|e| e.mixed == Mixed::Listed);
+        let mut sensitive = false;
+        for expr in [include, exclude].into_iter().flatten() {
+            let already_bound = expr.root.fold(
+                (),
+                |(), _| (),
+                |condition, ()| {
+                    let pattern = match condition {
+                        FilterCondition::Path { pattern_parts, .. }
+                            if !mixed && has_fixed_parent(pattern_parts) =>
+                        {
+                            return true;
+                        }
+                        FilterCondition::Path { pattern, .. }
+                        | FilterCondition::Name { pattern, .. }
+                        | FilterCondition::Extension { pattern, .. } => pattern,
+                        _ => return false,
+                    };
+                    sensitive |= pattern.as_str().contains(['/', '\\', '*', '?', '[']);
+                    false
+                },
+                |(), _, left, _| *left,
+                |_, _, right| right,
+            );
+            if already_bound {
+                return None;
+            }
+        }
+        sensitive.then_some(cfg!(windows))
     }
 
     /// A skipped subtree can already be behind a saved cursor. Select by expression

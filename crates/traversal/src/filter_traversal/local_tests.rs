@@ -363,6 +363,12 @@ async fn old_checkpoints_cannot_skip_a_previously_pruned_subtree() -> io::Result
     std::fs::write(root.path().join("keep/a"), b"payload")?;
     for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
         for (version, include, exclude) in [
+            (
+                14,
+                "(name == a or path == other) and path == 'keep/a'",
+                None,
+            ),
+            (5, "type == file and (path == keep or path == logs)", None),
             (2, "path == other or name == a", None),
             (5, "(name == a or path == other) and path != drop", None),
             (5, "path == 'a/*/*/c' or name == a", None),
@@ -407,28 +413,32 @@ async fn old_checkpoints_cannot_skip_a_previously_pruned_subtree() -> io::Result
                         ObservationPlan::default().with_timestamps(ObservationMode::InlineOnly),
                     )
             };
-            let mut old = make();
-            // This simulates a version mismatch on the current AST.
-            old.selection_key = super::key_for_version(&old, version);
-            let scan_before = scan(
-                root.path(),
-                request(old).resumable(Resumable::On {
-                    every: Duration::ZERO,
-                }),
-            )
-            .await?;
-            assert_completed(&scan_before);
-            let (_, checkpoint) = scan_before
-                .saved
-                .into_iter()
-                .next()
-                .ok_or_else(|| io::Error::other("missing checkpoint"))?;
-            let resumed = scan(root.path(), request(make()).resume_from(checkpoint)).await?;
-            assert_eq!(resumed.paths, [] as [String; 0]);
-            assert_eq!(
-                resumed.outcome,
-                Err(TraversalTerminalFailure::Resume(ResumeRefusal::Mismatch))
-            );
+            // Rebuild old untagged progress and the other platform's tagged
+            // progress through the real encoder, including the time anchor.
+            let foreign = (version == 14).then_some(Some(!cfg!(windows)));
+            for separator in [None].into_iter().chain(foreign) {
+                let mut old = make();
+                old.selection_key = super::fixture_key(&old, version, separator);
+                let scan_before = scan(
+                    root.path(),
+                    request(old).resumable(Resumable::On {
+                        every: Duration::ZERO,
+                    }),
+                )
+                .await?;
+                assert_completed(&scan_before);
+                let (_, checkpoint) = scan_before
+                    .saved
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| io::Error::other("missing checkpoint"))?;
+                let resumed = scan(root.path(), request(make()).resume_from(checkpoint)).await?;
+                assert_eq!(resumed.paths, [] as [String; 0]);
+                assert_eq!(
+                    resumed.outcome,
+                    Err(TraversalTerminalFailure::Resume(ResumeRefusal::Mismatch))
+                );
+            }
             let fresh = scan(root.path(), request(make())).await?;
             assert_completed(&fresh);
             assert_eq!(fresh.paths, ["keep/a"]);

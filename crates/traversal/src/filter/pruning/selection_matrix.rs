@@ -591,11 +591,122 @@ fn pruning_after_an_alternative_preserves_listing_short_circuits() {
         ..Default::default()
     };
     for rhs in ["[z-a]", ".data-mover-*"] {
-        let rule = format!("type == file and (path == keep or path == logs) and path != '{rhs}'");
+        let rule = format!("type == file and (name == extra or path == logs) and path != '{rhs}'");
         let f = parse_filter_expression(&rule)
             .assert_value("include")
             .for_listing();
         assert_eq!(FilterExpression::selection_version(Some(&f), None), 5);
         assert_eq!(should_skip(Some(&f), None, input, None), (true, true, true));
+
+        // A vacuous tail must not erase a complete rejection in an earlier OR.
+        let complete =
+            format!("type == file and (path == keep or path == logs) and path != '{rhs}'");
+        let f = parse_filter_expression(&complete)
+            .assert_value("include")
+            .for_listing();
+        assert_eq!(FilterExpression::selection_version(Some(&f), None), 14);
+        assert_eq!(
+            should_skip(Some(&f), None, input, None),
+            (true, false, false)
+        );
+    }
+}
+
+#[test]
+fn glob_separator_outer_and_keeps_a_complete_or_proof_in_either_order() {
+    let input = FilterInput {
+        file_name: Some("drop"),
+        file_path: Some("drop"),
+        file_type: Some("dir"),
+        ..Default::default()
+    };
+    let hidden = parse_filter_expression("type == dir").assert_value("exclude");
+    for left in [
+        "type == file",
+        "name == extra",
+        "path != 'drop/**/f'",
+        "path == '**/keep'",
+    ] {
+        for right in [
+            "(path == keep or path == logs)",
+            "(path == 'keep/a' or path == 'logs/**/x')",
+        ] {
+            for rule in [format!("{left} and {right}"), format!("{right} and {left}")] {
+                let f = parse_filter_expression(&rule)
+                    .assert_value("include")
+                    .for_listing();
+                for exclude in [None, Some(&hidden)] {
+                    assert_eq!(
+                        should_skip(Some(&f), exclude, input, Some(0)),
+                        (true, false, false),
+                        "{rule}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_progress_requires_a_local_miss_and_a_proof_on_the_same_directory() {
+    for left in [
+        "path == '/'",
+        "path != drop",
+        "type == dir",
+        "size >= 0",
+        "path == keep",
+    ] {
+        for rule in [
+            format!("{left} and path == keep and (type == file or name == extra)"),
+            format!("{left} and (path == keep and (type == file or name == extra))"),
+        ] {
+            let f = parse_filter_expression(&rule)
+                .assert_value("include")
+                .for_listing();
+            assert_eq!(
+                FilterExpression::selection_version(Some(&f), None),
+                2,
+                "{rule}"
+            );
+        }
+    }
+    for (left, version) in [
+        ("path == '/'", 5),
+        ("path == '**'", 5),
+        ("path != drop", 5),
+        ("type == dir", 5),
+        ("dir_date == 20240101", 5),
+        ("type == file", 14),
+        ("(type == dir and name == extra)", 14),
+        ("(path == keep or name == extra)", 14),
+    ] {
+        let rule = format!("{left} and (path == keep or path == logs)");
+        let f = parse_filter_expression(&rule)
+            .assert_value("include")
+            .for_listing();
+        assert_eq!(
+            FilterExpression::selection_version(Some(&f), None),
+            version,
+            "{rule}"
+        );
+    }
+    let root =
+        parse_filter_expression("path != drop and path != '/' and (type == file or name == extra)")
+            .assert_value("include")
+            .for_listing();
+    assert_eq!(FilterExpression::selection_version(Some(&root), None), 14);
+    let raw = parse_filter_expression("path == drop and (path == keep or path == logs)")
+        .assert_value("include");
+    for (f, path) in [(root, ""), (raw, "/drop")] {
+        let input = FilterInput {
+            file_name: Some(""),
+            file_path: Some(path),
+            file_type: Some("dir"),
+            ..Default::default()
+        };
+        assert_eq!(
+            should_skip(Some(&f), None, input, None),
+            (true, false, false)
+        );
     }
 }

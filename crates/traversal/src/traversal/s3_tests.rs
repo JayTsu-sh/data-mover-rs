@@ -669,17 +669,23 @@ async fn filter_glob_separator_preserves_object_keys_and_checkpoints() -> TestRe
         put(&protocol, key, b"1").await?;
     }
     protocol.listing().page_size = 1;
+    let (all, under_a, pruned) = if cfg!(windows) {
+        (&["a/b/c", r"a\b/c", "x/y"][..], &["a/b/c", r"a\b/c"][..], 0)
+    } else {
+        (&["a/b/c", "x/y"][..], &["a/b/c"][..], 1)
+    };
     for rule in [
         "path == 'a/b/c' or path == 'x/y'",
         "path == 'x/y' or path == 'a/b/c'",
         "path == 'a/b/**/c' or path == 'x/y'",
     ] {
-        let (files, pruned) = if cfg!(windows) {
-            (&["a/b/c", r"a\b/c", "x/y"][..], 0)
-        } else {
-            (&["a/b/c", "x/y"][..], 1)
-        };
-        check_filter_and_resume(&protocol, Some(rule), None, files, 4, pruned).await?;
+        check_filter_and_resume(&protocol, Some(rule), None, all, 4, pruned).await?;
+    }
+    for rule in [
+        "(name == c or path == other) and path == 'a/b/c'",
+        "path == 'a/b/c' and (name == c or path == other)",
+    ] {
+        check_filter_and_resume(&protocol, Some(rule), None, under_a, 4, pruned + 1).await?;
     }
     Ok(())
 }
@@ -731,7 +737,16 @@ async fn filter_nested_path_conjunction_never_enters_a_disjoint_branch() -> Test
         ),
     ));
     let files = &["keep/pick", "logs", "logs/a"][..];
+    let files_only = &["keep/pick", "logs/a"][..];
     for (include, expected) in [
+        (
+            "type == file and (path == keep or path == logs)",
+            files_only,
+        ),
+        (
+            "(path == keep or path == logs) and type == file",
+            files_only,
+        ),
         ("(name == pick and path == keep) or path == logs", files),
         ("(path == keep and name == pick) or path == logs", files),
         (
@@ -761,6 +776,23 @@ async fn filter_nested_path_conjunction_never_enters_a_disjoint_branch() -> Test
                 .iter()
                 .any(|p| p.starts_with("drop/y/"))
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn filter_directory_objects_distinguishes_markers_from_content() -> TestResult {
+    let s3 = Arc::new(MemoryS3::default());
+    put(&s3, "p/z/", b"").await?;
+    put(&s3, "p/d/", b"content").await?;
+    put(&s3, "p/d/x", b"x").await?;
+    for (rule, paths, filtered, pruned) in [
+        ("type == dir", &["p", "p/d", "p/z"][..], 2, 0),
+        ("type == file", &["p/d/", "p/d/x"], 3, 0),
+        ("path == 'p/d/*'", &["p/d/x"], 4, 0),
+        ("path == 'p/d/*' or path == logs", &["p/d/x"], 4, 1),
+    ] {
+        check_filter_and_resume(&s3, Some(rule), None, paths, filtered, pruned).await?;
     }
     Ok(())
 }

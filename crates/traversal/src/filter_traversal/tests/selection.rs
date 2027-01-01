@@ -565,3 +565,144 @@ fn the_resume_key_is_the_parsed_expressions() {
     assert_eq!(recent, key(&filter(Some("modified < 7d"), None)));
     assert_ne!(recent, key(&filter(Some("modified < 8d"), None)));
 }
+
+#[test]
+fn glob_separator_mixed_progress_cannot_cross_platforms() {
+    for (include, exclude, version) in [
+        ("(name == c or path == other) and path == 'a/b/c'", None, 14),
+        (
+            "(name == c or path == other) and path != drop",
+            Some("path == 'x/y'"),
+            14,
+        ),
+        (
+            "(name == c or path == other) and path != drop",
+            Some("extension == '?'"),
+            14,
+        ),
+        ("path == '**/c' or path == other", None, 5),
+        ("path == keep", Some("name == 'a*'"), 7),
+        ("name == '*'", Some("modified > 7d"), 3),
+    ] {
+        let f = filter(Some(include), exclude);
+        let expected = fixture_key(&f, version, Some(cfg!(windows)));
+        assert_eq!(f.selection_key(), &expected, "{include} {exclude:?}");
+        assert_ne!(
+            f.selection_key(),
+            &fixture_key(&f, version, Some(!cfg!(windows)))
+        );
+        assert_ne!(f.selection_key(), &fixture_key(&f, version, None));
+    }
+    for (rule, version) in [
+        ("(name == c or path == other) and path != drop", 14),
+        ("path == 'a/b/c'", FIXED),
+        ("name == '*'", 2),
+    ] {
+        let plain = filter(Some(rule), None);
+        assert_eq!(plain.selection_key(), &fixture_key(&plain, version, None));
+    }
+}
+
+#[test]
+fn directory_field_domains_complement_ranges_must_leave_a_visible_character() {
+    for (pat, live) in [
+        ("[!\u{1}-\u{10ffff}]", false),
+        ("[!0-\u{10ffff}\u{1}-.]", false),   // only NUL and slash
+        ("[!b-\u{10ffff}\u{1}-ZQ-`]", true), // leaves 'a'
+        ("[!\u{1}-\u{d7ff}\u{e000}-\u{10ffff}]", false),
+        ("[!\u{1}-\u{10fffe}]", true),
+        ("[!z-a]", true),
+    ] {
+        for field in ["name", "extension"] {
+            let exclude = format!("{field} == '{pat}'");
+            let f = filter(Some("path == keep"), Some(&exclude));
+            let version = FilterExpression::selection_version(
+                f.match_expressions.as_ref(),
+                f.exclude_expressions.as_ref(),
+            );
+            assert_eq!(version, if live { 7 } else { 2 }, "{exclude:?}");
+            if !live {
+                assert_eq!(f.selection_key(), &fixture_key(&f, 2, None));
+            }
+        }
+        let rule = format!("path != '{pat}'");
+        let f = filter(Some(&rule), Some("type == dir"));
+        assert_eq!(
+            f.selection_key(),
+            &key_for_version(&f, if live { 7 } else { 2 })
+        );
+    }
+}
+
+#[test]
+fn directory_field_domains_require_coverage_of_every_listed_character() {
+    for (class, covers) in [
+        ("[\u{1}-\u{10ffff}]", true),
+        ("[\u{e000}-\u{10ffff}\u{1}-\u{d7ff}z-a]", true),
+        ("[b-\u{10ffff}\u{1}-b\u{1}-Z]", true),
+        ("[0-\u{10ffff}\u{1}-.]", true),
+        ("[b-\u{10ffff}\u{1}-`]", false),
+        ("[\u{1}-\u{10fffe}]", false),
+    ] {
+        for pattern in [format!("{class}*"), format!("*{class}")] {
+            let version = if covers && !cfg!(windows) { 2 } else { 7 };
+            let name = format!("name != '{pattern}'");
+            let path = format!("path == '{pattern}'");
+            for f in [
+                filter(Some("path == keep"), Some(&name)),
+                filter(Some(&path), Some("type == dir")),
+            ] {
+                assert_eq!(
+                    f.selection_key(),
+                    &key_for_version(&f, version),
+                    "{pattern:?}"
+                );
+            }
+            // Even a universal character class needs a nonempty extension.
+            let ext = format!("extension != '{pattern}'");
+            let f = filter(Some("path == keep"), Some(&ext));
+            assert_eq!(f.selection_key(), &key_for_version(&f, 7), "{ext:?}");
+        }
+    }
+}
+
+#[test]
+fn mixed_progress_distinguishes_a_missing_timestamp_from_a_local_miss() {
+    for time in [
+        "modified < 1e30",
+        "(modified < 1e30 and modified > -1e30)",
+        "(modified < 1e30 or modified > -1e30)",
+    ] {
+        for clause in [
+            format!("({time} or path == keep)"),
+            format!("(path == keep or {time})"),
+        ] {
+            for (rule, version) in [
+                (format!("{clause} and path != drop"), 14),
+                (format!("path != drop and {clause}"), 5),
+            ] {
+                let f = filter(Some(&rule), None);
+                assert_eq!(f.selection_key(), &key_for_version(&f, version), "{rule}");
+                for stamp in [None, Some(0)] {
+                    assert_eq!(
+                        decide(&f, "drop", EntryKind::Directory, None, stamp),
+                        (false, false, false),
+                        "{rule}"
+                    );
+                }
+            }
+        }
+        let rule = format!("{time} and (path == keep or path == logs)");
+        let f = filter(Some(&rule), None);
+        assert_eq!(f.selection_key(), &key_for_version(&f, 5), "{rule}");
+    }
+    for (path, version) in [
+        ("path == '**/?*'", if cfg!(windows) { 14 } else { 5 }),
+        ("path != '**/keep'", 5),
+        ("path == '**/keep'", 14),
+    ] {
+        let rule = format!("{path} and (path == keep or path == logs)");
+        let f = filter(Some(&rule), None);
+        assert_eq!(f.selection_key(), &key_for_version(&f, version), "{rule}");
+    }
+}
