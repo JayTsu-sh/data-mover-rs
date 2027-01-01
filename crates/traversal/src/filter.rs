@@ -1301,11 +1301,7 @@ impl FilterExpression {
             FilterCondition::Name { operator, pattern } => {
                 file_name.map_or(MatchResult::LazyMatch, |file_name| {
                     let is_match = pattern.matches_with(file_name, GLOB_MATCH_OPTIONS);
-                    MatchResult::from_bool(match operator {
-                        CompareOp::Eq => is_match,
-                        CompareOp::Ne => !is_match,
-                        _ => false,
-                    })
+                    MatchResult::from_bool(operator.accepts_match(is_match))
                 })
             }
             FilterCondition::Path { raw_value, .. } => {
@@ -1313,7 +1309,7 @@ impl FilterExpression {
             }
             FilterCondition::Type { operator, value } => file_type
                 .map_or(MatchResult::LazyMatch, |file_type| {
-                    MatchResult::from_bool(operator.matches_type(file_type, value))
+                    MatchResult::from_bool(operator.accepts_match(file_type == value))
                 }),
             FilterCondition::Modified { operator, value } => {
                 Self::evaluate_modified(*operator, value, modified_epoch, ctx.now_epoch)
@@ -1325,11 +1321,7 @@ impl FilterExpression {
             FilterCondition::Extension { operator, pattern } => {
                 extension.map_or(MatchResult::LazyMatch, |extension| {
                     let is_match = pattern.matches_with(extension, GLOB_MATCH_OPTIONS);
-                    MatchResult::from_bool(match operator {
-                        CompareOp::Eq => is_match,
-                        CompareOp::Ne => !is_match,
-                        _ => false,
-                    })
+                    MatchResult::from_bool(operator.accepts_match(is_match))
                 })
             }
             FilterCondition::DirDate { operator, epoch } => {

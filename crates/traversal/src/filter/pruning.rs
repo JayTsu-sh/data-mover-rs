@@ -1,7 +1,9 @@
+use data_mover_storage_core::storage::artifacts::ARTIFACT_PREFIX;
+
 use self::DirectoryExclusion::{AlwaysPrunes, MayHide, Never, SubtreeOnly};
 use super::{
-    CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterMode, ModifiedValue,
-    PathSegment,
+    CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterMode, MatchResult,
+    ModifiedValue, PathSegment,
 };
 
 impl CompareOp {
@@ -16,10 +18,10 @@ impl CompareOp {
         }
     }
 
-    pub(super) fn matches_type(self, actual: &str, expected: &str) -> bool {
+    pub(super) fn accepts_match(self, matched: bool) -> bool {
         match self {
-            Self::Eq => actual == expected,
-            Self::Ne => actual != expected,
+            Self::Eq => matched,
+            Self::Ne => !matched,
             _ => false,
         }
     }
@@ -207,16 +209,29 @@ impl FilterExpression {
 }
 
 impl FilterASTNode {
-    // A positive single-component path can be partial only on an unnamed
-    // root. There, only a negated matching path can reject the whole tree.
-    fn can_prune_root(&self) -> bool {
+    // Selection keys describe listings. Direct DSL calls can still pass
+    // arbitrary paths, so keep this narrower proof out of runtime can_prune.
+    fn can_prune_listed(&self, root_only: bool) -> bool {
         self.fold(
             (),
             |(), _| (),
-            |condition, ()| {
-                matches!(condition, FilterCondition::Path {
-                operator: CompareOp::Ne, pattern, ..
-            } if pattern.matches_with("", super::GLOB_MATCH_OPTIONS))
+            |condition, ()| match condition {
+                FilterCondition::Path {
+                    operator,
+                    pattern,
+                    pattern_parts,
+                    ..
+                } => {
+                    if root_only {
+                        *operator == CompareOp::Ne
+                            && pattern.matches_with("", super::GLOB_MATCH_OPTIONS)
+                    } else if *operator == CompareOp::Ne {
+                        possible_path_match(pattern_parts)
+                    } else {
+                        FilterExpression::path_can_prune(pattern_parts)
+                    }
+                }
+                _ => false,
             },
             |(), and, left, _| *left == and,
             |_, _, right| right,
@@ -252,8 +267,6 @@ impl FilterASTNode {
 // Only prove this for a forced prefix. On Windows a recursive prefix can
 // consume a backslash within a visible storage name.
 fn forces_artifact_name(pattern: &str) -> bool {
-    use data_mover_storage_core::storage::artifacts::ARTIFACT_PREFIX;
-
     let mut atoms = super::glob_atoms(if cfg!(windows) {
         pattern
     } else {
@@ -292,25 +305,48 @@ fn possible_component(pattern: &str, extension: bool, may_be_empty: bool) -> boo
         })
 }
 
+// A single name, optionally after globstars, must match a visible
+// component. A Windows globstar can end inside a storage component.
+fn possible_path_match(parts: &[PathSegment]) -> bool {
+    let Some((last, parents)) = parts.split_last() else {
+        return true;
+    };
+    (cfg!(windows) && !parents.is_empty())
+        || parents.iter().any(|part| part.0.as_str() != "**")
+        || possible_component(last.0.as_str(), false, true)
+}
+
 impl FilterCondition {
     // Only the traversal adapter supplies these guarantees. A size comparison
     // is constant between its threshold and either end of the unsigned range.
     // An extension can be empty even on a named entry.
     fn may_match_directory(&self, check_root: bool) -> bool {
         match self {
-            Self::Type { operator, value } => operator.matches_type("dir", value),
+            Self::Type { operator, value } => operator.accepts_match(value == "dir"),
             Self::Size { operator, value } => [0, *value, u64::MAX]
                 .into_iter()
                 .any(|size| operator.matches_size(size, *value)),
             Self::Name { operator, pattern } | Self::Extension { operator, pattern } => {
                 let extension = matches!(self, Self::Extension { .. });
                 let may_be_empty = extension || check_root;
-                match operator {
-                    CompareOp::Eq => possible_component(pattern.as_str(), extension, may_be_empty),
-                    CompareOp::Ne => !covers_every_name(pattern.as_str(), may_be_empty),
-                    _ => true,
-                }
+                (operator.accepts_match(true)
+                    && possible_component(pattern.as_str(), extension, may_be_empty))
+                    || (operator.accepts_match(false)
+                        && !covers_every_name(pattern.as_str(), may_be_empty))
             }
+            // Missing mtime never excludes. Relative day comparisons are
+            // monotone or constant across the full range of elapsed seconds.
+            Self::Modified {
+                operator,
+                value: value @ ModifiedValue::RelativeDays(_),
+            } => [(i64::MIN, i64::MAX), (i64::MAX, i64::MIN)]
+                .into_iter()
+                .any(|(now, file)| {
+                    matches!(
+                        FilterExpression::evaluate_modified(*operator, value, Some(file), now),
+                        MatchResult::Match(_)
+                    )
+                }),
             _ => true,
         }
     }
@@ -334,6 +370,19 @@ impl FilterCondition {
             } => {
                 let shape = PathShape::of(pattern_parts);
                 let negative = *operator == CompareOp::Ne;
+                // A partial path can hide an unnamed root or a directory
+                // before another recursive suffix, even without a full match.
+                if !check_root
+                    && matches!(shape, PathShape::Component | PathShape::RecursiveName)
+                    && !possible_path_match(pattern_parts)
+                {
+                    if !negative {
+                        effects.exclusion = Never;
+                    } else if shape == PathShape::Component {
+                        effects.exclusion = AlwaysPrunes;
+                    }
+                    return effects;
+                }
                 effects.exclusion = match (shape, negative) {
                     (PathShape::Universal | PathShape::EveryName, true) => Never,
                     (PathShape::EveryName, false)
@@ -443,7 +492,7 @@ impl FilterExpression {
         }
         let effects = exclude.map(|x| {
             x.root.directory_effects(
-                include.is_some_and(|e| e.root.can_prune_root()),
+                include.is_some_and(|e| e.root.can_prune_listed(true)),
                 x.root.has_directory_date(),
             )
         });
@@ -459,6 +508,7 @@ impl FilterExpression {
             let path_version = if e.can_prune
                 && !e.root.has_directory_date()
                 && effects.is_some_and(|plan| matches!(plan.exclusion, DirectoryExclusion::MayHide))
+                && e.root.can_prune_listed(false)
             {
                 7
             } else {

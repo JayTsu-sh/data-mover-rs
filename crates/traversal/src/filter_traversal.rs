@@ -589,10 +589,88 @@ mod tests {
     }
 
     #[test]
+    fn directory_field_domains_apply_to_visible_paths_in_both_lists() {
+        for (pattern, version) in [
+            (".data-mover-*", 2),
+            ("[z-a]", 2),
+            ("[/-/]", 6),
+            ("**/.data-mover-*", if cfg!(windows) { 7 } else { 2 }),
+            ("*.data-mover-*", 7),
+        ] {
+            let include = format!("path != '{pattern}'");
+            let exclude = format!("path == '{pattern}' and type == dir");
+            let f = filter(Some(&include), Some("type == dir"));
+            assert_eq!(
+                f.selection_key(),
+                &key_for_version(&f, version),
+                "{include}"
+            );
+            let f = filter(Some("path == keep"), Some(&exclude));
+            assert_eq!(
+                f.selection_key(),
+                &key_for_version(&f, version.max(4)),
+                "{exclude}"
+            );
+        }
+        for (include, exclude, version) in [
+            (
+                "path == keep",
+                "path == '.data-mover-*' and dir_date == 20240101",
+                6,
+            ),
+            ("path == keep", "path != '.data-mover-*' or type == dir", 5),
+            (
+                "path == keep",
+                "path == '**/**/.data-mover-*' and type == dir",
+                7,
+            ),
+            ("path != '/'", "path == '.data-mover-*' and type == dir", 7),
+            ("path != '.data-mover-*' and path == keep", "type == dir", 7),
+            ("path != '.data-mover-*' or path == keep", "type == dir", 5),
+        ] {
+            let f = filter(Some(include), Some(exclude));
+            assert_eq!(
+                f.selection_key(),
+                &key_for_version(&f, version),
+                "{include} / {exclude}"
+            );
+        }
+        // Direct callers can still ask about a raw path hidden from listings.
+        let raw = filter(Some("path != '.data-mover-*'"), Some("type == dir"));
+        assert_eq!(
+            decide(&raw, ".data-mover-x", EntryKind::Directory, None, None),
+            (false, false, false)
+        );
+    }
+
+    #[test]
+    fn directory_field_domains_follow_relative_days_and_missing_timestamps() {
+        for rule in ["modified != 7d", "modified > 1e30", "modified < -1e30"] {
+            let f = filter(Some("path == keep"), Some(rule));
+            assert_eq!(f.selection_key(), &key_for_version(&f, 3), "{rule}");
+            for time in [None, Some(0)] {
+                assert_eq!(
+                    decide(&f, "drop", EntryKind::Directory, None, time),
+                    (false, false, false)
+                );
+            }
+            let live = filter(
+                Some("path == keep"),
+                Some(&format!("{rule} or type == dir")),
+            );
+            assert_eq!(live.selection_key(), &key_for_version(&live, 7));
+        }
+    }
+
+    #[test]
     fn directory_field_domains_preserve_compatible_progress() {
         let mut impossible = vec![
             "name == ''",
             "name == '[/-/]'",
+            "name > x",
+            "name >= x",
+            "extension < zip",
+            "extension <= zip",
             "name == '.data-mover-stage'",
             "name == '.data-mover-*'",
             "name == '[.]data-mover-*'",
