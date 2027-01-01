@@ -195,50 +195,62 @@ impl FilterASTNode {
         day: i64,
     ) -> bool {
         #[cfg(test)]
-        {
-            dates.visited_nodes += 1;
-        }
-        match self {
-            Self::And(a, b, _) => {
-                a.excludes_subtree_at(dates, end, day) && b.excludes_subtree_at(dates, end, day)
-            }
-            Self::Or(a, b, _) => {
-                a.excludes_subtree_at(dates, end, day) || b.excludes_subtree_at(dates, end, day)
-            }
-            Self::Condition(FilterCondition::DirDate { operator, epoch }) => {
-                matches_date(*operator, *epoch, day)
-            }
-            Self::Condition(FilterCondition::Path {
-                raw_value,
-                operator: CompareOp::Ne,
-                pattern_parts,
-                ..
-            }) if pattern_parts.len() != 1 => dates
-                .prefixes
-                .entry(raw_value)
-                .or_default()
-                .disjoint_through(&dates.parent[..end], pattern_parts),
-            Self::Condition(
-                condition @ FilterCondition::Path {
-                    raw_value,
-                    operator,
-                    ..
-                },
-            ) => {
-                let start = dates
-                    .starts
-                    .entry(raw_value)
-                    .or_insert_with(|| condition.first_subtree_match(dates.parent));
-                // A named single component that will match below the current
-                // boundary cannot establish a negative subtree proof here.
-                if *operator == CompareOp::Ne {
-                    start.is_none()
-                } else {
-                    start.is_some_and(|start| start <= end)
+        let mut branches = 0;
+        let result = self.fold(
+            (),
+            |(), _| {
+                #[cfg(test)]
+                {
+                    branches += 1;
                 }
-            }
-            Self::Condition(_) => false,
+            },
+            |condition, ()| {
+                #[cfg(test)]
+                {
+                    dates.visited_nodes += 1;
+                }
+                match condition {
+                    FilterCondition::DirDate { operator, epoch } => {
+                        matches_date(*operator, *epoch, day)
+                    }
+                    FilterCondition::Path {
+                        raw_value,
+                        operator: CompareOp::Ne,
+                        pattern_parts,
+                        ..
+                    } if pattern_parts.len() != 1 => dates
+                        .prefixes
+                        .entry(raw_value)
+                        .or_default()
+                        .disjoint_through(&dates.parent[..end], pattern_parts),
+                    FilterCondition::Path {
+                        raw_value,
+                        operator,
+                        ..
+                    } => {
+                        let start = dates
+                            .starts
+                            .entry(raw_value)
+                            .or_insert_with(|| condition.first_subtree_match(dates.parent));
+                        // A named single component that will match below the current
+                        // boundary cannot establish a negative subtree proof here.
+                        if *operator == CompareOp::Ne {
+                            start.is_none()
+                        } else {
+                            start.is_some_and(|start| start <= end)
+                        }
+                    }
+                    _ => false,
+                }
+            },
+            |(), and, left, _| *left != and,
+            |_, _, right| right,
+        );
+        #[cfg(test)]
+        {
+            dates.visited_nodes += branches;
         }
+        result
     }
 }
 

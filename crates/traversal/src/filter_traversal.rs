@@ -262,6 +262,63 @@ mod tests {
     }
 
     #[test]
+    fn long_disjunction_preserves_the_checkpoint_key_and_short_circuits() {
+        let names = "name == x or ".repeat(8000) + "name == end";
+        // Captured from the v2 implementation before the AST acquired hints.
+        let plain = filter(None, Some(&names));
+        assert_eq!(
+            plain.selection_key(),
+            &[
+                140, 119, 109, 176, 238, 201, 34, 240, 47, 231, 200, 179, 9, 28, 49, 70, 41, 121,
+                29, 191, 102, 237, 238, 210, 192, 30, 233, 233, 179, 42, 248, 249
+            ]
+        );
+        let rule = format!("path == '*' or ({names})");
+        let exclude = filter(None, Some(&rule));
+        for kind in [EntryKind::Directory, EntryKind::File] {
+            assert_eq!(
+                decide(&exclude, "a", kind, None, None),
+                (false, false, false)
+            );
+        }
+    }
+
+    #[test]
+    fn long_disjunction_checks_late_proofs_and_releases_shared_branches() {
+        let names = "name == x or ".repeat(16000);
+        let dates = "dir_date == 20240301 or ".repeat(10000);
+        for (rule, descend) in [
+            (format!("type == dir or ({names}name == end)"), true),
+            (format!("type == dir or ({names}path == '*')"), false),
+            (
+                format!("path == '*' or ({dates}dir_date == 20240301)"),
+                false,
+            ),
+            (
+                format!("type == dir or ({dates}dir_date == 20240101)"),
+                false,
+            ),
+            (
+                format!("type == dir or ({dates}dir_date == 20240301)"),
+                true,
+            ),
+        ] {
+            let f = filter(None, Some(&rule));
+            let check = |f: DslTraversalFilter| {
+                assert_eq!(
+                    decide(&f, "20240101/20240501", EntryKind::Directory, None, None),
+                    (false, descend, descend)
+                );
+            };
+            let shared = DslTraversalFilter::new(None, f.exclude_expressions.clone());
+            std::thread::scope(|s| {
+                s.spawn(|| check(shared));
+                check(f);
+            });
+        }
+    }
+
+    #[test]
     fn no_expressions_admit_everything_without_evaluation() {
         let filter = filter(None, None);
         assert!(filter.is_empty());

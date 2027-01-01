@@ -181,42 +181,41 @@ impl FilterASTNode {
     // A positive single-component path can be partial only on an unnamed
     // root. There, only a negated matching path can reject the whole tree.
     fn can_prune_root(&self) -> bool {
-        match self {
-            Self::And(a, b, _) => a.can_prune_root() || b.can_prune_root(),
-            Self::Or(a, b, _) => a.can_prune_root() && b.can_prune_root(),
-            Self::Condition(FilterCondition::Path {
-                operator: CompareOp::Ne,
-                pattern,
-                ..
-            }) => pattern.matches_with("", super::GLOB_MATCH_OPTIONS),
-            Self::Condition(_) => false,
-        }
+        self.fold(
+            (),
+            |(), _| (),
+            |condition, ()| {
+                matches!(condition, FilterCondition::Path {
+                operator: CompareOp::Ne, pattern, ..
+            } if pattern.matches_with("", super::GLOB_MATCH_OPTIONS))
+            },
+            |(), and, left, _| *left == and,
+            |_, _, right| right,
+        )
     }
 
     fn directory_effects(&self, check_root: bool, dated: bool) -> DirectoryEffects {
-        match self {
-            Self::And(a, b, _) | Self::Or(a, b, _) => {
-                a.directory_effects(check_root, dated).combine(
-                    b.directory_effects(check_root, dated),
-                    matches!(self, Self::And(..)),
-                )
-            }
-            Self::Condition(condition) => condition.directory_effects(check_root, dated),
-        }
+        self.fold(
+            (),
+            |(), _| (),
+            |condition, ()| condition.directory_effects(check_root, dated),
+            |(), _, _, _| false,
+            |and, a, b| a.combine(b, and),
+        )
     }
 
     fn reads_root(&self, negative_only: bool) -> bool {
-        match self {
-            Self::And(a, b, _) | Self::Or(a, b, _) => {
-                a.reads_root(negative_only) || b.reads_root(negative_only)
-            }
-            Self::Condition(FilterCondition::Path {
-                pattern_parts,
-                operator,
-                ..
-            }) => pattern_parts.is_empty() && (!negative_only || *operator == CompareOp::Ne),
-            Self::Condition(_) => false,
-        }
+        self.fold(
+            (),
+            |(), _| (),
+            |condition, ()| {
+                matches!(condition, FilterCondition::Path {
+                pattern_parts, operator, ..
+            } if pattern_parts.is_empty() && (!negative_only || *operator == CompareOp::Ne))
+            },
+            |(), _, left, _| *left,
+            |_, _, right| right,
+        )
     }
 }
 
@@ -326,67 +325,68 @@ impl FilterExpression {
     /// shape, even for branches that happened to short-circuit on the last scan.
     pub(crate) fn selection_version(include: Option<&Self>, exclude: Option<&Self>) -> u8 {
         fn visit(node: &FilterASTNode, mode: FilterMode, path_version: u8) -> u8 {
-            match node {
-                // Either operand can now provide the OR's subtree decision.
-                FilterASTNode::Or(left, right, _) => {
-                    let version = path_version.max(5);
-                    visit(left, mode, version).max(visit(right, mode, version))
-                }
-                FilterASTNode::And(left, right, _) => {
-                    let version = if mode == FilterMode::Exclude {
-                        path_version.max(4)
-                    } else if path_version >= 5 {
-                        path_version.max(6) // AND below an include OR retains path evidence.
+            node.fold(
+                path_version,
+                |version, and| {
+                    if !and {
+                        version.max(5)
+                    } else if mode == FilterMode::Exclude {
+                        version.max(4)
+                    } else if version >= 5 {
+                        version.max(6)
                     } else {
-                        path_version
-                    };
-                    visit(left, mode, version).max(visit(right, mode, version))
-                }
-                FilterASTNode::Condition(FilterCondition::DirDate { .. }) => {
-                    if mode == FilterMode::Exclude { 6 } else { 5 }
-                }
-                // Even a literal a/b used to inherit through a//b. A saved
-                // cursor cannot tell us whether an opaque key has been crossed.
-                FilterASTNode::Condition(FilterCondition::Path { pattern_parts, .. })
-                    if pattern_parts.split_last().is_some_and(|(_, prefix)| {
-                        prefix.iter().any(|part| part.0.as_str() != "**")
-                    }) =>
-                {
-                    if cfg!(windows) {
-                        13
-                    } else {
-                        8
+                        version
                     }
-                }
-                FilterASTNode::Condition(FilterCondition::Path { pattern_parts, .. })
-                    if pattern_parts
-                        .iter()
-                        .any(|part| part.0.as_str().contains('/')) =>
-                {
-                    path_version.max(6)
-                }
-                // A name after only globstars is independent of intervening
-                // separators. Preserve its existing negative-exclusion version.
-                FilterASTNode::Condition(FilterCondition::Path {
-                    operator: CompareOp::Ne,
-                    pattern_after_wildcard,
-                    ..
-                }) if mode == FilterMode::Exclude && !pattern_after_wildcard.is_empty() => {
-                    path_version.max(4)
-                }
-                FilterASTNode::Condition(FilterCondition::Path { .. }) => path_version,
-                // Truncation also assigned negative seconds just before 1970 to day zero.
-                FilterASTNode::Condition(FilterCondition::Modified {
-                    operator: CompareOp::Eq | CompareOp::Ne,
-                    value: ModifiedValue::AbsoluteEpoch(epoch),
-                }) if *epoch < 86_400 => 7,
-                FilterASTNode::Condition(FilterCondition::Modified { .. })
-                    if mode == FilterMode::Exclude =>
-                {
-                    3
-                }
-                FilterASTNode::Condition(_) => 2,
-            }
+                },
+                |condition, path_version| match condition {
+                    FilterCondition::DirDate { .. } => {
+                        if mode == FilterMode::Exclude {
+                            6
+                        } else {
+                            5
+                        }
+                    }
+                    // Even a literal a/b used to inherit through a//b. A saved
+                    // cursor cannot tell us whether an opaque key has been crossed.
+                    FilterCondition::Path { pattern_parts, .. }
+                        if pattern_parts.split_last().is_some_and(|(_, prefix)| {
+                            prefix.iter().any(|part| part.0.as_str() != "**")
+                        }) =>
+                    {
+                        if cfg!(windows) {
+                            13
+                        } else {
+                            8
+                        }
+                    }
+                    FilterCondition::Path { pattern_parts, .. }
+                        if pattern_parts
+                            .iter()
+                            .any(|part| part.0.as_str().contains('/')) =>
+                    {
+                        path_version.max(6)
+                    }
+                    // A name after only globstars is independent of intervening
+                    // separators. Preserve its existing negative-exclusion version.
+                    FilterCondition::Path {
+                        operator: CompareOp::Ne,
+                        pattern_after_wildcard,
+                        ..
+                    } if mode == FilterMode::Exclude && !pattern_after_wildcard.is_empty() => {
+                        path_version.max(4)
+                    }
+                    FilterCondition::Path { .. } => path_version,
+                    // Truncation also assigned negative seconds just before 1970 to day zero.
+                    FilterCondition::Modified {
+                        operator: CompareOp::Eq | CompareOp::Ne,
+                        value: ModifiedValue::AbsoluteEpoch(epoch),
+                    } if *epoch < 86_400 => 7,
+                    FilterCondition::Modified { .. } if mode == FilterMode::Exclude => 3,
+                    _ => 2,
+                },
+                |_, _, _, _| false,
+                |_, a, b| a.max(b),
+            )
         }
         let effects = exclude.map(|x| {
             x.root.directory_effects(
@@ -423,16 +423,21 @@ impl FilterExpression {
 /// Only positive path matches are inherited by every descendant of a matched directory.
 /// A negative path match can become false below it when `**` precedes another component.
 pub(super) fn allows_unfiltered_descendants(node: &FilterASTNode) -> bool {
-    match node {
-        FilterASTNode::Condition(FilterCondition::Path {
-            operator: CompareOp::Eq,
-            ..
-        }) => true,
-        FilterASTNode::And(left, right, _) | FilterASTNode::Or(left, right, _) => {
-            allows_unfiltered_descendants(left) && allows_unfiltered_descendants(right)
-        }
-        FilterASTNode::Condition(_) => false,
-    }
+    node.fold(
+        (),
+        |(), _| (),
+        |condition, ()| {
+            matches!(
+                condition,
+                FilterCondition::Path {
+                    operator: CompareOp::Eq,
+                    ..
+                }
+            )
+        },
+        |(), _, left, _| !*left,
+        |_, _, right| right,
+    )
 }
 
 #[cfg(test)]

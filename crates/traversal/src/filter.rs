@@ -19,6 +19,8 @@ mod equivalence;
 mod pruning;
 mod relative_time;
 mod selection;
+mod tree;
+use tree::Child;
 
 /// glob 匹配选项：`require_literal_separator = true` 确保 `*` 不匹配路径分隔符 `/`，
 /// 只有 `**` 才能跨越目录边界。
@@ -942,24 +944,47 @@ fn parse_dir_date_value(value: &str) -> Result<i64> {
 #[derive(Clone)]
 enum FilterASTNode {
     Condition(FilterCondition),
-    And(Arc<Self>, Arc<Self>, DateRequirement),
-    Or(Arc<Self>, Arc<Self>, DateRequirement),
+    And(Child, Child, DateRequirement),
+    Or(Child, Child, DateRequirement),
 }
 
 // Checkpoints use the ordered tree spelling. Compiled facts are never part of it.
 impl fmt::Debug for FilterASTNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Condition(c) => f.debug_tuple("Condition").field(c).finish(),
-            Self::And(a, b, _) => f.debug_tuple("And").field(a).field(b).finish(),
-            Self::Or(a, b, _) => f.debug_tuple("Or").field(a).field(b).finish(),
+        // A flat rule is a left-deep tree. Formatting it recursively can
+        // exhaust a worker's stack before the first candidate is visited.
+        enum Part<'a> {
+            Node(&'a FilterASTNode),
+            Text(&'static str),
         }
+        let mut pending = vec![Part::Node(self)];
+        while let Some(part) = pending.pop() {
+            match part {
+                Part::Text(text) => f.write_str(text)?,
+                Part::Node(Self::Condition(c)) => f.debug_tuple("Condition").field(c).finish()?,
+                Part::Node(node @ (Self::And(a, b, _) | Self::Or(a, b, _))) => {
+                    f.write_str(if matches!(node, Self::And(..)) {
+                        "And("
+                    } else {
+                        "Or("
+                    })?;
+                    pending.extend([
+                        Part::Text(")"),
+                        Part::Node(b),
+                        Part::Text(", "),
+                        Part::Node(a),
+                    ]);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
 impl FilterASTNode {
     fn join(left: Arc<Self>, right: Arc<Self>, conjunction: bool) -> Self {
         let dates = left.date_requirement().max(right.date_requirement());
+        let (left, right) = (Child::new(left), Child::new(right));
         if conjunction {
             Self::And(left, right, dates)
         } else {
@@ -1207,95 +1232,52 @@ impl FilterExpression {
             input.extension
         );
 
-        let result = Self::evaluate_recursive(&self.root, ctx, mode);
+        let is_dir = input.file_type == Some("dir");
+        let result = self.root.fold(
+            mode,
+            |mode, and| {
+                if !and && mode == FilterMode::Include {
+                    FilterMode::IncludeInOr
+                } else {
+                    mode
+                }
+            },
+            |condition, mode| {
+                // A missing timestamp cannot contribute to an exclusion AND.
+                if mode == FilterMode::Exclude
+                    && ctx.input.modified_epoch.is_none()
+                    && matches!(condition, FilterCondition::Modified { .. })
+                {
+                    MatchResult::MisMatch(MisMatchAddon::Other)
+                } else {
+                    Self::evaluate_condition(condition, ctx, mode)
+                }
+            },
+            |mode, and, left, right| match (and, left) {
+                // An AND inside an include OR must keep subtree evidence.
+                (true, MatchResult::MisMatch(reason)) => {
+                    mode == FilterMode::Exclude
+                        || !is_dir
+                        || *reason == MisMatchAddon::FullPathNotMatch
+                        || (mode == FilterMode::Include && !right.has_directory_date())
+                }
+                // Merely hiding this directory cannot settle an exclusion OR.
+                (false, MatchResult::Match(kind)) => {
+                    mode != FilterMode::Exclude
+                        || !is_dir
+                        || *kind == MatchAddon::Path
+                        || !right.has_subtree_filter
+                }
+                _ => false,
+            },
+            |and, left, right| if and { left & right } else { left | right },
+        );
 
         trace!(
             "[FilterExpression::evaluate] evaluated filter expression result: {:?}",
             result
         );
         result
-    }
-
-    /// 递归评估过滤表达式树（含短路求值）
-    fn evaluate_recursive(
-        ast_node: &FilterASTNode,
-        ctx: &mut Evaluation<'_>,
-        mode: FilterMode,
-    ) -> MatchResult {
-        match ast_node {
-            // 只在黑名单叶子处判为不命中，防止 AND 吸收缺值，同时保留独立的 OR 分支。
-            FilterASTNode::Condition(FilterCondition::Modified { .. })
-                if mode == FilterMode::Exclude && ctx.input.modified_epoch.is_none() =>
-            {
-                MatchResult::MisMatch(MisMatchAddon::Other)
-            }
-            FilterASTNode::Condition(condition) => Self::evaluate_condition(condition, ctx, mode),
-            FilterASTNode::And(left, right, _) => {
-                let left_result = Self::evaluate_recursive(left, ctx, mode);
-
-                // 白名单仅拒绝本层目录时，右支仍可能阻止整棵子树下钻。
-                if let MatchResult::MisMatch(reason) = &left_result
-                    && (mode == FilterMode::Exclude
-                        || ctx.input.file_type != Some("dir")
-                        || *reason == MisMatchAddon::FullPathNotMatch
-                        || (mode == FilterMode::Include && !right.has_directory_date()))
-                {
-                    trace!(
-                        "\n[FilterExpression::evaluate_recursive] and short-circuit: left={:?} => {:?}",
-                        left, left_result
-                    );
-                    return left_result;
-                }
-
-                let right_result = Self::evaluate_recursive(right, ctx, mode);
-
-                trace!(
-                    "\n[FilterExpression::evaluate_recursive] and(left: {:?} => {:?}, right: {:?} => {:?}) => {:?}",
-                    left,
-                    left_result.clone(),
-                    right,
-                    right_result.clone(),
-                    left_result.clone() & right_result.clone()
-                );
-
-                left_result & right_result
-            }
-            FilterASTNode::Or(left, right, _) => {
-                // OR 需要每个分支的整树结论。分支中的 AND 不能因仅本层不匹配而短路。
-                let mode = if mode == FilterMode::Include {
-                    FilterMode::IncludeInOr
-                } else {
-                    mode
-                };
-                let left_result = Self::evaluate_recursive(left, ctx, mode);
-
-                // 仅隐藏目录时还要检查右支能否排除整树，文件和白名单仍可短路。
-                if let MatchResult::Match(kind) = &left_result
-                    && (mode != FilterMode::Exclude
-                        || ctx.input.file_type != Some("dir")
-                        || *kind == MatchAddon::Path)
-                {
-                    trace!(
-                        "\n[FilterExpression::evaluate_recursive] or short-circuit: left={:?} => {:?}",
-                        left, left_result
-                    );
-                    return left_result;
-                }
-
-                let right_result = Self::evaluate_recursive(right, ctx, mode);
-
-                trace!(
-                    "\n[FilterExpression::evaluate_recursive] or(left: {:?} => {:?}, right: {:?} => {:?}) => {:?}",
-                    left,
-                    left_result.clone(),
-                    right,
-                    right_result.clone(),
-                    left_result.clone() | right_result.clone()
-                );
-
-                left_result | right_result
-            }
-        }
     }
 
     /// 评估单个过滤条件对文件的匹配情况
@@ -1390,21 +1372,19 @@ impl FilterExpression {
     /// 三元组既不是上界也不是下界。调用方必须在拿到这些字段之前**完全不使用**评估结果。
     #[must_use]
     pub fn referenced_fields(&self) -> ReferencedFields {
-        let mut fields = ReferencedFields::default();
-        Self::collect_referenced_fields(&self.root, &mut fields);
-        fields
-    }
-
-    fn collect_referenced_fields(node: &FilterASTNode, fields: &mut ReferencedFields) {
-        match node {
-            FilterASTNode::Condition(FilterCondition::Modified { .. }) => fields.modified = true,
-            FilterASTNode::Condition(FilterCondition::Size { .. }) => fields.size = true,
-            FilterASTNode::Condition(_) => {}
-            FilterASTNode::And(left, right, _) | FilterASTNode::Or(left, right, _) => {
-                Self::collect_referenced_fields(left, fields);
-                Self::collect_referenced_fields(right, fields);
-            }
-        }
+        self.root.fold(
+            (),
+            |(), _| (),
+            |condition, ()| ReferencedFields {
+                modified: matches!(condition, FilterCondition::Modified { .. }),
+                size: matches!(condition, FilterCondition::Size { .. }),
+            },
+            |(), _, fields, _| fields.modified && fields.size,
+            |_, a, b| ReferencedFields {
+                modified: a.modified || b.modified,
+                size: a.size || b.size,
+            },
+        )
     }
 
     /// 计算逻辑表达式树中的节点数量
