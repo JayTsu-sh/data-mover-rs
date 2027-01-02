@@ -761,6 +761,14 @@ socket.getaddrinfo = resolve
                     rejected = json.loads((retry / f"{run}-evidence.json").read_text())
                     self.assertEqual(rejected["outcome"], "failed")
 
+    def run_ha_signal_case(self, command, env):
+        # A background test runner may inherit SIG_IGN for INT. Bash cannot
+        # trap signals ignored on entry. Restore the injected signals only
+        # in the isolated controller session, leaving the runner unchanged.
+        defaults = [f"--default-signal={sig}" for sig in ("TERM", "HUP", "INT")]
+        return subprocess.run(["env", *defaults, *command], env=env, cwd=ROOT, start_new_session=True,
+                              capture_output=True, text=True, timeout=12)
+
     def test_shared_cancellation_leaves_cleanup_to_fresh_tunnel(self):
         # The pinned tunnel signals the controller's process group, then kills
         # it after 230 s. A new 300 s cleanup cannot start in that interval.
@@ -790,8 +798,7 @@ socket.getaddrinfo = resolve
             with self.subTest(sig=sig):
                 report.write_text("")
                 order.write_text("")
-                result = subprocess.run([HA, run], cwd=ROOT, env=dict(env, INTERRUPT=sig),
-                                        start_new_session=True, capture_output=True, text=True, timeout=8)
+                result = self.run_ha_signal_case([HA, run], dict(env, INTERRUPT=sig))
                 self.assertEqual(result.returncode, 143, result)
                 self.assertEqual(order.read_text(), "")
                 original = report.read_text()
@@ -901,9 +908,9 @@ socket.getaddrinfo = resolve
             with self.subTest(stage=stage):
                 for name in ("nn1", "nn2", "cancelled", "output", "deleted"):
                     (self.home / name).unlink(missing_ok=True)
-                result = subprocess.run(["bash", "-c", script, "_", HA, self.run_id],
-                                        env=dict(env, FAIL_QUERY="0", STAGE=stage, RUNNER_TEMP=str(self.home)),
-                                        cwd=ROOT, start_new_session=True, capture_output=True, text=True, timeout=12)
+                result = self.run_ha_signal_case(
+                    ["bash", "-c", script, "_", HA, self.run_id],
+                    dict(env, FAIL_QUERY="0", STAGE=stage, RUNNER_TEMP=str(self.home)))
                 cancelled = stage != "failed_setup"
                 self.assertEqual((self.home / "cancelled").exists(), cancelled, result)
                 self.assertEqual(result.returncode, 143 if cancelled else 1, result)
@@ -946,10 +953,9 @@ socket.getaddrinfo = resolve
                 for node in ("nn1", "nn2", "started"):
                     (self.home / node).unlink(missing_ok=True)
                 output.write_text("")
-                process = subprocess.run(
+                process = self.run_ha_signal_case(
                     ["bash", "-c", script, "_", HA, self.run_id],
-                    env=dict(env, FAIL_QUERY="0", INTERRUPT=sig, PAUSE=pause, RUNNER_TEMP=str(self.home)),
-                    cwd=ROOT, start_new_session=True, capture_output=True, text=True, timeout=12)
+                    dict(env, FAIL_QUERY="0", INTERRUPT=sig, PAUSE=pause, RUNNER_TEMP=str(self.home)))
                 self.assertTrue((self.home / "started").exists(), process)
                 self.assertIn("switch nn1 to nn2 verified", process.stdout)
                 self.assertEqual(process.returncode, 143, process)
