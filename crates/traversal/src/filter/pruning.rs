@@ -428,7 +428,6 @@ enum Context {
     Include,
     IncludeOr,
     Exclude,
-    ExcludeAnd,
 }
 
 impl Binding {
@@ -455,7 +454,6 @@ impl Binding {
     fn condition(condition: &FilterCondition, context: Context) -> Self {
         match condition {
             FilterCondition::DirDate { .. } => Self::Current,
-            FilterCondition::Modified { .. } if context == Context::ExcludeAnd => Self::Current,
             FilterCondition::Modified {
                 operator: CompareOp::Eq | CompareOp::Ne,
                 value: ModifiedValue::AbsoluteEpoch(epoch),
@@ -576,9 +574,7 @@ impl DirectoryPlan {
     fn with_exclude(self, expr: &FilterExpression) -> Binding {
         let exclude = expr.root.fold(
             Context::Exclude,
-            // A missing timestamp changes exclusion only under AND. An
-            // independent OR can still supply a directory pruning proof.
-            |context, and| if and { Context::ExcludeAnd } else { context },
+            |context, _| context,
             Exclusion::leaf,
             |_, _, _, _| false,
             Exclusion::join,
@@ -597,12 +593,24 @@ impl DirectoryPlan {
     }
 }
 
+// All modified comparisons share the same observation. When it is absent
+// a pure time range cannot exclude an entry under either set of rules.
+// A mixed AND used to let another field stand in for the missing value.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ExclusionFields {
+    #[default]
+    Other,
+    Modified,
+    Mixed,
+}
+
 // Potential directory results for portable rules. A local match and a
 // partial path both hide a directory, but only a match short-circuits OR.
 // File-sensitive glob and date bindings always survive the directory fold.
 #[derive(Clone, Copy, Default)]
 struct Exclusion {
     binding: Binding,
+    fields: ExclusionFields,
     always_prunes: bool,
     subtree: Directories,
     local: Directories,
@@ -622,6 +630,11 @@ impl Exclusion {
         else {
             return Self {
                 binding,
+                fields: if matches!(condition, FilterCondition::Modified { .. }) {
+                    ExclusionFields::Modified
+                } else {
+                    ExclusionFields::Other
+                },
                 local: condition.matching_directories(),
                 ..Self::default()
             };
@@ -657,17 +670,31 @@ impl Exclusion {
 
     fn join(and: bool, left: Self, right: Self) -> Self {
         let binding = left.binding.max(right.binding);
+        let fields = if left.fields == right.fields {
+            left.fields
+        } else {
+            ExclusionFields::Mixed
+        };
         if !and {
             // Even an unreachable branch retains its expression binding.
             if left.always_prunes {
-                return Self { binding, ..left };
+                return Self {
+                    binding,
+                    fields,
+                    ..left
+                };
             }
             // An earlier local hit used to skip a later subtree proof.
             if right.always_prunes && !left.local.any() && !left.changed.any() {
-                return Self { binding, ..right };
+                return Self {
+                    binding,
+                    fields,
+                    ..right
+                };
             }
             return Self {
                 binding,
+                fields,
                 always_prunes: false,
                 subtree: left.subtree.union(right.subtree),
                 local: left.local.union(right.local),
@@ -690,7 +717,12 @@ impl Exclusion {
             .intersect(right.matched().union(right.partial))
             .union(right.partial.intersect(left.matched()));
         Self {
-            binding,
+            binding: if fields == ExclusionFields::Mixed {
+                binding.max(Binding::Current)
+            } else {
+                binding
+            },
+            fields,
             always_prunes: left.always_prunes && right.always_prunes,
             subtree: left.subtree.intersect(right.subtree),
             local: left.local.intersect(right.local).union(mixed),

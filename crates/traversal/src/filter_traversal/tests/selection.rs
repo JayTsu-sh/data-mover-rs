@@ -675,3 +675,43 @@ fn mainline_excluded_paths_cannot_be_pruned_twice() {
         assert_binding(&filter(Some(include), Some(exclude)), expected);
     }
 }
+
+#[test]
+fn mainline_time_range_shares_one_missing_observation() {
+    for (rule, original, emit_file) in [
+        (
+            "modified >= '2024-01-01' and modified < '2024-07-01'",
+            "17094739aa1e579de81c563fa82f489cdae85f4db1f2e66a695d36626dfd5ff8",
+            true,
+        ),
+        (
+            "modified > 7d and modified < 30d",
+            "7efc9f0b97f5cc76ef9e531fc16978d02b0ca857171836a93f17d605dceaf0c3",
+            true,
+        ),
+        (
+            "(modified > 7d and modified < 30d) or type == file",
+            "630a62b46daea7bd86e476026098c712eeef7003348ab1b91ecdd475f6782a5d",
+            false,
+        ),
+    ] {
+        let f = filter(None, Some(rule));
+        assert_eq!(
+            blake3::Hash::from(*f.selection_key()).to_hex().as_str(),
+            original,
+            "{rule}"
+        );
+        assert_eq!(
+            decide(&f, "keep", EntryKind::Directory, None, None),
+            (true, true, true)
+        );
+        assert_eq!(decide(&f, "item", EntryKind::File, None, None).0, emit_file);
+    }
+    for rule in [
+        "modified == 19700101 and modified < 20240201",
+        "type == file and (modified > 7d and modified < 30d)",
+        "(modified > 7d or type == file) and modified < 30d",
+    ] {
+        assert_binding(&filter(None, Some(rule)), CURRENT);
+    }
+}
