@@ -493,7 +493,7 @@ struct DirectoryPlan {
 }
 
 impl DirectoryPlan {
-    fn include(expr: &FilterExpression) -> Self {
+    fn include(expr: &FilterExpression, excluded: Option<&FilterCondition>) -> Self {
         let mut plan = expr.root.fold(
             Context::Include,
             |context, and| {
@@ -512,12 +512,21 @@ impl DirectoryPlan {
                     ..
                 } = condition
                 {
+                    // On a full path miss the opposite comparison proves a
+                    // subtree hit. A leading exclusion already stopped there.
+                    let covered = matches!(excluded, Some(FilterCondition::Path {
+                        operator: other, pattern: first, ..
+                    }) if operator != other && pattern.as_str() == first.as_str());
                     return Self {
                         binding,
                         may_match: Directories::BOTH,
-                        prune: Directories {
-                            named: listed_path_effects(*operator, pattern, pattern_parts).1,
-                            root: path_rejects_root(*operator, pattern),
+                        prune: if covered {
+                            Directories::default()
+                        } else {
+                            Directories {
+                                named: listed_path_effects(*operator, pattern, pattern_parts).1,
+                                root: path_rejects_root(*operator, pattern),
+                            }
                         },
                     };
                 }
@@ -692,11 +701,26 @@ impl FilterExpression {
         }
     }
 
+    // Only the first OR operand is guaranteed to run and independently
+    // exclude a subtree. A conjunction may still reject that operand.
+    fn first_exclusion(&self) -> Option<&FilterCondition> {
+        let mut node = self.root.as_ref();
+        while let FilterASTNode::Or(left, _, _) = node {
+            node = left;
+        }
+        match node {
+            FilterASTNode::Condition(c) => Some(c),
+            _ => None,
+        }
+    }
+
     pub(crate) fn selection_binding(
         include: Option<&Self>,
         exclude: Option<&Self>,
     ) -> (u8, Option<bool>) {
-        let plan = include.map(DirectoryPlan::include).unwrap_or_default();
+        let plan = include
+            .map(|expr| DirectoryPlan::include(expr, exclude.and_then(Self::first_exclusion)))
+            .unwrap_or_default();
         let binding = exclude.map_or(plan.binding, |expr| plan.with_exclude(expr));
         match binding {
             Binding::Unchanged => (2, None),

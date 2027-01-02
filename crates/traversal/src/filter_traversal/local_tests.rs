@@ -628,6 +628,18 @@ async fn selection_keys_follow_directory_short_circuit_across_mainline_progress(
         let under_keep = &["drop", "drop/sub", "keep", "keep/pass"][..];
         for (include, exclude, original, expected) in [
             (
+                Some("path != keep"),
+                "path == keep or type == dir",
+                "c98dde80ca3dd09e310f49c872c0229738a44065a0f2f40aa7be2568cf262860",
+                Some(&["drop/sub/pass"][..]),
+            ),
+            (
+                Some("path == keep"),
+                "path != keep or type == dir",
+                "8a93ced0aab315accb9a02a05312d9d93837de7c97b514feb0a048d239fb3bc9",
+                Some(kept),
+            ),
+            (
                 Some("type == file and path == keep"),
                 "type == dir",
                 super::recorded::INCLUDE_FILE_THEN_KEEP,

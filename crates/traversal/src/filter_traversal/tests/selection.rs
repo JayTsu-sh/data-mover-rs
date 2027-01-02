@@ -640,3 +640,38 @@ fn mainline_universal_left_path_settles_the_whole_exclusion() {
         TAGGED,
     );
 }
+
+#[test]
+fn mainline_excluded_paths_cannot_be_pruned_twice() {
+    for (include, exclude, expected) in [
+        ("path != keep", "path == keep or type == dir", MAINLINE),
+        ("path == keep", "path != keep or type == dir", MAINLINE),
+        (
+            "path != keep",
+            "path == keep or name == drop or type == dir",
+            MAINLINE,
+        ),
+        (
+            "path == keep and type == file",
+            "path != keep or type == dir",
+            MAINLINE,
+        ),
+        ("path != keep", "type == dir or path == keep", CURRENT),
+        ("path == keep", "type == dir or path != keep", CURRENT),
+        ("path != keep", "path == drop or type == dir", CURRENT),
+        ("path == keep", "path != drop or type == dir", CURRENT),
+        (
+            "path != keep and path == keep",
+            "path == keep or type == dir",
+            CURRENT,
+        ),
+        (
+            "path != keep",
+            "path == keep and type == file or type == dir",
+            CURRENT,
+        ),
+        ("path != keep", "path == keep or name == '*.log'", TAGGED),
+    ] {
+        assert_binding(&filter(Some(include), Some(exclude)), expected);
+    }
+}
