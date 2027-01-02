@@ -37,7 +37,13 @@ Describe public API, wire protocol, configuration, checkpoint, and mixed-version
 - [ ] Lab integration tests, when applicable
 - [ ] Performance evidence, when applicable
 
-Commands and CI links:
+Link the relevant regression tests and summarize the evidence.
+
+- Which entry points share the contract? Include the merge base, the starting revision of this review round, and the revision reviewed after fixes.
+- What failed before the fix? Give independent expected paths, bytes or failure outcomes, including resume and side effects where applicable.
+- Which old checkpoints and callers are affected? Identify untested paths and distinguish simulated from live storage.
+
+Include commands and CI links. Follow the review guide in `docs/architecture-review.md`.
 
 ## Rollout and rollback
 
