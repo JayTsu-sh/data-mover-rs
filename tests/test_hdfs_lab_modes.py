@@ -964,6 +964,35 @@ socket.getaddrinfo = resolve
                                       observation="success", cleanup="failure"))
                 self.assertFalse(list(self.home.glob("hdfs-ha-observer.*")))
 
+    def test_cancel_after_cleanup_exit_preserves_actual_status(self):
+        output = self.home / "output"
+        env = self.shared_observation_env(output)
+        # The supervisor has seen the worker exit. Interrupt the controller's
+        # first wait while the supervisor is still reaping the process group.
+        with (self.home / "sitecustomize.py").open("a") as bootstrap:
+            bootstrap.write("""
+import signal, sys, time
+if sys.argv[0].endswith("/cleanup-timeout.py"):
+    send = os.killpg
+    def interrupt_wait(group, sig):
+        if sig == signal.SIGKILL:
+            send(os.getpgrp(), signal.SIGTERM)
+            time.sleep(0.1)
+        send(group, sig)
+    os.killpg = interrupt_wait
+""")
+        for status, expected in (("0", "success"), ("42", "failure")):
+            with self.subTest(status=status):
+                for name in ("nn1", "nn2", "output", "deleted"):
+                    (self.home / name).unlink(missing_ok=True)
+                process = self.run_ha_signal_case(
+                    [HA, self.run_id], dict(env, FAIL_QUERY="0", CLEANUP_STATUS=status, RUNNER_TEMP=str(self.home)))
+                self.assertEqual(process.returncode, 143, process)
+                self.assertTrue((self.home / "deleted").exists())
+                self.assertIn("observation=success", output.read_text())
+                self.assertIn(f"cleanup={expected}", output.read_text())
+                self.assertFalse(list(self.home.glob("hdfs-ha-observer.*")))
+
     def test_standalone_storage_checks_target_before_writes_and_again_on_exit(self):
         self.script("cargo", """
         echo "$4" >> "$HOME/tests"

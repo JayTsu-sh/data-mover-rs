@@ -77,9 +77,12 @@ run_shared_cleanup() {
   if [[ "$interrupted" == true ]]; then
     trap '' TERM INT HUP
     kill -TERM "$supervisor" 2>/dev/null || true
-    wait "$supervisor" || result=$?
+    # The final wait owns the cleanup result, including a successful exit
+    # that raced with the controller's cancellation.
+    wait "$supervisor"
+  else
+    return "$result"
   fi
-  return "$result"
 }
 
 cleanup() {
