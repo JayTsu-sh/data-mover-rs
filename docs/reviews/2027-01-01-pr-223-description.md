@@ -60,6 +60,7 @@
 
 - **版本变化**　黑名单 AND 下的 modified、任一 dir_date、纪元边界日期相等和不等比较、非纯正向路径白名单中 OR 下的路径、斜杠字符类及受影响的复合剪枝需重扫。单独排除 `modified > 7d` 或 `modified > 7d or type == file` 保留 v2。
 - **黑名单组合**　无白名单时，`path == keep or type == dir` 保留 v2。交换顺序后会在 keep 新增剪枝，必须重扫。若首项为 `path == '/'`，它也会覆盖无名根，后接 `or type == dir` 不改变剪枝。仅作用于文件的 `type == file and path == keep` 保留 v2，改用 `path == '*.log'` 则仍要隔离平台。
+- **两张列表同时使用路径**　白名单为 `path != keep`、黑名单为 `path == keep or type == dir` 时，首项已排除白名单能剪掉的子树，保留 v2。两边同时交换 `==` 与 `!=` 也保留。将黑名单的 `type == dir` 放到首位则需重扫。分析不证明任意两种 glob 等价。
 - **无名根**　黑名单为 `type == dir` 时，白名单 `name == '' and path == keep` 在具名目录上短路，根也不会被剪，保留 v2。把正向路径改为 `path != '/'` 会剪根，需重扫。
 - **独立 AND**　黑名单为 `type == dir` 时，白名单 `type == file and path == keep` 在目录上短路，保留 v2。交换为 `path == keep and type == file` 后会剪掉 drop，改为 v15。含 OR 的 `type == file and (path == keep or path == logs)` 也剪掉 drop，需重扫。
 - **跨平台**　两张列表中的 name、extension 和 path 只要有平台敏感 glob，就绑定分隔符规则，包括原本为 v2 的规则。旧键无法证明来源平台，升级时即使在原平台也需重扫。例如 S3 对象 `a\b.log` 能命中 Linux 上的 `name == '*.log'`，Windows 上的 glob 将反斜杠视为分隔符，无法命中。两端不得交换这类进度。普通名称及不含反斜杠的正向字符类如 `[a-z]` 本身不触发重扫。
