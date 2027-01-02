@@ -92,6 +92,7 @@ esac
         self.assertIn("env.LAB_HDFS_MODE == 'dedicated'", by_id["dedicated_ha_supported"]["if"])
         self.assertNotIn("dedicated_ha_supported", by_id["dxn_contract"]["if"])
         self.assertNotIn("dxn_supported", by_id["dedicated_ha"]["if"])
+        self.assertIn("steps.lab_supported.outcome == 'success'", by_id["lab_ready"]["if"])
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             lab = root / "tests/lab"
@@ -100,6 +101,7 @@ esac
             controller = lab / "run-hdfs-ha-e2e.sh"
             report = root / "tests/hdfs_ha_evidence.py"
             for path in (dxn, controller, report, lab / "with-hdfs-lab.sh", lab / "hdfs-dedicated-ha.sh",
+                         lab / "cleanup-timeout.py",
                          root / "tests/hdfs_upstream_contract.py", root / "Cargo.lock"):
                 shutil.copy(ROOT / path.relative_to(root), path)
 
@@ -111,6 +113,8 @@ esac
                 self.assertFalse((root / "executed").exists())
 
             check("lab_supported", True)
+            (lab / "cleanup-timeout.py").unlink()
+            check("lab_supported", False)
             check("dxn_supported", True)
             check("dedicated_ha_supported", True)
             # Older runners ignore extra arguments. Never probe them with a run ID.

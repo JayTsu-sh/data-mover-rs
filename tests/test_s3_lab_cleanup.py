@@ -23,7 +23,7 @@ class CleanupTests(unittest.TestCase):
         self.home = Path(directory.name)
         lab = self.home / "tests/lab"
         lab.mkdir(parents=True)
-        for name in ("common.sh", "run-dxn-s3-contract.sh", "run-s3-architecture-contract.sh"):
+        for name in ("common.sh", "cleanup-timeout.py", "run-dxn-s3-contract.sh", "run-s3-architecture-contract.sh"):
             shutil.copy(ROOT / "tests/lab" / name, lab)
         script = (ROOT / "tests/lab/cleanup-run.sh").read_text()
         (lab / "cleanup-run.sh").write_text(script.replace("/tmp/data-mover-lab/", "$HOME/runs/"))
@@ -190,6 +190,27 @@ if stage == os.getenv("INTERRUPT"):
                     ])
                     self.assertEqual(evidence.read_bytes(), original)
                 self.assertFalse(list((self.home / "objects").rglob("published.bin")))
+
+    def test_cleanup_preserves_nfs_receipt_on_timer_failure_and_retries_independently(self):
+        receipt = self.home / "runs" / RUN / "nfs40.mount"
+        receipt.parent.mkdir(parents=True)
+        receipt.write_text("nfs://10.128.135.141/labenv-nfs?version=4.0&noresvport=true&uid=0&gid=0\n")
+        cargo = self.home / "cargo"
+        cargo.write_text('#!/bin/bash\necho "$@" >> cargo_calls\n')
+        cargo.chmod(0o700)
+        timer = self.home / "tests/lab/cleanup-timeout.py"
+        timer.chmod(0o600)
+        result = self.run_lab("cleanup-run.sh", "--non-hdfs")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(receipt.exists())
+        self.assertFalse((self.home / "cargo_calls").exists())
+        self.assertEqual(len((self.home / "calls").read_text().splitlines()), 4)
+        timer.chmod(0o700)
+        for _ in range(2):
+            result = self.run_lab("cleanup-run.sh", "--non-hdfs")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(receipt.exists())
+        self.assertEqual((self.home / "cargo_calls").read_text().count("--delete-nfs40-run"), 1)
 
     def test_fresh_cleanup_loads_credentials_and_attempts_both_endpoints(self):
         for failed in ("", "source"):

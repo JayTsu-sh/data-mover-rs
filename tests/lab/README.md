@@ -20,10 +20,18 @@ fails. Cleanup still covers partial runs.
 After a 60-second lock wait, final HDFS cleanup and maintenance reconciliation
 have a 300-second execution limit. A further 240 seconds before forced termination
 allows the shared tunnel to finish its 230-second child watchdog and teardown.
-Nightly and Release then acquire the lock separately for non-HDFS cleanup even
-if HDFS timed out. A successful second phase cannot clear the earlier failure.
+The Linux runner uses `cleanup-timeout.py` to hold the lock while the cleanup
+command runs in its own process group. On timeout or cancellation the supervisor
+sends TERM to the group. When the leader exits or the grace period expires,
+it kills remaining group members before reaping the leader. The shared tunnel
+owns teardown of its separate child group. The same supervisor bounds the HA
+controller's own cleanup and the NFSv4.0 receipt retry with a five-second grace
+period. Nightly and Release acquire the lock separately for non-HDFS cleanup
+even if HDFS timed out. A successful second phase cannot clear the earlier failure.
 
 Release validation can select a candidate different from the workflow revision.
+The selected revision must provide both the HDFS launcher and the cleanup
+supervisor before HDFS checks and fixture preparation can run.
 Before the DXN contract, Release checks that the candidate explicitly handles
 `--cleanup-only` without invoking the runner. In dedicated mode, a separate
 check verifies the controller's recovery option and report fields, then calls

@@ -43,7 +43,7 @@ jobs:
       - name: Reconcile the HDFS fixture
         id: reconcile
         if: always() && (steps.observe.outcome == 'failure' || steps.observe.outcome == 'cancelled')
-        run: exec flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock timeout --kill-after=240s 300s .lab/terrasync-hdfs/tests/lab/with-hdfs-tunnel.sh tests/lab/cleanup-run.sh "$RUN_ID" --hdfs-only
+        run: exec flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock tests/lab/cleanup-timeout.py --grace 240 300 .lab/terrasync-hdfs/tests/lab/with-hdfs-tunnel.sh tests/lab/cleanup-run.sh "$RUN_ID" --hdfs-only
 
       - name: Report shared HA observation
         if: always() && steps.start.outcome == 'success'

@@ -9,8 +9,8 @@ case "$scope" in
   ''|--hdfs-only|--non-hdfs) ;;
   *) echo 'Unexpected cleanup option' >&2; exit 2 ;;
 esac
-# Keep the foreground shell alive until its child exits so timeout can
-# escalate against the whole group if Cargo ignores TERM and holds the lock.
+# Keep the shell alive while Cargo handles TERM so the supervisor can give
+# the foreground cleanup its grace period before killing remaining workers.
 if [[ "$scope" == --hdfs-only ]]; then
   trap 'exit 143' TERM
 fi
@@ -30,7 +30,7 @@ cleanup_status=0
 if [[ -f "$receipt" ]]; then
   mount_url="$(nfs40_mount_url)"
   if [[ "$(<"$receipt")" == "$mount_url" ]] &&
-     timeout --kill-after=5s 120s cargo run --quiet --locked --example nfs3_contract -- \
+     "$(dirname "$0")/cleanup-timeout.py" --grace 5 120 cargo run --quiet --locked --example nfs3_contract -- \
        --delete-nfs40-run "$mount_url" "$run_id"; then
     if unlink "$receipt"; then
       echo "NFSv4.0 contract run removed and absence verified"

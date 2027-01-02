@@ -65,7 +65,7 @@ cleanup() {
   # Leave the fixture intact while restoration is pending. The normal cleanup
   # entry point also checks for outstanding service recovery receipts.
   if (( cleanup_status == 0 )); then
-    timeout --kill-after=5s 300s "$(dirname "$0")/cleanup-run.sh" "$run_id" --hdfs-only || cleanup_status=$?
+    "$(dirname "$0")/cleanup-timeout.py" --grace 5 300 "$(dirname "$0")/cleanup-run.sh" "$run_id" --hdfs-only || cleanup_status=$?
   else
     outcome=skipped
   fi

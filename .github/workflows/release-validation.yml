@@ -34,8 +34,8 @@ jobs:
       - name: Verify selected revision supports HDFS lab selection
         id: lab_supported
         run: |
-          if [[ ! -x tests/lab/with-hdfs-lab.sh ]]; then
-            echo 'The selected revision predates HDFS lab selection' >&2
+          if [[ ! -x tests/lab/with-hdfs-lab.sh || ! -x tests/lab/cleanup-timeout.py ]]; then
+            echo 'The selected revision lacks HDFS lab selection or bounded cleanup' >&2
             exit 1
           fi
       - name: Check out the shared HDFS tunnel
@@ -111,7 +111,7 @@ jobs:
           PY
       - name: Check lab readiness
         id: lab_ready
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.lab_supported.outcome == 'success' && steps.toolchain.outcome == 'success' }}
         run: exec flock --no-fork --wait 10800 /tmp/terrasync-lab-tests.lock "$HDFS_LAB" tests/lab/health-check.sh
       - name: Prepare lab fixtures
         id: lab_prepare
@@ -279,6 +279,6 @@ jobs:
         if: always() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' && steps.lab_supported.outcome == 'success'
         run: |
           status=0
-          flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock timeout --kill-after=240s 300s "$HDFS_LAB" tests/lab/cleanup-run.sh "$RUN_ID" --hdfs-only || status=$?
+          flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock tests/lab/cleanup-timeout.py --grace 240 300 "$HDFS_LAB" tests/lab/cleanup-run.sh "$RUN_ID" --hdfs-only || status=$?
           flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock tests/lab/cleanup-run.sh "$RUN_ID" --non-hdfs || status=$?
           exit "$status"

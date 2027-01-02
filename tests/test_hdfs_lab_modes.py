@@ -147,6 +147,7 @@ socket.getaddrinfo = resolve
             exit "$OTHER_STATUS"
         """)
         (self.home / "tests/lab/with-hdfs-lab.sh").symlink_to(LAUNCH)
+        (self.home / "tests/lab/cleanup-timeout.py").symlink_to(ROOT / "tests/lab/cleanup-timeout.py")
         for workflow, job_name, run in (
             ("nightly", "storage-contracts", self.run_id),
             ("release-validation", "release", "release-123-1"),
@@ -170,14 +171,28 @@ socket.getaddrinfo = resolve
                     ])
 
     def test_workflow_hdfs_deadline_releases_lock_and_preserves_failure(self):
+        # Inject the monitor's real alarm only after the target is ready.
+        self.script("tests/lab/cleanup-timeout.py",
+                    f'export MONITOR_PID=$$; exec "{ROOT}/tests/lab/cleanup-timeout.py" "$@"')
         self.script(".lab/terrasync-hdfs/tests/lab/with-hdfs-tunnel.sh", """
-            if [[ $STALL == tunnel ]]; then exec sleep 1; fi
+            if [[ $STALL == tunnel ]]; then
+                kill -ALRM "$MONITOR_PID"
+                exec sleep 2
+            fi
             exec "$@"
         """)
+        self.script("worker", """
+            trap '' TERM
+            kill -ALRM "$MONITOR_PID"
+            sleep 2
+            echo late
+        """)
         self.script("cargo", """
-            echo cargo
             if [[ $STALL == stubborn ]]; then trap '' TERM; fi
-            sleep 1
+            echo cargo
+            if [[ $STALL == worker ]]; then worker; exit 0; fi
+            kill -ALRM "$MONITOR_PID"
+            sleep 2
             echo late
         """)
         self.script("tests/lab/cleanup-run.sh", f"""
@@ -193,19 +208,36 @@ socket.getaddrinfo = resolve
             job = yaml.safe_load((ROOT / f".github/workflows/{workflow}.yml").read_text())["jobs"][job_name]
             step = next(s for s in job["steps"] if s.get("name") == "Cleanup" or s.get("id") == "reconcile")
             command = step["run"].replace("/tmp/terrasync-lab-tests.lock", '"$HOME/lab.lock"')
-            command = command.replace("--kill-after=240s 300s", "--kill-after=0.1s 0.3s")
-            for stall in ("tunnel", "cargo", "stubborn"):
+            self.assertIn("--grace 240 300", command)
+            command = command.replace("--grace 240", "--grace 0.2")
+            for stall in ("tunnel", "cargo", "stubborn", "worker"):
                 with self.subTest(workflow=workflow, stall=stall):
                     env = dict(self.env, HDFS_LAB=job["env"].get("HDFS_LAB", ""), RUN_ID=run,
                                LAB_HDFS_MODE="shared", STALL=stall)
                     result = subprocess.run(["bash", "-eo", "pipefail", "-c", command], cwd=self.home,
-                                            env=env, capture_output=True, text=True, timeout=4)
-                    self.assertIn(result.returncode, (-9, 137) if stall == "stubborn" else (124,), result)
+                                            env=env, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 137 if stall == "stubborn" else 124, result)
                     expected = [] if stall == "tunnel" else ["cargo"]
                     if job_name != "observe":
                         expected.append("other")
                     self.assertEqual(result.stdout.splitlines(), expected)
                     subprocess.run(["flock", "-n", self.home / "lab.lock", "true"], check=True)
+
+    def test_cleanup_deadline_and_external_cancellation(self):
+        timer = ROOT / "tests/lab/cleanup-timeout.py"
+        for duration, command, expected in (
+            ("0.2", ["sleep", "5"], 124),
+            ("10", ["bash", "-c", 'kill -TERM "$PPID"; sleep 5'], 143),
+            ("10", ["bash", "-c", "exit 42"], 42),
+            ("10", ["bash", "-c", "kill -TERM $$"], 143),
+            ("10", ["missing-cleanup-executable"], 127),
+            ("0", ["touch", "started"], 2),
+        ):
+            with self.subTest(command=command):
+                result = subprocess.run([timer, "--grace", "1", duration, *command],
+                                        cwd=self.home, env=self.env, capture_output=True, text=True, timeout=4)
+                self.assertEqual(result.returncode, expected, result)
+                self.assertFalse((self.home / "started").exists())
 
     def test_release_preserves_admin_override(self):
         self.assertEqual(self.launch("printenv", "LAB_HDFS_HA_LOCATION", RUN_ID="release-42",
