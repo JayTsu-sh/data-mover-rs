@@ -471,6 +471,31 @@ class MultipartCleanupTests(unittest.TestCase):
                     self.sdk_cleanup("ListObjectVersions", [header + valid], calls)
                 self.assertNotIn("DeleteObject", calls)
 
+    def test_sdk_requires_decimal_key_count_before_delete_and_on_recheck(self):
+        end = "<IsTruncated>false</IsTruncated>"
+        item = f"<Contents><Key>{self.prefix}key</Key></Contents>"
+        for single in (True, False):
+            for count in ("0_1", "１", "1 ", "2"):
+                with self.subTest(single=single, count=count):
+                    calls = []
+                    with self.assertRaisesRegex(SystemExit, "list objects"):
+                        self.sdk_cleanup("ListObjectsV2", [end + f"<KeyCount>{count}</KeyCount>" + item],
+                                         calls, single=single)
+                    self.assertFalse({"DeleteObject", "DeleteObjects"} & set(calls))
+                    self.assertIn("ListMultipartUploads", calls)
+
+            for count in ("0_0", "０", "0 ", "1", "0"):
+                with self.subTest(single=single, verify=count):
+                    calls = []
+                    pages = [end + "<KeyCount>1</KeyCount>" + item, end + f"<KeyCount>{count}</KeyCount>"]
+                    if count == "0":
+                        self.sdk_cleanup("ListObjectsV2", pages, calls, single=single)
+                    else:
+                        with self.assertRaisesRegex(SystemExit, "verify objects"):
+                            self.sdk_cleanup("ListObjectsV2", pages, calls, single=single)
+                    self.assertEqual(calls.count("DeleteObject" if single else "DeleteObjects"), 1)
+                    self.assertIn("ListMultipartUploads", calls)
+
     def test_sdk_listing_capacity_must_support_the_requested_empty_check(self):
         end = "<IsTruncated>false</IsTruncated>"
         for api in ("ListObjectsV2", "ListObjectVersions"):

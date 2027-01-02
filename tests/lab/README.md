@@ -1110,8 +1110,11 @@ markers. The result must match what the SDK will use. Echoed cursors must match
 the request. Only truncated pages may carry a nonempty next cursor. They must
 supply a continuation token for ordinary objects or an in-prefix key marker
 for versions and uploads. Tokens and IDs remain opaque. These checks apply
-to empty verification pages too. If supplied, `MaxKeys` and `MaxUploads` must
-be positive and match the explicit request limit (one for empty checks).
+to empty verification pages too. When present, `KeyCount`, `MaxKeys` and
+`MaxUploads` must contain only ASCII decimal digits and agree with the SDK.
+`KeyCount` must equal the number of objects, including zero on an empty page.
+`MaxKeys` and `MaxUploads` must be positive and match the explicit request
+limit (one for empty checks).
 Each page must fit its reported limit. Versions and delete markers count
 together toward `MaxKeys`.
 Each listing keeps fixed-size cursor fingerprints for at most 1,024 pages.

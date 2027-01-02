@@ -96,11 +96,11 @@ def check_listing_xml(root, parsed, bucket):
     check_cursor_xml(root, parsed, encoding)
     if scalar(root, "IsTruncated", required=True) not in ("true", "false"):
         raise InvalidListing
-    scalar(root, "KeyCount")
-    for name in ("MaxKeys", "MaxUploads"):
+    # SDK integer conversion also accepts non-wire forms such as 0_0.
+    for name in ("KeyCount", "MaxKeys", "MaxUploads"):
         value = scalar(root, name)
         if value is not None and (not re.fullmatch("[0-9]+", value) or int(value) != parsed.get(name)):
-            raise InvalidListing("invalid listing capacity")
+            raise InvalidListing(f"invalid {name}")
     for tag, field, identifier in (
         ("Contents", "Contents", None), ("Version", "Versions", "VersionId"),
         ("DeleteMarker", "DeleteMarkers", "VersionId"), ("Upload", "Uploads", "UploadId"),
