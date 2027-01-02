@@ -365,6 +365,14 @@ fn glob_separator_sensitive_atoms_in_either_list_cannot_share_progress() {
 
 #[test]
 fn directory_field_domains_only_skip_provably_unreachable_conjuncts() {
+    let assert_pruned = |rule: &str| {
+        let f = filter(Some(rule), Some("type == dir"));
+        assert_binding(&f, CURRENT);
+        assert_eq!(
+            decide(&f, "drop", EntryKind::Directory, None, None),
+            (false, false, false)
+        );
+    };
     for miss in [
         "type == file",
         "type != dir",
@@ -385,21 +393,11 @@ fn directory_field_domains_only_skip_provably_unreachable_conjuncts() {
             );
         }
         let rule = format!("path == keep and {miss}");
-        let f = filter(Some(&rule), Some("type == dir"));
-        assert_binding(&f, CURRENT);
-        assert_eq!(
-            decide(&f, "drop", EntryKind::Directory, None, None),
-            (false, false, false)
-        );
+        assert_pruned(&rule);
     }
     for left in ["type == dir", "name == drop", "size >= 0", "modified != 7d"] {
         let rule = format!("{left} and path == keep");
-        let f = filter(Some(&rule), Some("type == dir"));
-        assert_binding(&f, CURRENT);
-        assert_eq!(
-            decide(&f, "drop", EntryKind::Directory, None, None),
-            (false, false, false)
-        );
+        assert_pruned(&rule);
     }
 }
 

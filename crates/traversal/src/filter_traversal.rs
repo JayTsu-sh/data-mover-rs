@@ -223,6 +223,16 @@ pub(crate) fn assert_session_paths(paths: &[String], emitted: u64) {
     assert!(paths.windows(2).all(|pair| pair[0] < pair[1]), "{paths:?}");
 }
 
+// A cross-session replay can redeliver the prefix. Each session must
+// already have passed assert_session_paths before comparing this union.
+#[cfg(test)]
+pub(crate) fn replayed_paths(mut prefix: Vec<String>, tail: Vec<String>) -> Vec<String> {
+    prefix.extend(tail);
+    prefix.sort();
+    prefix.dedup();
+    prefix
+}
+
 // Selection keys captured from d59faa76 for both key and resume tests.
 #[cfg(test)]
 mod recorded {

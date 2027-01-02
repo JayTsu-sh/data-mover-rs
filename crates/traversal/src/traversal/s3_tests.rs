@@ -472,15 +472,13 @@ async fn check_filter_and_resume(
             let resumed = totals(&outcome);
             assert_eq!((resumed.listing_failures, resumed.failed_children), (0, 0));
             // A checkpoint may replay entries. It may never skip an undelivered file.
-            let mut delivered = paths(&items[..index]);
+            let prefix = paths(&items[..index]);
             let mut tail = paths(&suffix);
             tail.sort();
             crate::filter_traversal::assert_session_paths(&tail, resumed.emitted);
-            delivered.extend(tail);
-            delivered.sort();
-            delivered.dedup();
             assert_eq!(
-                delivered, expected,
+                crate::filter_traversal::replayed_paths(prefix, tail),
+                expected,
                 "{order:?} at {index}: {include:?} {exclude:?}"
             );
         }

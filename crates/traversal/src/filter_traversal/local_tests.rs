@@ -343,14 +343,15 @@ async fn current_dsl_checkpoints_resume_without_losing_entries_or_bypassing_excl
         assert_completed(&full);
         assert_eq!(full.paths, ["k", "k/sub", "k/sub/top.txt"]);
         assert_ne!(full.saved, [] as [(Vec<String>, Checkpoint); 0]);
-        for (mut delivered, checkpoint) in full.saved {
+        for (delivered, checkpoint) in full.saved {
             let resumed = scan(root.path(), make().resume_from(checkpoint)).await?;
             assert_completed(&resumed);
             assert!(resumed.paths.iter().all(|path| !path.ends_with("/123.txt")));
-            delivered.extend(resumed.paths);
-            delivered.sort();
-            delivered.dedup();
-            assert_eq!(delivered, full.paths, "{order:?}");
+            assert_eq!(
+                super::replayed_paths(delivered, resumed.paths),
+                full.paths,
+                "{order:?}"
+            );
         }
     }
     Ok(())
@@ -530,13 +531,14 @@ async fn root_inheritance_is_independent_of_date_short_circuiting() -> io::Resul
                 assert_completed(&full);
                 assert_eq!(full.paths, expected, "{order:?} {exclude}");
                 assert_ne!(full.saved, [] as [(Vec<String>, Checkpoint); 0]);
-                for (mut prior, ck) in full.saved {
+                for (prior, ck) in full.saved {
                     let rest = scan(root.path(), make().resume_from(ck)).await?;
                     assert_completed(&rest);
-                    prior.extend(rest.paths);
-                    prior.sort();
-                    prior.dedup();
-                    assert_eq!(prior, expected, "{order:?} {exclude}");
+                    assert_eq!(
+                        super::replayed_paths(prior, rest.paths),
+                        expected,
+                        "{order:?} {exclude}"
+                    );
                 }
             }
         }
@@ -566,14 +568,11 @@ async fn check_progress(
     assert_completed(&old);
     assert_ne!(old.saved, [] as [(Vec<String>, Checkpoint); 0]);
     let after = Arc::new(after);
-    for (mut prefix, checkpoint) in old.saved {
+    for (prefix, checkpoint) in old.saved {
         let resumed = scan(root, request(after.clone()).resume_from(checkpoint)).await?;
         if let Some(paths) = expected {
             assert_completed(&resumed);
-            prefix.extend(resumed.paths);
-            prefix.sort();
-            prefix.dedup();
-            assert_eq!(prefix, paths);
+            assert_eq!(super::replayed_paths(prefix, resumed.paths), paths);
         } else {
             assert_eq!(resumed.paths, [] as [String; 0]);
             assert_eq!(

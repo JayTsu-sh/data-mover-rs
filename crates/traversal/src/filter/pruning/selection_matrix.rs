@@ -381,6 +381,20 @@ fn glob_separator_preserves_directory_emission_and_failed_parent_proofs() {
     }
 }
 
+fn exclude_directory(filter: &FilterExpression, path: &str) -> (bool, bool, bool) {
+    should_skip(
+        None,
+        Some(filter),
+        FilterInput {
+            file_path: Some(path),
+            file_type: Some("dir"),
+            file_name: path.rsplit('/').next(),
+            ..FilterInput::default()
+        },
+        Some(0),
+    )
+}
+
 fn segments(pat: &str) -> Vec<super::PathSegment> {
     use super::super::{PathSegment, split_glob_components};
     split_glob_components(pat)
@@ -429,17 +443,7 @@ fn glob_separator_rebuilds_the_same_exclusion_across_dates() {
                 super::Binding::Separator
             );
             for path in [r"20240301\/20240101", r"20240301\/20240101/20240501"] {
-                let d = should_skip(
-                    None,
-                    Some(&f),
-                    FilterInput {
-                        file_path: Some(path),
-                        file_type: Some("dir"),
-                        file_name: path.rsplit('/').next(),
-                        ..FilterInput::default()
-                    },
-                    Some(0),
-                );
+                let d = exclude_directory(&f, path);
                 assert_eq!(d, (true, false, false), "{rule} {path}");
             }
         }
@@ -482,19 +486,7 @@ fn glob_separator_empty_components_need_a_name_to_confirm_disjointness() {
             format!("dir_date == 20240101 and {term}"),
         ] {
             let f = parse_filter_expression(&rule).assert_value("negative");
-            let decide = |path: &str| {
-                should_skip(
-                    None,
-                    Some(&f),
-                    FilterInput {
-                        file_path: Some(path),
-                        file_type: Some("dir"),
-                        file_name: path.rsplit('/').next(),
-                        ..FilterInput::default()
-                    },
-                    Some(0),
-                )
-            };
+            let decide = |path: &str| exclude_directory(&f, path);
             for count in 2..=4 {
                 let parent = format!("20240101{}", "\\".repeat(count));
                 assert_eq!(decide(&parent), (true, true, true), "{rule} {parent}");
