@@ -12,9 +12,9 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    FailureScope, ScanTotals, StorageTraversalSource, TraversalCandidate, TraversalDecision,
-    TraversalFilter, TraversalItem, TraversalOrder, TraversalOutcome, TraversalRequest,
-    TraversalSource,
+    FailureScope, Resumable, ScanTotals, StorageTraversalSource, TraversalCandidate,
+    TraversalDecision, TraversalFilter, TraversalItem, TraversalOrder, TraversalOutcome,
+    TraversalRequest, TraversalSource,
 };
 use crate::model::{
     EntryKind, FailureClass, MetadataFamily, MetadataRequirements, ObservationMode,
@@ -418,4 +418,394 @@ async fn throttling_past_the_budget_fails_one_listing_not_the_traversal() -> Tes
     );
     assert_eq!(totals(&outcome).listing_failures, 1);
     Ok(())
+}
+
+async fn check_filter_and_resume(
+    protocol: &Arc<MemoryS3>,
+    include: Option<&str>,
+    exclude: Option<&str>,
+    expected: &[&str],
+    filtered: u64,
+    pruned: u64,
+) -> TestResult {
+    let filter = Arc::new(
+        crate::DslTraversalFilter::parse(include, exclude)?.with_time_anchor(1_800_000_010),
+    );
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        let make = || {
+            request()
+                .order(order)
+                .filter(filter.clone())
+                .observation_plan(
+                    ObservationPlan::default().with_timestamps(ObservationMode::InlineOnly),
+                )
+        };
+        let (items, outcome) = traverse(
+            protocol,
+            make().resumable(Resumable::On {
+                every: Duration::ZERO,
+            }),
+        )
+        .await?;
+        let counts = totals(&outcome);
+        let paths = |items: &[TraversalItem]| {
+            entries(items)
+                .into_iter()
+                .map(|e| e.path().to_string())
+                .collect::<Vec<_>>()
+        };
+        let mut full = paths(&items);
+        full.sort();
+        crate::filter_traversal::assert_session_paths(&full, counts.emitted);
+        assert_eq!(full, expected, "{order:?} {include:?} {exclude:?}");
+        assert_eq!((counts.filtered, counts.pruned_dirs), (filtered, pruned));
+        assert_eq!((counts.listing_failures, counts.failed_children), (0, 0));
+
+        let mut saved = 0;
+        for (index, item) in items.iter().enumerate() {
+            let TraversalItem::Checkpoint(checkpoint) = item else {
+                continue;
+            };
+            saved += 1;
+            let (suffix, outcome) =
+                traverse(protocol, make().resume_from((**checkpoint).clone())).await?;
+            let resumed = totals(&outcome);
+            assert_eq!((resumed.listing_failures, resumed.failed_children), (0, 0));
+            // A checkpoint may replay entries. It may never skip an undelivered file.
+            let prefix = paths(&items[..index]);
+            let mut tail = paths(&suffix);
+            tail.sort();
+            crate::filter_traversal::assert_session_paths(&tail, resumed.emitted);
+            assert_eq!(
+                crate::filter_traversal::replayed_paths(prefix, tail),
+                expected,
+                "{order:?} at {index}: {include:?} {exclude:?}"
+            );
+        }
+        assert!(saved > 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn filter_keeps_matching_descendants_when_s3_prefixes_have_no_mtime() -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    for key in ["keep/a", "keep/b/c", "drop/x", "top"] {
+        put(&protocol, key, b"1").await?;
+    }
+    protocol.listing().page_size = 1;
+    *protocol.last_modified.lock().await = Some(StorageTimestamp::new(
+        1_800_000_000_000_000_000,
+        TimePrecision::Milliseconds,
+    )?);
+    let missing = "modified > 7d and type == dir";
+    for swapped in [false, true] {
+        let either = |a: &str, b: &str| {
+            if swapped {
+                format!("({b}) or ({a})")
+            } else {
+                format!("({a}) or ({b})")
+            }
+        };
+        // Only the disjoint prefix drop can be pruned. keep/b/c must survive.
+        check_filter_and_resume(
+            &protocol,
+            None,
+            Some(&either(missing, "path != 'keep/**/c'")),
+            &["keep", "keep/b/c"],
+            4,
+            1,
+        )
+        .await?;
+        check_filter_and_resume(
+            &protocol,
+            None,
+            Some(&either(missing, "path == keep and type == dir")),
+            &["drop", "drop/x", "keep/a", "keep/b/c", "top"],
+            2,
+            0,
+        )
+        .await?;
+        check_filter_and_resume(
+            &protocol,
+            Some(&either("path == other", "name == a")),
+            Some(missing),
+            &["keep/a"],
+            6,
+            0,
+        )
+        .await?;
+    }
+    // The actual objects have timestamps, even though their prefixes do not.
+    check_filter_and_resume(
+        &protocol,
+        None,
+        Some("path == 'keep/**' and modified < 7d"),
+        &["drop", "drop/x", "keep", "keep/b", "top"],
+        2,
+        0,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn filter_date_ancestors_survive_hidden_parents_and_branch_order() -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    for key in ["20240501/pick", "20240501/plain", "20240231/pick"] {
+        put(&protocol, key, b"1").await?;
+    }
+    protocol.listing().page_size = 1;
+    let expected = ["20240231/pick"];
+    for include in [
+        "(path == other or name == pick) and dir_date <= 20240301",
+        "dir_date <= 20240301 and (path == other or name == pick)",
+    ] {
+        check_filter_and_resume(&protocol, Some(include), None, &expected, 2, 1).await?;
+    }
+    let expected = ["20240231", "20240231/pick"];
+    for exclude in [None, Some("path == '20240501' and type == dir")] {
+        check_filter_and_resume(
+            &protocol,
+            Some("dir_date <= 20240301"),
+            exclude,
+            &expected,
+            1,
+            1,
+        )
+        .await?;
+    }
+    check_filter_and_resume(
+        &protocol,
+        Some("name == '20240231' or dir_date < 20240301"),
+        None,
+        &expected,
+        3,
+        0,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn filter_or_prunes_excluded_subtrees_in_either_order() -> TestResult {
+    for (prefix, child, left, right) in [
+        (
+            "keep/old",
+            "deep",
+            "path == 'keep/*' and type == dir",
+            "path == 'keep/old'",
+        ),
+        (
+            "20240101",
+            "20240501",
+            "path == '20240101' and name == '20240101'",
+            "dir_date <= 20240301",
+        ),
+    ] {
+        let protocol = Arc::new(MemoryS3::default());
+        put(&protocol, &format!("{prefix}/{child}/file"), b"1").await?;
+        // S3 probes each prefix once for classification. Entering its child would
+        // trigger the injected failure, including on a checkpoint replay.
+        let forbidden = format!("{prefix}/{child}/");
+        protocol.listing().failure = Some((forbidden.clone(), slow_down()));
+        for rule in [
+            format!("({left}) or ({right})"),
+            format!("({right}) or ({left})"),
+        ] {
+            check_filter_and_resume(
+                &protocol,
+                None,
+                Some(&rule),
+                &[],
+                if prefix == "keep/old" { 2 } else { 1 },
+                1,
+            )
+            .await?;
+            assert!(!protocol.listing().calls.contains(&forbidden));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn filter_disjoint_glob_prefix_never_lists_deeper_children() -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    for key in ["drop/y/q/file", "keep/a", "logs/x/archive"] {
+        put(&protocol, key, b"1").await?;
+    }
+    protocol.listing().page_size = 1;
+    protocol.listing().failure = Some(("drop/y/".to_owned(), slow_down()));
+    for include in [
+        "path == keep or path == 'logs/**/archive'",
+        "path == 'logs/**/archive' or path == keep",
+        "(name == archive or path == keep) and path != drop",
+        "path != drop and (name == archive or path == keep)",
+    ] {
+        check_filter_and_resume(
+            &protocol,
+            Some(include),
+            None,
+            &["keep", "keep/a", "logs/x/archive"],
+            3,
+            1,
+        )
+        .await?;
+        assert!(
+            !protocol
+                .listing()
+                .calls
+                .iter()
+                .any(|p| p.starts_with("drop/y/"))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn filter_glob_separator_preserves_object_keys_and_checkpoints() -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    for key in [r"a\b/c", "a/b/c", "x/y"] {
+        put(&protocol, key, b"1").await?;
+    }
+    protocol.listing().page_size = 1;
+    let (all, under_a, pruned) = if cfg!(windows) {
+        (&["a/b/c", r"a\b/c", "x/y"][..], &["a/b/c", r"a\b/c"][..], 0)
+    } else {
+        (&["a/b/c", "x/y"][..], &["a/b/c"][..], 1)
+    };
+    for rule in [
+        "path == 'a/b/c' or path == 'x/y'",
+        "path == 'x/y' or path == 'a/b/c'",
+        "path == 'a/b/**/c' or path == 'x/y'",
+    ] {
+        check_filter_and_resume(&protocol, Some(rule), None, all, 4, pruned).await?;
+    }
+    for rule in [
+        "(name == c or path == other) and path == 'a/b/c'",
+        "path == 'a/b/c' and (name == c or path == other)",
+    ] {
+        check_filter_and_resume(&protocol, Some(rule), None, under_a, 4, pruned + 1).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn filter_slash_in_a_character_class_preserves_files_across_checkpoints() -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    for key in ["a/main.rs", "a/extra.log", "second/y"] {
+        put(&protocol, key, b"1").await?;
+    }
+    protocol.listing().page_size = 1;
+    for include in [
+        "path == '[!/]*/*.rs' or path == 'second/y'",
+        "path == 'second/y' or path == '[!/]*/*.rs'",
+        "path == '[!]/]*/**/*.rs' or path == 'second/y'",
+    ] {
+        check_filter_and_resume(
+            &protocol,
+            Some(include),
+            None,
+            &["a/main.rs", "second/y"],
+            3,
+            0,
+        )
+        .await?;
+    }
+    for exclude in [
+        "type == dir or path != '[!/]*/*.rs'",
+        "path != '[!/]*/*.rs' or type == dir",
+    ] {
+        check_filter_and_resume(&protocol, None, Some(exclude), &["a/main.rs"], 4, 0).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn filter_nested_path_conjunction_never_enters_a_disjoint_branch() -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    for key in ["drop/y/q/extra", "keep/pick", "logs/a"] {
+        put(&protocol, key, b"1").await?;
+    }
+    protocol.listing().page_size = 1;
+    protocol.listing().failure = Some((
+        "drop/y/".to_owned(),
+        S3ProtocolFailure::entry(
+            FailureClass::PermissionDenied,
+            Transience::Permanent,
+            "forbidden",
+        ),
+    ));
+    let files = &["keep/pick", "logs", "logs/a"][..];
+    let files_only = &["keep/pick", "logs/a"][..];
+    for (include, expected) in [
+        (
+            "type == file and (path == keep or path == logs)",
+            files_only,
+        ),
+        (
+            "(path == keep or path == logs) and type == file",
+            files_only,
+        ),
+        ("(name == pick and path == keep) or path == logs", files),
+        ("(path == keep and name == pick) or path == logs", files),
+        (
+            "path == logs or (name == pick and (type == file and path == keep))",
+            files,
+        ),
+        (
+            "path == keep or path == 'logs/**/archive'",
+            &["keep", "keep/pick"],
+        ),
+    ] {
+        // Three root directories plus keep/pick and logs/a. No child of drop is listed.
+        let filtered = 5 - u64::try_from(expected.len())?;
+        for exclude in [
+            None,
+            Some("path == drop and type == dir"),
+            Some("type == dir and path == drop"),
+            Some("name == drop"),
+        ] {
+            check_filter_and_resume(&protocol, Some(include), exclude, expected, filtered, 1)
+                .await?;
+        }
+        assert!(
+            !protocol
+                .listing()
+                .calls
+                .iter()
+                .any(|p| p.starts_with("drop/y/"))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn filter_directory_objects_distinguishes_markers_from_content() -> TestResult {
+    let s3 = Arc::new(MemoryS3::default());
+    put(&s3, "p/z/", b"").await?;
+    put(&s3, "p/d/", b"content").await?;
+    put(&s3, "p/d/x", b"x").await?;
+    for (rule, paths, filtered, pruned) in [
+        ("type == dir", &["p", "p/d", "p/z"][..], 2, 0),
+        ("type == file", &["p/d/", "p/d/x"], 3, 0),
+        ("path == 'p/d/*'", &["p/d/x"], 4, 0),
+        ("path == 'p/d/*' or path == logs", &["p/d/x"], 4, 1),
+    ] {
+        check_filter_and_resume(&s3, Some(rule), None, paths, filtered, pruned).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn filter_glob_separator_keeps_backslashes_in_s3_object_names() -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    for key in [r"a\b.log", "later/tail.log"] {
+        put(&protocol, key, b"1").await?;
+    }
+    protocol.listing().page_size = 1;
+    let (files, filtered) = if cfg!(windows) {
+        (&["later/tail.log"][..], 2)
+    } else {
+        (&[r"a\b.log", "later/tail.log"][..], 1)
+    };
+    check_filter_and_resume(&protocol, Some("name == '*.log'"), None, files, filtered, 0).await
 }

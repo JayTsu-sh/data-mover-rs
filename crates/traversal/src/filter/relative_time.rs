@@ -12,7 +12,7 @@ impl FilterExpression {
     /// that a particular entry's match result will change.
     #[must_use]
     pub fn has_relative_time_condition(&self) -> bool {
-        let mut pending = vec![&self.root];
+        let mut pending = vec![self.root.as_ref()];
         while let Some(node) = pending.pop() {
             match node {
                 FilterASTNode::Condition(FilterCondition::Modified {
@@ -20,7 +20,7 @@ impl FilterExpression {
                     ..
                 }) => return true,
                 FilterASTNode::Condition(_) => {}
-                FilterASTNode::And(left, right) | FilterASTNode::Or(left, right) => {
+                FilterASTNode::And(left, right, _) | FilterASTNode::Or(left, right, _) => {
                     pending.push(left.as_ref());
                     pending.push(right.as_ref());
                 }

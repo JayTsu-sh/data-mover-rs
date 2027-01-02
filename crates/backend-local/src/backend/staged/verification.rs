@@ -1,7 +1,7 @@
 use std::io::{self, Read as _};
 #[cfg(all(any(test, feature = "test-support"), unix))]
 use std::os::unix::fs::FileExt as _;
-#[cfg(all(test, windows))]
+#[cfg(all(any(test, feature = "test-support"), windows))]
 use std::os::windows::fs::FileExt as _;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::Ordering;

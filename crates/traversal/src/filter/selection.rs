@@ -2,8 +2,8 @@
 use tracing::trace;
 
 use super::{
-    FilterExpression, FilterInput, evaluate_filter, excluded_entry_decision,
-    included_entry_decision, pruning,
+    Evaluation, FilterExpression, FilterInput, FilterMode, excluded_entry_decision,
+    included_entry_decision,
 };
 
 pub(super) fn trace_input(
@@ -31,16 +31,20 @@ pub(super) fn decide(
     now_epoch: i64,
 ) -> (bool, bool, bool) {
     let is_dir = input.file_type == Some("dir");
-    if let Some(decision) = exclude(exclude_expressions, &input, now_epoch, is_dir) {
+    let mut ctx = Evaluation::new(input, now_epoch, match_expressions);
+    if let Some(decision) = exclude(exclude_expressions, &mut ctx, is_dir) {
+        // Hiding an entry cannot reopen a subtree rejected by the full include.
+        // Keep the exclusion's emit decision even if the include accepts the entry.
+        if decision.1
+            && match_expressions.is_some_and(|expr| expr.can_prune)
+            && let Some((_, false, _)) =
+                include(match_expressions, exclude_expressions, &mut ctx, is_dir)
+        {
+            return (true, false, false);
+        }
         return decision;
     }
-    if let Some(decision) = include(
-        match_expressions,
-        exclude_expressions,
-        &input,
-        now_epoch,
-        is_dir,
-    ) {
+    if let Some(decision) = include(match_expressions, exclude_expressions, &mut ctx, is_dir) {
         return decision;
     }
     trace!(
@@ -50,14 +54,18 @@ pub(super) fn decide(
     (false, is_dir, true)
 }
 
-fn exclude(
-    expression: Option<&FilterExpression>,
-    input: &FilterInput<'_>,
-    now_epoch: i64,
+fn exclude<'a>(
+    expression: Option<&'a FilterExpression>,
+    ctx: &mut Evaluation<'a>,
     is_dir: bool,
 ) -> Option<(bool, bool, bool)> {
     let expr = expression?;
-    let match_result = evaluate_filter(expr, input, now_epoch);
+    // Files already treat every date leaf as true. Only a directory can
+    // contradict a date proof made at an ancestor skipped after a failure.
+    if is_dir && ctx.excluded_by_ancestor(expr) {
+        return Some((true, false, false));
+    }
+    let match_result = expr.evaluate(ctx, FilterMode::Exclude);
     trace!(
         "[filter::should_skip:FILTER-EXCLUDE] 黑名单匹配结果: expr={:?}, result={:?}",
         expr, match_result
@@ -68,12 +76,11 @@ fn exclude(
 fn include(
     expression: Option<&FilterExpression>,
     exclude: Option<&FilterExpression>,
-    input: &FilterInput<'_>,
-    now_epoch: i64,
+    ctx: &mut Evaluation<'_>,
     is_dir: bool,
 ) -> Option<(bool, bool, bool)> {
     let expr = expression?;
-    let match_result = evaluate_filter(expr, input, now_epoch);
+    let match_result = expr.evaluate(ctx, FilterMode::Include);
     trace!(
         "[filter::should_skip:FILTER-MATCH] 白名单匹配结果: expr={:?}, result={:?}, is_dir={}",
         expr, match_result, is_dir
@@ -81,8 +88,6 @@ fn include(
     let (skip_entry, continue_scan, check_children) =
         included_entry_decision(&match_result, is_dir)?;
     let check_children = check_children
-        || (is_dir
-            && !skip_entry
-            && (exclude.is_some() || !pruning::allows_unfiltered_descendants(&expr.root)));
+        || (is_dir && !skip_entry && (exclude.is_some() || !expr.positive_paths_only));
     Some((skip_entry, continue_scan, check_children))
 }

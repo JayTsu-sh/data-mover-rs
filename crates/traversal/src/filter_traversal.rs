@@ -16,10 +16,12 @@
 //! Expressions referencing `modified` declare a timestamp dependency. The caller explicitly
 //! enables timestamps in its observation plan: `InlineOnly` uses listed times, while modes
 //! allowing additional calls can fill missing times. A decision waits for the observation to
-//! settle, not for a timestamp to exist. A final missing time retains the DSL's `LazyMatch`
-//! semantics; an observation still pending must never be mistaken for a final missing value.
+//! settle, not for a timestamp to exist. Missing mtime stays permissive for includes and cannot
+//! prove an exclusion. Never treat an observation pending I/O as a final missing value.
 
-use crate::filter::{FilterExpression, FilterInput, parse_filter_expression, should_skip};
+use crate::filter::{
+    FilterExpression, FilterInput, SelectionBinding, parse_filter_expression, should_skip,
+};
 use crate::model::{EntryKind, MetadataFamily, MetadataRequirements};
 use crate::time_util::unix_nanos_to_secs;
 use crate::traversal::{TraversalCandidate, TraversalDecision, TraversalFilter};
@@ -41,24 +43,33 @@ pub struct DslTraversalFilter {
     time_anchor: Option<i64>,
 }
 
-/// 有序表达式及 DSL 语义版本的指纹；相同输入和评估时间下，相同指纹产生相同决策。
-/// Their derived `Debug` form spells out every condition, operator, value and glob, and keeps
+/// 有序表达式及 DSL 语义版本的指纹。相同指纹对相同遍历候选和评估时间产生相同决策。
+/// The ordered AST representation spells out every condition, operator, value and glob, and keeps
 /// a relative time such as `modified < 7d` relative. A new DSL version may spell a tree differently;
 /// a checkpoint then refuses to resume, which is the safe direction.
 ///
 /// 此指纹不包含时钟；固定时钟模式的 checkpoint 在此基础上另绑定本轮时间。
 /// 实时模式继续在每次决策时读取时钟。
 ///
-/// Version 2 gates unfiltered subtree admission. Old checkpoints may contain unsafe
-/// `filter_children = false` frontiers and must be refused even when their expressions are identical.
+/// Unaffected mainline rules retain v2. Changed rules use v15, with a
+/// separator tag whenever glob semantics can vary across platforms.
 fn selection_key(
     match_expressions: Option<&FilterExpression>,
     exclude_expressions: Option<&FilterExpression>,
 ) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new_derive_key("data-mover DSL traversal filter v2");
-    hasher.update(format!("{match_expressions:?}").as_bytes());
+    let binding = FilterExpression::selection_binding(match_expressions, exclude_expressions);
+    let version = match binding {
+        SelectionBinding::Unchanged => 2,
+        SelectionBinding::Current | SelectionBinding::Separator => 15,
+    };
+    let mut hasher =
+        blake3::Hasher::new_derive_key(&format!("data-mover DSL traversal filter v{version}"));
+    if binding == SelectionBinding::Separator {
+        hasher.update(&[u8::from(cfg!(windows))]);
+    }
+    hasher.update(FilterExpression::selection_repr(match_expressions).as_bytes());
     hasher.update(&[0]);
-    hasher.update(format!("{exclude_expressions:?}").as_bytes());
+    hasher.update(FilterExpression::selection_repr(exclude_expressions).as_bytes());
     *hasher.finalize().as_bytes()
 }
 
@@ -69,6 +80,7 @@ impl DslTraversalFilter {
         match_expressions: Option<FilterExpression>,
         exclude_expressions: Option<FilterExpression>,
     ) -> Self {
+        let match_expressions = match_expressions.map(FilterExpression::for_listing);
         let needs_modified = [&match_expressions, &exclude_expressions]
             .into_iter()
             .flatten()
@@ -97,6 +109,7 @@ impl DslTraversalFilter {
 
     /// 不含本轮时间的有序遍历策略指纹；包含 DSL 版本及包含／排除两棵语法树。
     /// 保留表达式顺序与目录剪枝语义，不把布尔等价当作遍历等价。
+    /// 适用范围是 [`TraversalCandidate`] 的相对路径，不包括带前导斜杠的原始过滤输入。
     #[must_use]
     pub const fn selection_key(&self) -> &[u8; 32] {
         &self.selection_key
@@ -203,6 +216,43 @@ impl TraversalFilter for DslTraversalFilter {
     }
 }
 
+// A saved cursor can replay a prefix across sessions. These stable,
+// single-version fixtures must deliver each path once within a session.
+#[cfg(test)]
+pub(crate) fn assert_session_paths(paths: &[String], emitted: u64) {
+    assert_eq!(paths.len() as u64, emitted);
+    assert!(paths.windows(2).all(|pair| pair[0] < pair[1]), "{paths:?}");
+}
+
+// A cross-session replay can redeliver the prefix. Each session must
+// already have passed assert_session_paths before comparing this union.
+#[cfg(test)]
+pub(crate) fn replayed_paths(mut prefix: Vec<String>, tail: Vec<String>) -> Vec<String> {
+    prefix.extend(tail);
+    prefix.sort();
+    prefix.dedup();
+    prefix
+}
+
+// Selection keys captured from d59faa76 for both key and resume tests.
+#[cfg(test)]
+mod recorded {
+    pub(super) const EXCLUDE_FILES_UNDER_KEEP: &str =
+        "07cfaeaab5de3dcae1d0204fb060fe6fc4f7520580cf41880e960a5e2bb716e4";
+    pub(super) const EXCLUDE_FILES_OUTSIDE_KEEP: &str =
+        "37eb2abd647b8ee460282575d3e5555fc636ca9dbf1b1ea3a4740710a4ed0d2e";
+    pub(super) const INCLUDE_KEEP_THEN_FILE: &str =
+        "45c269b8929a820abeff57c290c3e93a0d902bd7699c811679ca1fbc9bb70464";
+    pub(super) const INCLUDE_EMPTY_NAME_THEN_KEEP: &str =
+        "7c4b2d60649b089993169aec2ca7b42eeb5d589f07503f8ba7484b1140675ad6";
+    pub(super) const LOG_NAMES: &str =
+        "d405569ddb5ebb20a88434d20386453c33b7b4aa554935d4f6ee809a5109c282";
+    pub(super) const EXCLUDE_KEEP_THEN_DIR: &str =
+        "d8b50a15d7071f61c7061139f41554dd042c16739b5e20a2cb497bd5771f09b9";
+    pub(super) const INCLUDE_FILE_THEN_KEEP: &str =
+        "ef219f755943895e35cfdb1bc4bf19721061ea7e3d85fa248ae302daa2d5a6ea";
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,6 +290,63 @@ mod tests {
     ) -> DslTraversalFilter {
         DslTraversalFilter::parse(match_expression, exclude_expression)
             .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    #[test]
+    fn long_disjunction_preserves_the_checkpoint_key_and_short_circuits() {
+        let names = "name == x or ".repeat(8000) + "name == end";
+        // Captured from the v2 implementation before the AST acquired hints.
+        let plain = filter(None, Some(&names));
+        assert_eq!(
+            plain.selection_key(),
+            &[
+                140, 119, 109, 176, 238, 201, 34, 240, 47, 231, 200, 179, 9, 28, 49, 70, 41, 121,
+                29, 191, 102, 237, 238, 210, 192, 30, 233, 233, 179, 42, 248, 249
+            ]
+        );
+        let rule = format!("path == '*' or ({names})");
+        let exclude = filter(None, Some(&rule));
+        for kind in [EntryKind::Directory, EntryKind::File] {
+            assert_eq!(
+                decide(&exclude, "a", kind, None, None),
+                (false, false, false)
+            );
+        }
+    }
+
+    #[test]
+    fn long_disjunction_checks_late_proofs_and_releases_shared_branches() {
+        let names = "name == x or ".repeat(16000);
+        let dates = "dir_date == 20240301 or ".repeat(10000);
+        for (rule, descend) in [
+            (format!("type == dir or ({names}name == end)"), true),
+            (format!("type == dir or ({names}path == '*')"), false),
+            (
+                format!("path == '*' or ({dates}dir_date == 20240301)"),
+                false,
+            ),
+            (
+                format!("type == dir or ({dates}dir_date == 20240101)"),
+                false,
+            ),
+            (
+                format!("type == dir or ({dates}dir_date == 20240301)"),
+                true,
+            ),
+        ] {
+            let f = filter(None, Some(&rule));
+            let check = |f: DslTraversalFilter| {
+                assert_eq!(
+                    decide(&f, "20240101/20240501", EntryKind::Directory, None, None),
+                    (false, descend, descend)
+                );
+            };
+            let shared = DslTraversalFilter::new(None, f.exclude_expressions.clone());
+            std::thread::scope(|s| {
+                s.spawn(|| check(shared));
+                check(f);
+            });
+        }
     }
 
     #[test]
@@ -393,19 +500,56 @@ mod tests {
         );
     }
 
-    /// The resume key: the same expressions parsed twice give the same key, any other expression
-    /// (or the same one as the other kind) another; a relative time stays relative, so parsing it
-    /// later gives the same key.
     #[test]
-    fn the_resume_key_is_the_parsed_expressions() {
-        let key = |filter: &DslTraversalFilter| filter.resume_key().unwrap_or_default();
-        let logs = key(&filter(Some("name == \"*.log\""), None));
-        assert_eq!(logs, key(&filter(Some("name == \"*.log\""), None)));
-        assert_ne!(logs, key(&filter(Some("name == \"*.txt\""), None)));
-        assert_ne!(logs, key(&filter(None, Some("name == \"*.log\""))));
-        assert_ne!(logs, key(&filter(None, None)));
-        let recent = key(&filter(Some("modified < 7d"), None));
-        assert_eq!(recent, key(&filter(Some("modified < 7d"), None)));
-        assert_ne!(recent, key(&filter(Some("modified < 8d"), None)));
+    fn modified_selects_whole_utc_days_on_both_sides_of_the_epoch() {
+        for (date, midnight) in [
+            ("00010101", -62_135_596_800_i64),
+            ("'0001-01-01'", -62_135_596_800),
+            ("00010102", -62_135_510_400),
+            ("19691231", -86_400),
+            ("19700101", 0),
+            ("19700102", 86_400),
+        ] {
+            for (op, equal) in [("==", true), ("!=", false)] {
+                let rule = format!("modified {op} {date}");
+                let include = filter(Some(&rule), None);
+                let exclude = filter(None, Some(&rule));
+                for offset in [-1, 0, 1, 43_200, 86_399, 86_400] {
+                    let hit = (0..86_400).contains(&offset) == equal;
+                    for (f, emit) in [(&include, hit), (&exclude, !hit)] {
+                        let actual =
+                            decide(f, "f", EntryKind::File, Some(1), Some(midnight + offset));
+                        assert_eq!(actual.0, emit, "{rule}, offset={offset}");
+                        assert!(decide(f, "f", EntryKind::File, Some(1), None).0);
+                    }
+                }
+            }
+        }
     }
+
+    #[test]
+    fn path_ordering_is_rejected_before_traversal_or_resume() {
+        for op in ["<", "<=", ">", ">="] {
+            let path = format!("path {op} '20240101'");
+            for rule in [
+                path.clone(),
+                format!("{path} and dir_date == 20240101"),
+                format!("dir_date == 20240101 and {path}"),
+                format!("name == skip or ({path} and type == dir)"),
+            ] {
+                for (include, exclude) in [(Some(rule.as_str()), None), (None, Some(rule.as_str()))]
+                {
+                    assert!(
+                        matches!(
+                            DslTraversalFilter::parse(include, exclude),
+                            Err(crate::error::StorageError::InvalidFilterExpression(_))
+                        ),
+                        "{rule}"
+                    );
+                }
+            }
+        }
+    }
+
+    mod selection;
 }

@@ -361,10 +361,13 @@ A traversal may also carry an admission policy (`TraversalFilter`) and a depth b
 decides, per enumerated child, whether the entry is emitted, whether the directory is listed, and
 whether the policy still applies below it; a directory that is not emitted may still be listed, and
 a subtree admitted unconditionally is never consulted again. The policy is expressed as a trait, so
-traversal stays independent of any expression language. When a policy needs the modification time,
-the traversal observes the entry before deciding and, if the plan omitted timestamps, raises them to
-`InlineOnly` for that traversal; it never evaluates a policy against an absent timestamp. A listing
-that already returns timestamps satisfies a timestamps-only plan without a second call.
+traversal stays independent of any expression language. When a policy needs modification time,
+the caller must enable timestamps. With `Omit`, request validation returns
+`OmittedFilterMetadata(Timestamps)` before listing. `InlineOnly` uses the listing without a
+follow-up call. `BestEffort` and `Required` allow additional observation when needed.
+The policy waits for observation to finish. If a candidate still has no modification time,
+the [DSL](../../.claude/docs/filter-dsl.md) treats that leaf permissively on inclusion.
+The leaf cannot justify exclusion, though another OR branch can still exclude the entry.
 All states, provenance, empty values, and failures are retained in the opaque entry snapshot.
 
 ### Object history

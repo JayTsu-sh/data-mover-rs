@@ -1,0 +1,177 @@
+diff --git a/crates/traversal/src/traversal/s3_tests.rs b/crates/traversal/src/traversal/s3_tests.rs
+--- a/crates/traversal/src/traversal/s3_tests.rs
++++ b/crates/traversal/src/traversal/s3_tests.rs
+@@ -655,3 +655,107 @@
+     }
+     Ok(())
+ }
++
++#[tokio::test]
++async fn review_223_slash_class() -> TestResult {
++    let protocol = Arc::new(MemoryS3::default());
++    for key in ["a/main.rs", "a/extra.log", "second/y"] {
++        put(&protocol, key, b"1").await?;
++    }
++    protocol.listing().page_size = 1;
++    let mut incorrect = 0;
++    for (include, exclude) in [
++        (Some("path == '[!/]*/*.rs' or path == 'second/y'"), None),
++        (Some("path == 'second/y' or path == '[!/]*/*.rs'"), None),
++        (None, Some("type == dir or path != '[!/]*/*.rs'")),
++        (None, Some("path != '[!/]*/*.rs' or type == dir")),
++    ] {
++        for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
++            let filter = Arc::new(crate::DslTraversalFilter::parse(include, exclude)?);
++            let make = || request().order(order).filter(filter.clone());
++            let (items, outcome) = traverse(
++                &protocol,
++                make().resumable(Resumable::On {
++                    every: Duration::ZERO,
++                }),
++            )
++            .await?;
++            let paths = |rows: &[TraversalItem]| {
++                entries(rows)
++                    .into_iter()
++                    .map(|e| e.path().to_string())
++                    .collect::<Vec<_>>()
++            };
++            let mut full = paths(&items);
++            full.sort();
++            let expected = if include.is_some() {
++                vec!["a/main.rs", "second/y"]
++            } else {
++                vec!["a/main.rs"]
++            };
++            let mut saved = 0;
++            let mut wrong = 0;
++            for (idx, row) in items.iter().enumerate() {
++                let TraversalItem::Checkpoint(ck) = row else {
++                    continue;
++                };
++                saved += 1;
++                let (suffix, resumed) =
++                    traverse(&protocol, make().resume_from((**ck).clone())).await?;
++                totals(&resumed);
++                let mut got = paths(&items[..idx]);
++                got.extend(paths(&suffix));
++                got.sort();
++                got.dedup();
++                wrong += usize::from(got != expected);
++            }
++            eprintln!(
++                "{order:?} {include:?} {exclude:?} got={full:?} expected={expected:?} pruned={} wrong_splices={wrong}/{saved}",
++                totals(&outcome).pruned_dirs
++            );
++            incorrect += usize::from(full != expected || wrong > 0);
++        }
++    }
++    assert_eq!(incorrect, 0);
++    Ok(())
++}
++
++#[tokio::test]
++async fn review_223_nested_path_and() -> TestResult {
++    let mut violations = 0;
++    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
++        for include in [
++            "(name == pick and path == keep) or path == logs",
++            "(path == keep and name == pick) or path == logs",
++        ] {
++            let protocol = Arc::new(MemoryS3::default());
++            for key in ["drop/y/q/extra", "keep/pick", "logs/a"] {
++                put(&protocol, key, b"1").await?;
++            }
++            protocol.listing().failure = Some((
++                "drop/y/".to_owned(),
++                S3ProtocolFailure::entry(
++                    FailureClass::PermissionDenied,
++                    Transience::Permanent,
++                    "forbidden",
++                ),
++            ));
++            let filter = Arc::new(crate::DslTraversalFilter::parse(Some(include), None)?);
++            let (items, outcome) =
++                traverse(&protocol, request().order(order).filter(filter)).await?;
++            let paths = entries(&items)
++                .into_iter()
++                .map(|e| e.path().to_string())
++                .collect::<Vec<_>>();
++            let t = totals(&outcome);
++            let calls = protocol.listing().calls.clone();
++            eprintln!(
++                "{order:?} {include} got={paths:?} calls={calls:?} failed_children={} listing_failures={} pruned={}",
++                t.failed_children, t.listing_failures, t.pruned_dirs
++            );
++            violations += usize::from(calls.iter().any(|c| c.starts_with("drop/y/")));
++        }
++    }
++    assert_eq!(violations, 0);
++    Ok(())
++}
+diff --git a/crates/traversal/src/traversal/storage/tests/filter.rs b/crates/traversal/src/traversal/storage/tests/filter.rs
+--- a/crates/traversal/src/traversal/storage/tests/filter.rs
++++ b/crates/traversal/src/traversal/storage/tests/filter.rs
+@@ -621,3 +621,62 @@
+         );
+     }
+ }
++
++#[tokio::test]
++async fn review_223_excluded_date_after_parent_observation_failure() {
++    use crate::traversal::TraversalOrder;
++    struct Dated;
++    #[async_trait]
++    impl Namespace for Dated {
++        fn list(&self, request: ListRequest) -> ListingStream {
++            let rows = match request.path.as_str() {
++                "" => vec![
++                    descriptor("20240101", EntryKind::Directory),
++                    descriptor("20240601", EntryKind::Directory),
++                ],
++                "20240101" => vec![descriptor("20240101/20240501", EntryKind::Directory)],
++                _ => Vec::new(),
++            };
++            entries(&request.path, rows)
++        }
++    }
++    let mut incorrect = 0;
++    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
++        for fail in [false, true] {
++            let source = StorageTraversalSource::with_roles(
++                Arc::new(Dated),
++                Arc::new(FailingAt {
++                    path: if fail { "20240101" } else { "absent" },
++                    inner: CountingMetadata::new(),
++                }),
++            );
++            let rule = "name == '20240101' or dir_date <= 20240301 or modified < 7d";
++            let filter = crate::DslTraversalFilter::parse(None, Some(rule))
++                .unwrap_or_else(|e| panic!("{e}"))
++                .with_time_anchor(1_800_000_010);
++            let scan = request(tokio_util::sync::CancellationToken::new())
++                .order(order)
++                .filter(Arc::new(filter));
++            let (items, outcome) = super::events::drain(source.traverse(scan)).await;
++            let emitted = items
++                .iter()
++                .filter_map(|item| match item {
++                    TraversalItem::Entry(entry) => Some(entry.path().as_str()),
++                    _ => None,
++                })
++                .collect::<Vec<_>>();
++            let TraversalOutcome::Completed(c) = outcome else {
++                panic!("{outcome:?}")
++            };
++            let t = c.totals;
++            eprintln!(
++                "{order:?} fail={fail} emitted={emitted:?} failed={} pruned={} listed={}",
++                t.failed_children, t.pruned_dirs, t.listed
++            );
++            assert!(t.is_balanced());
++            assert_eq!(t.failed_children, u64::from(fail));
++            incorrect += usize::from(emitted != ["20240601"]);
++        }
++    }
++    assert_eq!(incorrect, 0);
++}
