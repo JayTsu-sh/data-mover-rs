@@ -1262,24 +1262,7 @@ impl FilterExpression {
                     Self::evaluate_condition(condition, ctx, mode)
                 }
             },
-            |mode, and, left, right| match (and, left) {
-                // A local miss cannot settle a mixed include with a subtree proof.
-                (true, MatchResult::MisMatch(reason)) => {
-                    mode == FilterMode::Exclude
-                        || !is_dir
-                        || *reason == MisMatchAddon::FullPathNotMatch
-                        || !right.has_subtree_filter
-                        || (mode == FilterMode::Include && !right.has_directory_date())
-                }
-                // Merely hiding this directory cannot settle an exclusion OR.
-                (false, MatchResult::Match(kind)) => {
-                    mode != FilterMode::Exclude
-                        || !is_dir
-                        || *kind == MatchAddon::Path
-                        || !right.has_subtree_filter
-                }
-                _ => false,
-            },
+            |mode, and, left, right| left.settles(mode, and, right, is_dir),
             |and, left, right| if and { left & right } else { left | right },
         );
 
@@ -1453,6 +1436,40 @@ enum MatchResult {
 }
 
 impl MatchResult {
+    fn settles(&self, mode: FilterMode, and: bool, right: &Child, is_dir: bool) -> bool {
+        match (and, self) {
+            // A local miss cannot settle a mixed include with a subtree proof.
+            (true, Self::MisMatch(reason)) => {
+                mode == FilterMode::Exclude
+                    || !is_dir
+                    || *reason == MisMatchAddon::FullPathNotMatch
+                    || !right.has_subtree_filter
+                    || (mode == FilterMode::Include && !right.has_directory_date())
+            }
+            // Merely hiding this directory cannot settle an exclusion OR.
+            (false, Self::Match(kind)) => {
+                mode != FilterMode::Exclude
+                    || !is_dir
+                    || *kind == MatchAddon::Path
+                    || !right.has_subtree_filter
+            }
+            _ => false,
+        }
+    }
+
+    fn negate_path(self) -> Self {
+        match self {
+            Self::Match(MatchAddon::Path | MatchAddon::Mixed) => {
+                Self::MisMatch(MisMatchAddon::FullPathNotMatch)
+            }
+            Self::Match(_) | Self::PartialMatch => Self::MisMatch(MisMatchAddon::Other),
+            // 后代仍可能命中，否定条件只在当前目录成立。
+            Self::MisMatch(MisMatchAddon::PossibleDescendant) => Self::Match(MatchAddon::NonPath),
+            Self::MisMatch(_) => Self::Match(MatchAddon::Path),
+            Self::LazyMatch => Self::LazyMatch,
+        }
+    }
+
     /// Convert a boolean to `MatchResult`, only applied to Path condition
     /// - When b is true: return `Match(MatchAddon::NonPath)`
     /// - When b is false: return `MisMatch(MisMatchAddon::Other)`
@@ -1597,20 +1614,7 @@ impl FilterCondition {
             );
             match operator {
                 CompareOp::Eq => match_result,
-                CompareOp::Ne => match match_result {
-                    MatchResult::Match(MatchAddon::Path | MatchAddon::Mixed) => {
-                        MatchResult::MisMatch(MisMatchAddon::FullPathNotMatch)
-                    }
-                    MatchResult::Match(_) | MatchResult::PartialMatch => {
-                        MatchResult::MisMatch(MisMatchAddon::Other)
-                    }
-                    // 后代仍可能命中，否定条件只在当前目录成立。
-                    MatchResult::MisMatch(MisMatchAddon::PossibleDescendant) => {
-                        MatchResult::Match(MatchAddon::NonPath)
-                    }
-                    MatchResult::MisMatch(_) => MatchResult::Match(MatchAddon::Path),
-                    MatchResult::LazyMatch => MatchResult::LazyMatch,
-                },
+                CompareOp::Ne => match_result.negate_path(),
                 _ => MatchResult::MisMatch(MisMatchAddon::Other),
             }
         })

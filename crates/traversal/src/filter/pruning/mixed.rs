@@ -2,7 +2,8 @@
 use std::path::is_separator;
 
 use super::{
-    CompareOp, FilterASTNode, FilterCondition, PathShape, listed_path_effects, path_rejects_root,
+    CompareOp, FilterASTNode, FilterCondition, PathSegment, PathShape, listed_path_effects,
+    path_rejects_root,
 };
 
 // max joins alternative sources of evidence. min requires both sources.
@@ -88,28 +89,7 @@ impl Branch {
                     }
                     return branch;
                 }
-                let shape = PathShape::of(pattern_parts, is_separator);
-                let (listed, can_prune) = listed_path_effects(*operator, pattern, pattern_parts);
-                branch.proof = if can_prune {
-                    Mixed::Listed
-                } else if *operator == CompareOp::Ne || shape.can_reject_descendants() {
-                    Mixed::RawOnly
-                } else {
-                    Mixed::Never
-                };
-                branch.local = match listed {
-                    PathShape::Universal => Mixed::Never,
-                    // A single component can miss locally on /name, but
-                    // listings never pass such a leading slash.
-                    PathShape::Component | PathShape::EveryName => Mixed::RawOnly,
-                    // At a named boundary **/name either matches or can
-                    // still match below. Its negation never misses locally.
-                    PathShape::RecursiveName if *operator == CompareOp::Ne => Mixed::RawOnly,
-                    _ => Mixed::Listed,
-                };
-                if *operator == CompareOp::Eq && matches!(shape, PathShape::Anchored) {
-                    branch.prefix = branch.proof;
-                }
+                branch.listed_path(*operator, pattern, pattern_parts);
             }
             // Direct calls can use names outside the listing domain.
             _ if condition.directory_match_possible(at_root, false) => branch.local = Mixed::Listed,
@@ -117,6 +97,36 @@ impl Branch {
             _ => branch.local = Mixed::RawOnly,
         }
         branch
+    }
+
+    fn listed_path(
+        &mut self,
+        operator: CompareOp,
+        pattern: &glob::Pattern,
+        pattern_parts: &[PathSegment],
+    ) {
+        let shape = PathShape::of(pattern_parts, is_separator);
+        let (listed, can_prune) = listed_path_effects(operator, pattern, pattern_parts);
+        self.proof = if can_prune {
+            Mixed::Listed
+        } else if operator == CompareOp::Ne || shape.can_reject_descendants() {
+            Mixed::RawOnly
+        } else {
+            Mixed::Never
+        };
+        self.local = match listed {
+            PathShape::Universal => Mixed::Never,
+            // A single component can miss locally on /name, but
+            // listings never pass such a leading slash.
+            PathShape::Component | PathShape::EveryName => Mixed::RawOnly,
+            // At a named boundary **/name either matches or can
+            // still match below. Its negation never misses locally.
+            PathShape::RecursiveName if operator == CompareOp::Ne => Mixed::RawOnly,
+            _ => Mixed::Listed,
+        };
+        if operator == CompareOp::Eq && matches!(shape, PathShape::Anchored) {
+            self.prefix = self.proof;
+        }
     }
 
     fn join(self, right: Self, and: bool) -> Self {

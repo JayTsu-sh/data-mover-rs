@@ -185,6 +185,46 @@ impl AncestorDates<'_> {
     }
 }
 
+impl<'a> AncestorDates<'a> {
+    fn excludes(&mut self, condition: &'a FilterCondition, end: usize, day: i64) -> bool {
+        #[cfg(test)]
+        {
+            self.visited_nodes += 1;
+        }
+        match condition {
+            FilterCondition::DirDate { operator, epoch } => matches_date(*operator, *epoch, day),
+            FilterCondition::Path {
+                raw_value,
+                operator: CompareOp::Ne,
+                pattern_parts,
+                ..
+            } if pattern_parts.len() != 1 => self
+                .prefixes
+                .entry(raw_value)
+                .or_default()
+                .disjoint_through(&self.parent[..end], pattern_parts),
+            FilterCondition::Path {
+                raw_value,
+                operator,
+                ..
+            } => {
+                let start = self
+                    .starts
+                    .entry(raw_value)
+                    .or_insert_with(|| condition.first_subtree_match(self.parent));
+                // A named single component that will match below the current
+                // boundary cannot establish a negative subtree proof here.
+                if *operator == CompareOp::Ne {
+                    start.is_none()
+                } else {
+                    start.is_some_and(|start| start <= end)
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
 impl FilterASTNode {
     // A failed observation can bypass pruning. Only facts that exclude a whole
     // subtree at the SAME ancestor are inherited. Never synthesize its metadata.
@@ -204,45 +244,7 @@ impl FilterASTNode {
                     branches += 1;
                 }
             },
-            |condition, ()| {
-                #[cfg(test)]
-                {
-                    dates.visited_nodes += 1;
-                }
-                match condition {
-                    FilterCondition::DirDate { operator, epoch } => {
-                        matches_date(*operator, *epoch, day)
-                    }
-                    FilterCondition::Path {
-                        raw_value,
-                        operator: CompareOp::Ne,
-                        pattern_parts,
-                        ..
-                    } if pattern_parts.len() != 1 => dates
-                        .prefixes
-                        .entry(raw_value)
-                        .or_default()
-                        .disjoint_through(&dates.parent[..end], pattern_parts),
-                    FilterCondition::Path {
-                        raw_value,
-                        operator,
-                        ..
-                    } => {
-                        let start = dates
-                            .starts
-                            .entry(raw_value)
-                            .or_insert_with(|| condition.first_subtree_match(dates.parent));
-                        // A named single component that will match below the current
-                        // boundary cannot establish a negative subtree proof here.
-                        if *operator == CompareOp::Ne {
-                            start.is_none()
-                        } else {
-                            start.is_some_and(|start| start <= end)
-                        }
-                    }
-                    _ => false,
-                }
-            },
+            |condition, ()| dates.excludes(condition, end, day),
             |(), and, left, _| *left != and,
             |_, _, right| right,
         );
