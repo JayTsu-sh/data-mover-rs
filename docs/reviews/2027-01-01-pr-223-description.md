@@ -33,7 +33,7 @@
 
 ## Tracking
 
-- [#214](https://github.com/JayTsu-sh/data-mover-rs/issues/214) 覆盖缺失修改时间。访问时间 accessed 另行交付。
+- [#214](https://github.com/JayTsu-sh/data-mover-rs/issues/214) 覆盖缺失修改时间。访问时间 accessed 另行交付。本次不新增字段，库端修复无需等待 deepsync-rs 的 Web 字段接入。下游升级依赖时按下表校验已保存的过滤条件和重扫影响。新增 accessed 的入口需由 Web 和前端另行配套，本轮未验证下游部署。
 - [#219](https://github.com/JayTsu-sh/data-mover-rs/issues/219) 覆盖组合判断、剪枝及进度兼容。
 - [过滤契约](../../.claude/docs/filter-dsl.md) · [观察设计](../architecture/storage-transfer-architecture.md) · [前期验证记录](2027-01-01-pr-223-r10-fix.md)
 
@@ -58,11 +58,12 @@
 
 断点绑定有序表达式、语义版本和适用的分隔符规则。保留主线未受影响的 v2 键，受影响规则统一使用 v15。PR 中间版本 v3 至 v14 的断点需要重扫。解析树发生变化的配置即使仍为 v2，也可能需要重扫。详见[续扫兼容性](../../.claude/docs/filter-dsl.md#续扫兼容性)。
 
-- **版本变化**　黑名单 AND 下的 modified、任一 dir_date、纪元边界日期相等和不等比较、非纯正向路径白名单中 OR 下的路径、斜杠字符类及受影响的复合剪枝需重扫。单独排除 `modified > 7d` 或 `modified > 7d or type == file` 保留 v2。
+- **版本变化**　黑名单中与其他字段通过 AND 组合的 modified、任一 dir_date、纪元边界日期相等和不等比较、可能混合局部拒绝和整树拒绝的白名单 OR 路径、斜杠字符类及受影响的复合剪枝需重扫。单独排除 `modified > 7d` 或 `modified > 7d or type == file` 保留 v2。
+- **保留进度的组合**　仅比较修改时间的黑名单区间 `modified >= '2024-01-01' and modified < '2024-07-01'` 共用一次观察，保留 v2。白名单 `path != '[a-z]' or path == a` 也保留 v2。右侧换为 `name == a` 或 `path != '/'` 则需重扫。
 - **黑名单组合**　无白名单时，`path == keep or type == dir` 保留 v2。交换顺序后会在 keep 新增剪枝，必须重扫。若首项为 `path == '/'`，它也会覆盖无名根，后接 `or type == dir` 不改变剪枝。仅作用于文件的 `type == file and path == keep` 保留 v2，改用 `path == '*.log'` 则仍要隔离平台。
 - **两张列表同时使用路径**　白名单为 `path != keep`、黑名单为 `path == keep or type == dir` 时，首项已排除白名单能剪掉的子树，保留 v2。两边同时交换 `==` 与 `!=` 也保留。将黑名单的 `type == dir` 放到首位则需重扫。分析不证明任意两种 glob 等价。
 - **无名根**　黑名单为 `type == dir` 时，白名单 `name == '' and path == keep` 在具名目录上短路，根也不会被剪，保留 v2。把正向路径改为 `path != '/'` 会剪根，需重扫。
-- **独立 AND**　黑名单为 `type == dir` 时，白名单 `type == file and path == keep` 在目录上短路，保留 v2。交换为 `path == keep and type == file` 后会剪掉 drop，改为 v15。含 OR 的 `type == file and (path == keep or path == logs)` 也剪掉 drop，需重扫。
+- **独立 AND**　黑名单为 `type == dir` 时，白名单 `type == file and path == keep` 在目录上短路，保留 v2。交换为 `path == keep and type == file` 后会剪掉 drop，改为 v15。右支含目录日期时也会继续核对整树证据。例如白名单 `type == file and dir_date <= 20240301` 在目录 `20240501` 上从 (true, true, true) 变为 (true, false, false)。含 OR 的 `type == file and (path == keep or path == logs)` 也剪掉 drop，需重扫。
 - **跨平台**　两张列表中的 name、extension 和 path 只要有平台敏感 glob，就绑定分隔符规则，包括原本为 v2 的规则。旧键无法证明来源平台，升级时即使在原平台也需重扫。例如 S3 对象 `a\b.log` 能命中 Linux 上的 `name == '*.log'`，Windows 上的 glob 将反斜杠视为分隔符，无法命中。两端不得交换这类进度。普通名称及不含反斜杠的正向字符类如 `[a-z]` 本身不触发重扫。
 
 ## Architecture review

@@ -525,3 +525,29 @@ fn unpaired_date_quotes_return_a_filter_error() {
         }
     }
 }
+
+#[test]
+fn directory_field_domains_keep_date_evidence_after_a_type_miss() {
+    let rule = "type == file and dir_date <= 20240301";
+    for (path, descend) in [("20240501", false), ("20240101", true), ("drop", true)] {
+        assert_eq!(
+            decision(rule, None, path, "dir", None),
+            (true, descend, descend),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        decision(
+            "type == file and (path == keep and dir_date <= 20240301)",
+            None,
+            "drop",
+            "dir",
+            None
+        ),
+        (true, false, false)
+    );
+    assert_eq!(
+        decision("type == file and path == keep", None, "drop", "dir", None),
+        (true, true, true)
+    );
+}
