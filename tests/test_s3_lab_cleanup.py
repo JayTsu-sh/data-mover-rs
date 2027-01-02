@@ -472,6 +472,28 @@ class MultipartCleanupTests(unittest.TestCase):
                         self.assertEqual(calls[-(3 if single else 2):],
                                          ["ListObjectsV2"] + ["ListMultipartUploads"] * (2 if single else 1))
 
+    def test_sdk_rejects_explicit_errors_in_cleanup_evidence(self):
+        end = "<IsTruncated>false</IsTruncated>"
+        error = "<Error><Code>AccessDenied</Code><Message>private-detail</Message></Error>"
+        for api, tag, identity in (
+            ("ListObjectsV2", "Contents", ""),
+            ("ListObjectVersions", "Version", "<VersionId>v</VersionId>"),
+            ("ListMultipartUploads", "Upload", "<UploadId>u</UploadId>"),
+        ):
+            item = f"<{tag}><Key>{self.prefix}visible</Key>{identity}</{tag}>"
+            for single in (True, False):
+                for body in (error + item, item + "<Errors>" + error + "</Errors>"):
+                    with self.subTest(api=api, single=single, body=body):
+                        calls = []
+                        with self.assertRaisesRegex(SystemExit, "cleanup failed") as failure:
+                            self.sdk_cleanup(api, [end + body], calls, single=single)
+                        self.assertNotIn("private-detail", str(failure.exception))
+                        self.assertFalse({"DeleteObject", "DeleteObjects", "AbortMultipartUpload"} & set(calls))
+                with self.subTest(api=api, single=single, verify=True):
+                    pages = [end + error] if tag == "Upload" else [end, end + error]
+                    with self.assertRaisesRegex(SystemExit, "verify"):
+                        self.sdk_cleanup(api, pages, [], single=single, command="delete-prefix")
+
     def test_sdk_rejects_unrequested_listing_filters_before_mutation_and_on_recheck(self):
         end = "<IsTruncated>false</IsTruncated>"
         for api, tag, identity, field in (
@@ -783,7 +805,8 @@ class MultipartCleanupTests(unittest.TestCase):
         enabled = "<Status>Enabled</Status>"
         malformed = ("Enabled", f"<VersioningConfiguration>{enabled}</VersioningConfiguration>",
                      "<Status>other</Status>", "<Status/>", "<MfaDelete>Disabled</MfaDelete>",
-                     enabled * 2, "text" + enabled, enabled + "text")
+                     enabled * 2, "text" + enabled, enabled + "text",
+                     enabled + "<Error><Code>InternalError</Code></Error>")
         bodies = ["", "<html/>", '<VersioningConfiguration Status="Enabled"/>']
         bodies.extend(f"<VersioningConfiguration>{inner}</VersioningConfiguration>" for inner in malformed)
         for body in bodies:

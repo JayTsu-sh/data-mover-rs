@@ -1117,6 +1117,8 @@ to list and delete specific versions. It deletes versions
 (including the null version) and delete markers by ID, then checks the history again.
 The helper reads the next page before deleting a pagination marker. Unknown bucket
 status, malformed listings and truncated final checks fail cleanup.
+An explicit `Error` element invalidates the entire bucket versioning or
+listing response, even when HTTP status is 200 and other entries are valid.
 Any bucket or prefix echoed by the service must match the request on every page,
 including empty pages. Cleanup requests the full prefix without grouping or a
 start offset. The helper also checks for V1 cursors because V1 and V2 share the

@@ -180,6 +180,10 @@ def check_cleanup_response(model, http_response, *, bucket, **kwargs):
     root = ET.fromstring(http_response.content)
     if root.tag.split("}")[-1] != root_name:
         raise InvalidListing
+    # The SDK ignores error elements inside a successful response shape.
+    # A partial response cannot establish bucket mode, scope or absence.
+    if root.find(".//{*}Error") is not None:
+        raise InvalidListing("error in cleanup evidence")
     if model.name == "GetBucketVersioning":
         # Only an empty configuration confirms a never-versioned bucket.
         # The SDK silently drops unrecognized and nested status fields.
