@@ -471,6 +471,36 @@ class MultipartCleanupTests(unittest.TestCase):
                         self.assertEqual(calls[-(3 if single else 2):],
                                          ["ListObjectsV2"] + ["ListMultipartUploads"] * (2 if single else 1))
 
+    def test_sdk_rejects_duplicate_mutation_identities_before_applying_a_page(self):
+        end = "<IsTruncated>false</IsTruncated>"
+        for api, left, right, identifier in (
+            ("ListObjectsV2", "Contents", "Contents", ""),
+            ("ListObjectVersions", "Version", "Version", "VersionId"),
+            ("ListObjectVersions", "Version", "DeleteMarker", "VersionId"),
+            ("ListObjectVersions", "DeleteMarker", "DeleteMarker", "VersionId"),
+            ("ListMultipartUploads", "Upload", "Upload", "UploadId"),
+        ):
+            def entry(tag, key, value):
+                identity = f"<{identifier}>{value}</{identifier}>" if identifier else ""
+                return f"<{tag}><Key>{self.prefix}{key}</Key>{identity}</{tag}>"
+
+            a = entry(left, "object", "null")
+            b = entry(right, "object", "null")
+            distinct = entry(right, "object" if identifier else "different", "v2")
+            for single in (True, False):
+                for fields in (a + b, b + a):
+                    with self.subTest(api=api, single=single, fields=fields):
+                        calls = []
+                        with self.assertRaisesRegex(SystemExit, "cleanup failed"):
+                            self.sdk_cleanup(api, [end + distinct + fields], calls, single=single)
+                        self.assertFalse({"DeleteObject", "DeleteObjects", "AbortMultipartUpload"} & set(calls))
+                calls = []
+                self.sdk_cleanup(api, [end + a + distinct], calls, single=single)
+                if identifier == "UploadId":
+                    self.assertEqual(calls.count("AbortMultipartUpload"), 2)
+                else:
+                    self.assertEqual(calls.count("DeleteObject" if single else "DeleteObjects"), 2 if single else 1)
+
     def test_sdk_rejects_ambiguous_identity_before_mutating_any_entry(self):
         for api, entry, identifier in (("ListObjectsV2", "Contents", None),
                                        ("ListObjectVersions", "Version", "VersionId"),
@@ -686,24 +716,35 @@ class MultipartCleanupTests(unittest.TestCase):
                 self.assertEqual(s3.list_multipart_uploads.call_count, 2)
 
     def test_sdk_url_decoding_failure_preserves_previous_page_and_rechecks(self):
+        encoding = "<EncodingType>url</EncodingType>"
         for entry in ("Contents", "Version", "DeleteMarker"):
             versioned = entry != "Contents"
             api = "ListObjectVersions" if versioned else "ListObjectsV2"
             marker = (f"<NextKeyMarker>{self.prefix}a</NextKeyMarker><NextVersionIdMarker>v1</NextVersionIdMarker>"
                       if versioned else "<NextContinuationToken>more</NextContinuationToken>")
             version = "<VersionId>v1</VersionId>" if versioned else ""
-            encoding = "<EncodingType>url</EncodingType>"
             first = (f"{encoding}<IsTruncated>true</IsTruncated><{entry}><Key>{self.prefix}a%20b</Key>"
                      f"{version}</{entry}>{marker}")
-            bad = f"{encoding}<IsTruncated>false</IsTruncated><{entry}>{version}<Size>7</Size></{entry}>"
-            for pages in ([bad], [first, bad]):
-                with self.subTest(entry=entry, pages=len(pages)):
-                    calls = []
-                    with self.assertRaisesRegex(SystemExit, "cleanup failed"):
-                        self.sdk_cleanup(api, pages, calls)
-                    self.assertEqual(calls.count("DeleteObject"), len(pages) - 1)
-                    self.assertEqual(calls.count(api), len(pages) + 1)
-                    self.assertEqual(calls[-3:], ["ListObjectsV2", "ListMultipartUploads", "ListMultipartUploads"])
+            duplicate = f"<Key>{self.prefix}a</Key><Key>{self.prefix}b</Key>"
+            for fields in ("<Size>7</Size>", duplicate):
+                bad = f"{encoding}<IsTruncated>false</IsTruncated><{entry}>{version}{fields}</{entry}>"
+                for single in (True, False):
+                    for pages in ([bad], [first, bad]):
+                        with self.subTest(entry=entry, fields=fields, single=single, pages=len(pages)):
+                            calls = []
+                            with self.assertRaisesRegex(SystemExit, "cleanup failed"):
+                                self.sdk_cleanup(api, pages, calls, single=single)
+                            self.assertEqual(calls.count("DeleteObject" if single else "DeleteObjects"), len(pages) - 1)
+                            self.assertEqual(calls.count(api), len(pages) + 1)
+                            self.assertEqual(calls[-(3 if single else 2):],
+                                             ["ListObjectsV2"] + ["ListMultipartUploads"] * (2 if single else 1))
+
+        for field in ("Prefix", "Delimiter"):
+            calls = []
+            bad = encoding + "<IsTruncated>false</IsTruncated>" + f"<{field}>a</{field}>" * 2
+            with self.subTest(field=field), self.assertRaisesRegex(SystemExit, "verify objects"):
+                self.sdk_cleanup("ListObjectsV2", ["<IsTruncated>false</IsTruncated>", bad], calls)
+            self.assertEqual(calls[-2:], ["ListMultipartUploads", "ListMultipartUploads"])
 
     def test_versioning_response_must_confirm_bucket_mode_before_mutation(self):
         end = "<IsTruncated>false</IsTruncated>"

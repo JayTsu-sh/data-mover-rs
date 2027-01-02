@@ -1126,7 +1126,10 @@ to empty verification pages too. When present, `KeyCount`, `MaxKeys` and
 `MaxKeys` and `MaxUploads` must be positive and match the explicit request
 limit (one for empty checks).
 Each page must fit its reported limit. Versions and delete markers count
-together toward `MaxKeys`.
+together toward `MaxKeys`. Within each page, a key may occur only once in
+an ordinary object listing. Version and delete marker entries share a unique
+(key, version ID) identity. Multipart entries use (key, upload ID). Cleanup
+rejects repeated identities before mutating any entry from that page.
 Each listing keeps fixed-size cursor fingerprints for at most 1,024 pages.
 If the last permitted page is truncated, cleanup fails that listing before
 mutating that page, continues independent checks and allows a fresh retry.

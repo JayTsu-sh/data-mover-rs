@@ -139,6 +139,23 @@ def check_listing_xml(root, parsed, bucket):
                 raise InvalidListing("identifier mismatch")
 
 
+def check_url_decode_inputs(parsed, **kwargs):
+    # Operation-specific botocore handlers decode these strings before the
+    # general after-call hook. The XML parser can return lists for repeated
+    # scalar elements. Reject those before the decoder assumes a string.
+    if parsed.get("EncodingType") != "url":
+        return
+    for name in ("Prefix", "Delimiter", "StartAfter", "KeyMarker", "NextKeyMarker"):
+        if name in parsed and not isinstance(parsed[name], str):
+            raise InvalidListing("invalid encoded listing field")
+    if parsed.get("CommonPrefixes"):
+        raise InvalidListing
+    for field in ("Contents", "Versions", "DeleteMarkers"):
+        for item in parsed.get(field, []):
+            if not isinstance(item, dict) or not isinstance(item.get("Key"), str):
+                raise InvalidListing("invalid encoded key")
+
+
 def check_cleanup_response(model, http_response, *, bucket, **kwargs):
     # Botocore can return only ResponseMetadata for a 200 HTML/empty body,
     # and decodes unexpected boolean text as False. An absent versioning
@@ -212,6 +229,9 @@ def checked_page(page, prefix, fields):
         raise InvalidListing
     # Versions and delete markers share one MaxKeys budget.
     limit = page.get("MaxUploads" if fields == ("Uploads",) else "MaxKeys")
+    # Validate the entire page against the identities sent to the mutation
+    # API. Versions and delete markers share the same (key, version) space.
+    identities = set()
     items = []
     for field in fields:
         entries = page.get(field, [])
@@ -230,6 +250,10 @@ def checked_page(page, prefix, fields):
                 if not isinstance(item.get(identifier), str) or not item[identifier]:
                     raise InvalidListing
                 record[identifier] = item[identifier]
+            identity = (record["Key"], record.get("VersionId"), record.get("UploadId"))
+            if identity in identities:
+                raise InvalidListing("duplicate listing identity")
+            identities.add(identity)
             items.append(record)
     if page.get("KeyCount", len(items)) != len(items):
         raise InvalidListing
@@ -307,6 +331,8 @@ def verify_empty(page, prefix, fields, label, failures):
 
 
 def cleanup_prefix(s3, args):
+    for operation in ("ListObjectsV2", "ListObjectVersions"):
+        s3.meta.events.register_first(f"after-call.s3.{operation}", check_url_decode_inputs)
     s3.meta.events.register("after-call.s3", partial(check_cleanup_response, bucket=args.bucket))
     failures = Counter()
     prefixes = [args.prefix, *(args.prefix + key for key in args.upload_key)]
