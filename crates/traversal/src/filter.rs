@@ -19,6 +19,7 @@ use dates::{DateRequirement, Evaluation};
 mod dates;
 mod equivalence;
 mod pruning;
+pub(crate) use pruning::Binding as SelectionBinding;
 mod relative_time;
 mod selection;
 mod tree;

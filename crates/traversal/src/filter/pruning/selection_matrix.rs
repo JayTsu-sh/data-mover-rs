@@ -421,7 +421,7 @@ fn glob_separator_rebuilds_the_same_exclusion_across_dates() {
             let f = parse_filter_expression(&rule).assert_value("dated negative");
             assert_eq!(
                 FilterExpression::selection_binding(None, Some(&f)),
-                (15, Some(cfg!(windows)))
+                super::Binding::Separator
             );
             for path in [r"20240301\/20240101", r"20240301\/20240101/20240501"] {
                 let d = should_skip(
@@ -661,7 +661,7 @@ fn mixed_progress_requires_a_local_miss_and_a_proof_on_the_same_directory() {
                 .for_listing();
             assert_eq!(
                 FilterExpression::selection_binding(Some(&f), None),
-                (2, None),
+                super::Binding::Unchanged,
                 "{rule}"
             );
         }

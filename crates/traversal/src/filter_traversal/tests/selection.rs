@@ -1,9 +1,9 @@
 use super::*;
 
-type Expected = (u8, Option<bool>);
-const MAINLINE: Expected = (2, None);
-const CURRENT: Expected = (15, None);
-const TAGGED: Expected = (15, Some(cfg!(windows)));
+type Expected = SelectionBinding;
+const MAINLINE: Expected = Expected::Unchanged;
+const CURRENT: Expected = Expected::Current;
+const TAGGED: Expected = Expected::Separator;
 
 // These tables check classification only. The public keys and checkpoint
 // round trips below and in local_tests use independent, recorded values.

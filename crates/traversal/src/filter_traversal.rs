@@ -19,7 +19,9 @@
 //! settle, not for a timestamp to exist. Missing mtime stays permissive for includes and cannot
 //! prove an exclusion. Never treat an observation pending I/O as a final missing value.
 
-use crate::filter::{FilterExpression, FilterInput, parse_filter_expression, should_skip};
+use crate::filter::{
+    FilterExpression, FilterInput, SelectionBinding, parse_filter_expression, should_skip,
+};
 use crate::model::{EntryKind, MetadataFamily, MetadataRequirements};
 use crate::time_util::unix_nanos_to_secs;
 use crate::traversal::{TraversalCandidate, TraversalDecision, TraversalFilter};
@@ -55,12 +57,15 @@ fn selection_key(
     match_expressions: Option<&FilterExpression>,
     exclude_expressions: Option<&FilterExpression>,
 ) -> [u8; 32] {
-    let (version, separator) =
-        FilterExpression::selection_binding(match_expressions, exclude_expressions);
+    let binding = FilterExpression::selection_binding(match_expressions, exclude_expressions);
+    let version = match binding {
+        SelectionBinding::Unchanged => 2,
+        SelectionBinding::Current | SelectionBinding::Separator => 15,
+    };
     let mut hasher =
         blake3::Hasher::new_derive_key(&format!("data-mover DSL traversal filter v{version}"));
-    if let Some(windows) = separator {
-        hasher.update(&[u8::from(windows)]);
+    if binding == SelectionBinding::Separator {
+        hasher.update(&[u8::from(cfg!(windows))]);
     }
     hasher.update(FilterExpression::selection_repr(match_expressions).as_bytes());
     hasher.update(&[0]);

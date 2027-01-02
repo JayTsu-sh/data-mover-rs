@@ -415,8 +415,8 @@ impl Directories {
 
 // Only two semantic generations matter: unchanged mainline rules and current
 // rules. A platform-dependent glob always requires the current tagged key.
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-enum Binding {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Binding {
     #[default]
     Unchanged,
     Current,
@@ -503,45 +503,7 @@ impl DirectoryPlan {
                     Context::IncludeOr
                 }
             },
-            |condition, context| {
-                let binding = Binding::condition(condition, context);
-                if let FilterCondition::Path {
-                    operator,
-                    pattern,
-                    pattern_parts,
-                    ..
-                } = condition
-                {
-                    // On a full path miss the opposite comparison proves a
-                    // subtree hit. A leading exclusion already stopped there.
-                    let covered = matches!(excluded, Some(FilterCondition::Path {
-                        operator: other, pattern: first, ..
-                    }) if operator != other && pattern.as_str() == first.as_str());
-                    return Self {
-                        binding,
-                        may_match: Directories::BOTH,
-                        prune: if covered {
-                            Directories::default()
-                        } else {
-                            Directories {
-                                named: listed_path_effects(*operator, pattern, pattern_parts).1,
-                                root: path_rejects_root(*operator, pattern),
-                            }
-                        },
-                    };
-                }
-                // Missing mtime is permissive on includes. Only a guaranteed
-                // directory miss can make the next independent AND unreachable.
-                Self {
-                    binding,
-                    may_match: if matches!(condition, FilterCondition::Modified { .. }) {
-                        Directories::BOTH
-                    } else {
-                        condition.matching_directories()
-                    },
-                    ..Self::default()
-                }
-            },
+            |condition, context| Self::leaf(condition, context, excluded),
             |_, _, _, _| false,
             Self::join,
         );
@@ -549,6 +511,52 @@ impl DirectoryPlan {
             plan.binding = plan.binding.max(Binding::Current);
         }
         plan
+    }
+
+    fn leaf(
+        condition: &FilterCondition,
+        context: Context,
+        excluded: Option<&FilterCondition>,
+    ) -> Self {
+        let binding = Binding::condition(condition, context);
+        if let FilterCondition::Path {
+            operator,
+            pattern,
+            pattern_parts,
+            ..
+        } = condition
+        {
+            // On a full path miss the opposite comparison proves a
+            // subtree hit. A leading exclusion already stopped there.
+            let covered = matches!(
+                excluded,
+                Some(FilterCondition::Path { operator: other, pattern: first, .. })
+                    if operator != other && pattern.as_str() == first.as_str()
+            );
+            return Self {
+                binding,
+                may_match: Directories::BOTH,
+                prune: if covered {
+                    Directories::default()
+                } else {
+                    Directories {
+                        named: listed_path_effects(*operator, pattern, pattern_parts).1,
+                        root: path_rejects_root(*operator, pattern),
+                    }
+                },
+            };
+        }
+        // Missing mtime is permissive on includes. Only a guaranteed
+        // directory miss can make the next independent AND unreachable.
+        Self {
+            binding,
+            may_match: if matches!(condition, FilterCondition::Modified { .. }) {
+                Directories::BOTH
+            } else {
+                condition.matching_directories()
+            },
+            ..Self::default()
+        }
     }
 
     fn join(and: bool, left: Self, right: Self) -> Self {
@@ -592,7 +600,7 @@ impl DirectoryPlan {
 // Potential directory results for portable rules. A local match and a
 // partial path both hide a directory, but only a match short-circuits OR.
 // File-sensitive glob and date bindings always survive the directory fold.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Exclusion {
     binding: Binding,
     always_prunes: bool,
@@ -714,19 +722,11 @@ impl FilterExpression {
         }
     }
 
-    pub(crate) fn selection_binding(
-        include: Option<&Self>,
-        exclude: Option<&Self>,
-    ) -> (u8, Option<bool>) {
+    pub(crate) fn selection_binding(include: Option<&Self>, exclude: Option<&Self>) -> Binding {
         let plan = include
             .map(|expr| DirectoryPlan::include(expr, exclude.and_then(Self::first_exclusion)))
             .unwrap_or_default();
-        let binding = exclude.map_or(plan.binding, |expr| plan.with_exclude(expr));
-        match binding {
-            Binding::Unchanged => (2, None),
-            Binding::Current => (15, None),
-            Binding::Separator => (15, Some(cfg!(windows))),
-        }
+        exclude.map_or(plan.binding, |expr| plan.with_exclude(expr))
     }
 }
 
