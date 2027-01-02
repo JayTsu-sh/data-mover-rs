@@ -1170,7 +1170,7 @@ impl FilterParser {
     }
 }
 
-// 主结构
+/// 已解析的过滤表达式。保留条件顺序，供 [`should_skip`] 评估条目和判断子树是否可剪枝。
 #[derive(Clone)]
 pub struct FilterExpression {
     root: Arc<FilterASTNode>,
@@ -1191,7 +1191,7 @@ impl fmt::Debug for FilterExpression {
     }
 }
 
-/// 表达式中出现过的、需要在评估前先取得的元数据字段。见 [`FilterExpression::referenced_fields`]。
+/// 表达式引用的元数据字段。观察完成后，字段值仍可能缺失。见 [`FilterExpression::referenced_fields`]。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ReferencedFields {
     /// 出现了 `modified` 条件。
@@ -1360,9 +1360,10 @@ impl FilterExpression {
 
     /// 报告表达式引用了哪些需要额外元数据的字段。
     ///
-    /// 白名单中的 `modified` 与 `size` 在 `FilterInput` 里缺失时会产生 `LazyMatch`，而 `LazyMatch`
-    /// 会被 `AND` / `OR` 吸收 (`Match & Lazy = Match`)，所以“字段缺失时先评估一次”得到的
-    /// 三元组既不是上界也不是下界。调用方必须在拿到这些字段之前**完全不使用**评估结果。
+    /// 待补查时不能用临时缺值决定交付或剪枝。调用方应等所选观察完成，再按最终结果评估。
+    /// 例如 `InlineOnly` 未提供修改时间时，最终的 `None` 使白名单 `modified` 条件返回
+    /// `LazyMatch`，黑名单的该条件不命中。删除标记缺少大小时，`size` 条件返回 `LazyMatch`。
+    /// 其他条件仍按表达式组合，单个缺值不能决定整个表达式的结果。
     #[must_use]
     pub fn referenced_fields(&self) -> ReferencedFields {
         self.root.fold(

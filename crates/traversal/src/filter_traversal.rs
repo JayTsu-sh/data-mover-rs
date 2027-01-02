@@ -43,7 +43,7 @@ pub struct DslTraversalFilter {
     time_anchor: Option<i64>,
 }
 
-/// 有序表达式及 DSL 语义版本的指纹；相同输入和评估时间下，相同指纹产生相同决策。
+/// 有序表达式及 DSL 语义版本的指纹。相同指纹对相同遍历候选和评估时间产生相同决策。
 /// The ordered AST representation spells out every condition, operator, value and glob, and keeps
 /// a relative time such as `modified < 7d` relative. A new DSL version may spell a tree differently;
 /// a checkpoint then refuses to resume, which is the safe direction.
@@ -109,6 +109,7 @@ impl DslTraversalFilter {
 
     /// 不含本轮时间的有序遍历策略指纹；包含 DSL 版本及包含／排除两棵语法树。
     /// 保留表达式顺序与目录剪枝语义，不把布尔等价当作遍历等价。
+    /// 适用范围是 [`TraversalCandidate`] 的相对路径，不包括带前导斜杠的原始过滤输入。
     #[must_use]
     pub const fn selection_key(&self) -> &[u8; 32] {
         &self.selection_key
