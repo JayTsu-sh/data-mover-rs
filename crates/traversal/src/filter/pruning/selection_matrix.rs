@@ -710,3 +710,41 @@ fn mixed_progress_requires_a_local_miss_and_a_proof_on_the_same_directory() {
         );
     }
 }
+
+#[test]
+fn calendar_pruning_and_path_globs_disagree_on_invalid_january_names() {
+    for (rule, expected) in [
+        (
+            "path == '**/2024-*'",
+            [(true, true), (true, true), (true, true)],
+        ),
+        (
+            "path == '**/2024-01-*'",
+            [(true, true), (false, true), (true, true)],
+        ),
+        (
+            "dir_date >= 20240201",
+            [(false, false), (true, true), (true, true)],
+        ),
+    ] {
+        let f = parse_filter_expression(rule).assert_value("filter");
+        for (dir, (emit, descend)) in ["2024-01-31", "2024-02-29", "2024-01-99"]
+            .into_iter()
+            .zip(expected)
+        {
+            let input = FilterInput {
+                file_path: Some(dir),
+                file_name: Some(dir),
+                file_type: Some("dir"),
+                ..Default::default()
+            };
+            let (skip, scan, _) = should_skip(Some(&f), None, input, Some(0));
+            assert_eq!((!skip, scan), (emit, descend), "{rule} {dir}");
+            assert_eq!(
+                reaches_file(&f, None, &format!("{dir}/item"), None),
+                emit,
+                "{rule} {dir}/item"
+            );
+        }
+    }
+}
