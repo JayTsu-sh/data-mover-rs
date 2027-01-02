@@ -862,6 +862,43 @@ socket.getaddrinfo = resolve
         self.assertIn("observation=failure", output.read_text())
         self.assertIn("cleanup=success", output.read_text())
 
+    def test_shared_cancellation_during_cleanup_launch(self):
+        output = self.home / "output"
+        env = self.shared_observation_env(output)
+        # Interrupt argument expansion, then the interval after the initial
+        # cancellation check but before the supervisor can receive signals.
+        script = """
+        dirname() {
+            /usr/bin/dirname "$@"
+            if [[ $STAGE == resolve && ${FUNCNAME[1]:-} == cleanup ]]; then
+                touch "$HOME/cancelled"
+                kill -TERM -- "-$$"
+            fi
+        }
+        mkfifo() {
+            /usr/bin/mkfifo "$@" || return 1
+            if [[ $STAGE == launch ]]; then
+                touch "$HOME/cancelled"
+                kill -TERM -- "-$$"
+            fi
+        }
+        export -f dirname mkfifo
+        exec "$@"
+        """
+        for stage in ("resolve", "launch"):
+            with self.subTest(stage=stage):
+                for name in ("nn1", "nn2", "cancelled", "output"):
+                    (self.home / name).unlink(missing_ok=True)
+                result = subprocess.run(["bash", "-c", script, "_", HA, self.run_id],
+                                        env=dict(env, FAIL_QUERY="0", STAGE=stage, RUNNER_TEMP=str(self.home)),
+                                        cwd=ROOT, start_new_session=True, capture_output=True, text=True, timeout=12)
+                self.assertTrue((self.home / "cancelled").exists(), result)
+                self.assertEqual(result.returncode, 143, result)
+                self.assertFalse((self.home / "deleted").exists())
+                self.assertIn("observation=success", output.read_text())
+                self.assertIn("cleanup=skipped", output.read_text())
+                self.assertFalse(list(self.home.glob("hdfs-ha-observer.*")))
+
     def test_shared_cancellation_during_cleanup_keeps_observation(self):
         output = self.home / "output"
         env = self.shared_observation_env(output)

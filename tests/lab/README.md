@@ -24,8 +24,10 @@ The Linux runner uses `cleanup-timeout.py` to hold the lock while the cleanup
 command runs in its own process group. On timeout or cancellation the supervisor
 sends TERM to the group. When the leader exits or the grace period expires,
 it kills remaining group members before reaping the leader. The shared tunnel
-owns teardown of its separate child group. If shared HA observation is interrupted
-before cleanup starts, the controller records skipped cleanup. If cleanup is
+owns teardown of its separate child group. The shared HA controller authorizes
+cleanup through a private FIFO after starting the child. The child waits up to
+five seconds for permission. If cancellation precedes authorization, the
+controller records skipped cleanup. If cleanup is
 already running, it preserves the completed observation and reports the cleanup
 result separately. In both cases the maintenance workflow retries cleanup under
 a fresh tunnel. A successful retry preserves the original failure.

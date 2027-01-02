@@ -45,6 +45,36 @@ interrupted=false
 before=
 after=
 
+run_shared_cleanup() {
+  local gate supervisor result=0
+  # A signal sent before fork cannot reach the new supervisor. Authorize
+  # startup only after the child has joined the tunnel's process group.
+  mkfifo "$local_root/start" || return 1
+  exec {gate}<>"$local_root/start" || return 1
+  (
+    trap - TERM HUP
+    read -r -t 5 -u "$gate" decision && [[ "$decision" == start ]] || exit 1
+    exec {gate}>&-
+    exec "$@"
+  ) &
+  supervisor=$!
+  if [[ "$interrupted" == true ]]; then
+    outcome=skipped
+    printf 'cancel\n' >&"$gate"
+  else
+    printf 'start\n' >&"$gate"
+  fi
+  exec {gate}>&-
+  # An interrupted wait can return before the supervisor has reaped its group.
+  wait "$supervisor" || result=$?
+  if [[ "$interrupted" == true ]] && kill -0 "$supervisor" 2>/dev/null; then
+    trap '' TERM INT HUP
+    kill -TERM "$supervisor" 2>/dev/null || true
+    wait "$supervisor" || result=$?
+  fi
+  return "$result"
+}
+
 cleanup() {
   local status=$? cleanup_status=0
   # Once finalization starts, a second exit would bypass the observation
@@ -66,13 +96,17 @@ cleanup() {
       fi
     fi
   fi
-  # The shared tunnel is shutting down on interruption. Its 230 s watchdog
-  # could kill a newly started supervisor before its 300 s deadline. Reconcile
-  # under a fresh tunnel instead. Dedicated recovery still runs before cleanup.
+  # The tunnel watchdog can kill the controller before the 300 s cleanup
+  # deadline. A cancelled shared run must reconcile under a fresh tunnel.
+  local lab_dir
+  lab_dir="$(dirname "$0")" || cleanup_status=$?
+  local -a command=("$lab_dir/cleanup-timeout.py" --grace 5 300 "$lab_dir/cleanup-run.sh" "$run_id" --hdfs-only)
   if (( cleanup_status != 0 )) || [[ "$mode" == shared && "$interrupted" == true ]]; then
     outcome=skipped
+  elif [[ "$mode" == dedicated ]]; then
+    "${command[@]}" || cleanup_status=$?
   else
-    "$(dirname "$0")/cleanup-timeout.py" --grace 5 300 "$(dirname "$0")/cleanup-run.sh" "$run_id" --hdfs-only || cleanup_status=$?
+    run_shared_cleanup "${command[@]}" || cleanup_status=$?
   fi
   rm -r -- "$local_root" || cleanup_status=$?
   if [[ -n "${HDFS_HA_OUTPUT:-}" ]]; then
