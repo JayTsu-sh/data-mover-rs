@@ -381,16 +381,21 @@ fn glob_separator_preserves_directory_emission_and_failed_parent_proofs() {
     }
 }
 
+fn segments(pat: &str) -> Vec<super::PathSegment> {
+    use super::super::{PathSegment, split_glob_components};
+    split_glob_components(pat)
+        .into_iter()
+        .map(|s| PathSegment(glob::Pattern::new(&s).assert_value("segment")))
+        .collect::<Vec<_>>()
+}
+
 #[test]
 fn glob_separator_incremental_proofs_equal_a_fresh_check() {
-    use super::super::{FixedPrefix, PathSegment, split_glob_components};
+    use super::super::FixedPrefix;
     for pat in [
         "*/x/*", "*/x/?*", "*/x/**/f", "*/x", "*/*/*", "*/x//*/f", "a/x/*/**",
     ] {
-        let parts = split_glob_components(pat)
-            .into_iter()
-            .map(|s| PathSegment(glob::Pattern::new(&s).assert_value("segment")))
-            .collect::<Vec<_>>();
+        let parts = segments(pat);
         for path in [
             "a//20240101/next",
             "a///20240101/next",
@@ -443,13 +448,10 @@ fn glob_separator_rebuilds_the_same_exclusion_across_dates() {
 
 #[test]
 fn glob_separator_empty_components_need_a_name_to_confirm_disjointness() {
-    use super::super::{FixedPrefix, PathSegment, split_glob_components};
+    use super::super::FixedPrefix;
 
     for (pat, named_confirms) in [("*/x", false), ("*/x/*", false), ("*/x/**/f", true)] {
-        let parts = split_glob_components(pat)
-            .into_iter()
-            .map(|s| PathSegment(glob::Pattern::new(&s).assert_value("segment")))
-            .collect::<Vec<_>>();
+        let parts = segments(pat);
         // Exercise the proof itself on every platform, even where the
         // public entry point normalizes away trailing storage separators.
         let mut cursor = FixedPrefix::default();

@@ -585,6 +585,22 @@ async fn check_progress(
     Ok(())
 }
 
+async fn check_both_directions(
+    root: &Path,
+    order: TraversalOrder,
+    make: impl Fn() -> DslTraversalFilter,
+    original: &str,
+    expected: Option<&[&str]>,
+) -> io::Result<()> {
+    let recorded = || {
+        let mut filter = make();
+        filter.selection_key = recorded_key(original);
+        filter
+    };
+    check_progress(root, order, recorded(), make(), expected).await?;
+    check_progress(root, order, make(), recorded(), expected).await
+}
+
 #[tokio::test]
 async fn glob_separator_refuses_foreign_and_untagged_progress_in_both_directions() -> io::Result<()>
 {
@@ -600,13 +616,7 @@ async fn glob_separator_refuses_foreign_and_untagged_progress_in_both_directions
             "1eb8790a46a218a2f29c1768b006d1eaa108b6298f77c744bb138b6e214cb368"
         };
         for original in [super::recorded::LOG_NAMES, foreign] {
-            let other = || {
-                let mut f = make();
-                f.selection_key = recorded_key(original);
-                f
-            };
-            check_progress(root.path(), order, other(), make(), None).await?;
-            check_progress(root.path(), order, make(), other(), None).await?;
+            check_both_directions(root.path(), order, make, original, None).await?;
         }
         check_progress(root.path(), order, make(), make(), Some(&["keep/test.log"])).await?;
     }
@@ -677,13 +687,7 @@ async fn selection_keys_follow_directory_short_circuit_across_mainline_progress(
             ),
         ] {
             let make = || DslTraversalFilter::parse(include, Some(exclude)).assert_value("filter");
-            let original_filter = || {
-                let mut before = make();
-                before.selection_key = recorded_key(original);
-                before
-            };
-            check_progress(root.path(), order, original_filter(), make(), expected).await?;
-            check_progress(root.path(), order, make(), original_filter(), expected).await?;
+            check_both_directions(root.path(), order, make, original, expected).await?;
         }
     }
     Ok(())

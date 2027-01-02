@@ -622,27 +622,85 @@ async fn filter_rechecks_ancestor_date_after_parent_observation_failure() {
     }
 }
 
+struct DatedNamespace;
+#[async_trait]
+impl Namespace for DatedNamespace {
+    fn list(&self, request: ListRequest) -> ListingStream {
+        let rows = match request.path.as_str() {
+            "" => vec![
+                descriptor("20240101", EntryKind::Directory),
+                descriptor("20240601", EntryKind::Directory),
+            ],
+            "20240101" => vec![descriptor("20240101/20240501", EntryKind::Directory)],
+            _ => Vec::new(),
+        };
+        entries(&request.path, rows)
+    }
+}
+async fn check_date_resume(
+    rule: &str,
+    prune: bool,
+    order: crate::traversal::TraversalOrder,
+    filter: &Arc<crate::DslTraversalFilter>,
+    fail: bool,
+) {
+    use super::resume::{assert_no_loss, checkpoints, entry_paths, every_chance};
+    let make = || {
+        request(tokio_util::sync::CancellationToken::new())
+            .order(order)
+            .filter(filter.clone())
+    };
+    let source = StorageTraversalSource::with_roles(
+        Arc::new(DatedNamespace),
+        Arc::new(FailingAt {
+            path: if fail { "20240101" } else { "absent" },
+            inner: CountingMetadata::new(),
+        }),
+    );
+    let (items, outcome) =
+        super::events::drain(source.traverse(make().resumable(every_chance()))).await;
+    let mut paths = entry_paths(&items);
+    paths.sort();
+    let mut expected = vec!["20240601".to_owned()];
+    if !prune {
+        expected.insert(0, "20240101/20240501".to_owned());
+    }
+    assert_eq!(paths, expected, "{rule} {order:?} fail={fail}");
+    let TraversalOutcome::Completed(done) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(done.totals.is_balanced());
+    crate::filter_traversal::assert_session_paths(&paths, done.totals.emitted);
+    assert_eq!(done.totals.failed_children, u64::from(fail));
+    assert_eq!(done.totals.pruned_dirs, u64::from(prune));
+    assert_eq!(
+        items
+            .iter()
+            .any(|item| matches!(item, TraversalItem::Failure(f) if f.path.as_str() == "20240101")),
+        fail
+    );
+    let saved = checkpoints(&items);
+    assert_ne!(saved.len(), 0, "{rule} {order:?} fail={fail}");
+    let full = expected.into_iter().collect();
+    for (index, checkpoint) in saved {
+        let (suffix, resumed) =
+            super::events::drain(source.traverse(make().resume_from(checkpoint))).await;
+        let TraversalOutcome::Completed(completion) = resumed else {
+            panic!("{resumed:?}")
+        };
+        assert!(completion.totals.is_balanced());
+        let mut tail = entry_paths(&suffix);
+        tail.sort();
+        crate::filter_traversal::assert_session_paths(&tail, completion.totals.emitted);
+        assert_no_loss(&entry_paths(&items[..index]), &tail, &full, rule);
+    }
+}
+
 #[tokio::test]
 async fn filter_date_exclusions_survive_failed_observations_and_resume()
 -> Result<(), Box<dyn std::error::Error>> {
-    use super::resume::{assert_no_loss, checkpoints, entry_paths, every_chance};
     use crate::traversal::TraversalOrder;
 
-    struct Dated;
-    #[async_trait]
-    impl Namespace for Dated {
-        fn list(&self, request: ListRequest) -> ListingStream {
-            let rows = match request.path.as_str() {
-                "" => vec![
-                    descriptor("20240101", EntryKind::Directory),
-                    descriptor("20240601", EntryKind::Directory),
-                ],
-                "20240101" => vec![descriptor("20240101/20240501", EntryKind::Directory)],
-                _ => Vec::new(),
-            };
-            entries(&request.path, rows)
-        }
-    }
     for (rule, prune) in [
         (
             "(path == '/' and dir_date <= 20240301) or modified < 7d",
@@ -673,51 +731,8 @@ async fn filter_date_exclusions_survive_failed_observations_and_resume()
             crate::DslTraversalFilter::parse(None, Some(rule))?.with_time_anchor(1_800_000_010),
         );
         for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
-            let make = || {
-                request(tokio_util::sync::CancellationToken::new())
-                    .order(order)
-                    .filter(filter.clone())
-            };
             for fail in [false, true] {
-                let source = StorageTraversalSource::with_roles(
-                    Arc::new(Dated),
-                    Arc::new(FailingAt {
-                        path: if fail { "20240101" } else { "absent" },
-                        inner: CountingMetadata::new(),
-                    }),
-                );
-                let (items, outcome) =
-                    super::events::drain(source.traverse(make().resumable(every_chance()))).await;
-                let mut paths = entry_paths(&items);
-                paths.sort();
-                let mut expected = vec!["20240601".to_owned()];
-                if !prune {
-                    expected.insert(0, "20240101/20240501".to_owned());
-                }
-                assert_eq!(paths, expected, "{rule} {order:?} fail={fail}");
-                let TraversalOutcome::Completed(done) = outcome else {
-                    panic!("{outcome:?}")
-                };
-                assert!(done.totals.is_balanced());
-                crate::filter_traversal::assert_session_paths(&paths, done.totals.emitted);
-                assert_eq!(done.totals.failed_children, u64::from(fail));
-                assert_eq!(done.totals.pruned_dirs, u64::from(prune));
-                assert_eq!(items.iter().any(|item| matches!(item, TraversalItem::Failure(f) if f.path.as_str() == "20240101")),fail);
-                let saved = checkpoints(&items);
-                assert_ne!(saved.len(), 0, "{rule} {order:?} fail={fail}");
-                let full = expected.into_iter().collect();
-                for (index, checkpoint) in saved {
-                    let (suffix, resumed) =
-                        super::events::drain(source.traverse(make().resume_from(checkpoint))).await;
-                    let TraversalOutcome::Completed(completion) = resumed else {
-                        panic!("{resumed:?}")
-                    };
-                    assert!(completion.totals.is_balanced());
-                    let mut tail = entry_paths(&suffix);
-                    tail.sort();
-                    crate::filter_traversal::assert_session_paths(&tail, completion.totals.emitted);
-                    assert_no_loss(&entry_paths(&items[..index]), &tail, &full, rule);
-                }
+                check_date_resume(rule, prune, order, &filter, fail).await;
             }
         }
     }
