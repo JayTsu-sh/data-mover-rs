@@ -69,9 +69,11 @@ LISTING_ENTRIES = {
     "DeleteMarker": ("DeleteMarkers", "VersionId"),
     "Upload": ("Uploads", "UploadId"),
 }
-UNREQUESTED_FILTERS = ("Delimiter", "StartAfter")
+# ListObjects and ListObjectsV2 share the ListBucketResult root. The V2
+# decoder silently discards V1 cursors, so check all unused controls on the wire.
+UNUSED_LISTING_CONTROLS = ("Delimiter", "StartAfter", "Marker", "NextMarker")
 ROOT_FIELDS = {
-    *LISTING_ENTRIES, *UNREQUESTED_FILTERS, *CURSOR_FIELDS, *("Next" + name for name in CURSOR_FIELDS),
+    *LISTING_ENTRIES, *UNUSED_LISTING_CONTROLS, *CURSOR_FIELDS, *("Next" + name for name in CURSOR_FIELDS),
     "EncodingType", "Bucket", "Name", "Prefix", "IsTruncated", "KeyCount", "MaxKeys", "MaxUploads",
 }
 
@@ -108,9 +110,8 @@ def check_listing_xml(root, parsed, bucket):
     # The SDK drops unmodeled fields and can truncate mixed content to the
     # first text node. Validate structure before trusting decoded identifiers.
     check_listing_structure(root)
-    # Cleanup always requests the full prefix without grouping or a lower
-    # bound. Some endpoints echo unused filters as empty XML elements.
-    for field in UNREQUESTED_FILTERS:
+    # Only empty echoes are compatible with an unfiltered prefix listing.
+    for field in UNUSED_LISTING_CONTROLS:
         if scalar(root, field):
             raise InvalidListing("response scope mismatch")
     encoding = scalar(root, "EncodingType")
@@ -151,7 +152,7 @@ def check_url_decode_inputs(parsed, **kwargs):
     # scalar elements. Reject those before the decoder assumes a string.
     if parsed.get("EncodingType") != "url":
         return
-    for name in ("Prefix", *UNREQUESTED_FILTERS, "KeyMarker", "NextKeyMarker"):
+    for name in ("Prefix", *UNUSED_LISTING_CONTROLS, "KeyMarker", "NextKeyMarker"):
         if name in parsed and not isinstance(parsed[name], str):
             raise InvalidListing("invalid encoded listing field")
     if parsed.get("CommonPrefixes"):

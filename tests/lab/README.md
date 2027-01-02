@@ -1119,8 +1119,10 @@ The helper reads the next page before deleting a pagination marker. Unknown buck
 status, malformed listings and truncated final checks fail cleanup.
 Any bucket or prefix echoed by the service must match the request on every page,
 including empty pages. Cleanup requests the full prefix without grouping or a
-start offset. Each of `Delimiter` and `StartAfter` may be absent or appear once
-as an empty root-level field. The helper checks both bucket fields in the original XML
+start offset. The helper also checks for V1 cursors because V1 and V2 share the
+`ListBucketResult` root. Each unused field (`Delimiter`, `StartAfter`, `Marker`,
+`NextMarker`) may be absent or appear once as an empty root-level field.
+The helper checks both bucket fields in the original XML
 because the SDK can omit unmodeled fields. It compares the decoded prefix
 with the request. Each entry must have one nonempty text key and, where
 applicable, one text version or upload ID. For URL-encoded listings, the

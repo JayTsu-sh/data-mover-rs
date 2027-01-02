@@ -477,6 +477,8 @@ class MultipartCleanupTests(unittest.TestCase):
         for api, tag, identity, field in (
             ("ListObjectsV2", "Contents", "", "Delimiter"),
             ("ListObjectsV2", "Contents", "", "StartAfter"),
+            ("ListObjectsV2", "Contents", "", "Marker"),
+            ("ListObjectsV2", "Contents", "", "NextMarker"),
             ("ListObjectVersions", "Version", "<VersionId>v</VersionId>", "Delimiter"),
             ("ListMultipartUploads", "Upload", "<UploadId>u</UploadId>", "Delimiter"),
         ):
