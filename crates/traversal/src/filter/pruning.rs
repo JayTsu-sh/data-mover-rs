@@ -586,6 +586,7 @@ impl DirectoryPlan {
 #[derive(Default)]
 struct Exclusion {
     binding: Binding,
+    always_prunes: bool,
     subtree: Directories,
     local: Directories,
     partial: Directories,
@@ -612,16 +613,15 @@ impl Exclusion {
         // key. Their only partial match is at the unnamed root.
         let root = pattern.matches_with("", super::GLOB_MATCH_OPTIONS);
         let positive = *operator == CompareOp::Eq;
+        let shape = PathShape::of(pattern_parts, unavailable_in_class);
         let named = if positive {
             pattern_parts.is_empty() || possible_path_match(pattern.as_str(), pattern_parts)
         } else {
-            !matches!(
-                PathShape::of(pattern_parts, unavailable_in_class),
-                PathShape::Universal | PathShape::EveryName
-            )
+            !matches!(shape, PathShape::Universal | PathShape::EveryName)
         };
         Self {
             binding,
+            always_prunes: positive && shape == PathShape::Universal,
             subtree: Directories {
                 named,
                 root: positive && root,
@@ -641,9 +641,17 @@ impl Exclusion {
     fn join(and: bool, left: Self, right: Self) -> Self {
         let binding = left.binding.max(right.binding);
         if !and {
+            // Even an unreachable branch retains its expression binding.
+            if left.always_prunes {
+                return Self { binding, ..left };
+            }
             // An earlier local hit used to skip a later subtree proof.
+            if right.always_prunes && !left.local.any() && !left.changed.any() {
+                return Self { binding, ..right };
+            }
             return Self {
                 binding,
+                always_prunes: false,
                 subtree: left.subtree.union(right.subtree),
                 local: left.local.union(right.local),
                 partial: left.partial.union(right.partial),
@@ -666,6 +674,7 @@ impl Exclusion {
             .union(right.partial.intersect(left.matched()));
         Self {
             binding,
+            always_prunes: left.always_prunes && right.always_prunes,
             subtree: left.subtree.intersect(right.subtree),
             local: left.local.intersect(right.local).union(mixed),
             partial,

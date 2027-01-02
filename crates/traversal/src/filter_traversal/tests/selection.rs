@@ -594,3 +594,49 @@ fn mainline_exclusion_order_preserves_only_unchanged_subtree_decisions() {
         );
     }
 }
+
+#[test]
+fn mainline_universal_left_path_settles_the_whole_exclusion() {
+    // The first operand covers every directory, even the unnamed root.
+    for (include, exclude, original) in [
+        (
+            Some("path == keep"),
+            "path == '/' or type == dir",
+            "3020bf111fb36a8b57d663df1f6202009dc4b5099c4966aaf1d307d7cc6257f0",
+        ),
+        (
+            None,
+            "path == '/' or (type == dir and path == keep)",
+            "7d786be352c906975fb33705a636533bae4b094746fbf4549b6aff12777efa65",
+        ),
+        (
+            None,
+            "path == '**' or type == dir or path == keep",
+            "b77129bb51b312eca94b455e5d536b152f708907a5ddc3492f151b95b68fdfaf",
+        ),
+        (
+            Some("path == keep"),
+            "path == '**/*' or name == drop",
+            "6bcbda55aaa0e546a0ee020c786b2e18f02334d714df9521a75639ebcd78cae0",
+        ),
+    ] {
+        let f = filter(include, Some(exclude));
+        assert_eq!(
+            blake3::Hash::from(*f.selection_key()).to_hex().as_str(),
+            original,
+            "{exclude}"
+        );
+        for path in ["", "keep", "drop"] {
+            assert_eq!(
+                decide(&f, path, EntryKind::Directory, None, None),
+                (false, false, false)
+            );
+        }
+    }
+    assert_binding(&filter(None, Some("type == dir or path == '/'")), CURRENT);
+    assert_binding(&filter(None, Some("type == dir and path == '/'")), CURRENT);
+    assert_binding(
+        &filter(None, Some("path == '/' or name == '*.log'")),
+        TAGGED,
+    );
+}
