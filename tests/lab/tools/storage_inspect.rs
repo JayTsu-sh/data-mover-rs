@@ -205,10 +205,8 @@ mod tests {
             cancel.cancelled().await;
             Err(std::io::Error::other("read cancelled").into())
         };
-        let error = cancel_read(&cancel, read, Duration::from_secs(2))
-            .await
-            .unwrap_err();
-        assert!(error.is::<std::io::Error>());
+        let result = cancel_read(&cancel, read, Duration::from_secs(2)).await;
+        assert!(result.is_err_and(|error| error.is::<std::io::Error>()));
     }
 
     #[tokio::test]
@@ -219,9 +217,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             Err("late cancellation".into())
         };
-        let error = cancel_read(&cancel, read, Duration::from_millis(5))
-            .await
-            .unwrap_err();
-        assert_eq!(error.to_string(), "read exceeded cancellation deadline");
+        let result = cancel_read(&cancel, read, Duration::from_millis(5)).await;
+        assert!(
+            result.is_err_and(|error| error.to_string() == "read exceeded cancellation deadline")
+        );
     }
 }
