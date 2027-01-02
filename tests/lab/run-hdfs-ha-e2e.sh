@@ -41,6 +41,7 @@ local_root="$(mktemp -d "${RUNNER_TEMP:-/tmp}/hdfs-ha-observer.XXXXXXXX")"
 ready="$local_root/ready"
 stop="$local_root/stop"
 observer_pid=
+interrupted=false
 before=
 after=
 
@@ -62,12 +63,13 @@ cleanup() {
       fi
     fi
   fi
-  # Leave the fixture intact while restoration is pending. The normal cleanup
-  # entry point also checks for outstanding service recovery receipts.
-  if (( cleanup_status == 0 )); then
-    "$(dirname "$0")/cleanup-timeout.py" --grace 5 300 "$(dirname "$0")/cleanup-run.sh" "$run_id" --hdfs-only || cleanup_status=$?
-  else
+  # The shared tunnel is shutting down on interruption. Its 230 s watchdog
+  # could kill a newly started supervisor before its 300 s deadline. Reconcile
+  # under a fresh tunnel instead. Dedicated recovery still runs before cleanup.
+  if (( cleanup_status != 0 )) || [[ "$mode" == shared && "$interrupted" == true ]]; then
     outcome=skipped
+  else
+    "$(dirname "$0")/cleanup-timeout.py" --grace 5 300 "$(dirname "$0")/cleanup-run.sh" "$run_id" --hdfs-only || cleanup_status=$?
   fi
   rm -r -- "$local_root" || cleanup_status=$?
   if [[ -n "${HDFS_HA_OUTPUT:-}" ]]; then
@@ -83,7 +85,7 @@ cleanup() {
   exit "$cleanup_status"
 }
 trap cleanup EXIT
-trap 'exit 143' TERM INT HUP
+trap 'interrupted=true; exit 143' TERM INT HUP
 
 source .claude/skills/_shared/cargo_examples.sh
 cargo_build_examples --locked hdfs_ha_probe

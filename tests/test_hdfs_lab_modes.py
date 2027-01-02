@@ -761,6 +761,47 @@ socket.getaddrinfo = resolve
                     rejected = json.loads((retry / f"{run}-evidence.json").read_text())
                     self.assertEqual(rejected["outcome"], "failed")
 
+    def test_shared_cancellation_leaves_cleanup_to_fresh_tunnel(self):
+        # The pinned tunnel signals the controller's process group, then kills
+        # it after 230 s. A new 300 s cleanup cannot start in that interval.
+        site = self.home / "hdfs-site.xml"
+        site.write_text(site.read_text().replace("hdfs-ha", "hdfscluster"))
+        report = self.home / "report"
+        order = self.home / "order"
+        run = "release-ha-123-1"
+        env = dict(self.env, LAB_HDFS_MODE="shared", RUN_ID=run, HDFS_HA_OUTPUT=str(report),
+                   LAB_HDFS_LOCATION="hdfs://ci@hdfscluster/", RUNNER_TEMP=str(self.home),
+                   LAB_HDFS_BASE_PATH="/tmp/terrasync-nightly/terrasync-lab-ci")
+        self.script("cargo", """
+            if [[ $1 == build ]]; then
+                kill -s "$INTERRUPT" -- "-$PPID"
+                exit 1
+            fi
+            if [[ $1 == test ]]; then echo "${TUNNEL:-old}" >> "$HOME/order"; fi
+        """)
+        self.script(".lab/terrasync-hdfs/tests/lab/with-hdfs-tunnel.sh", 'export TUNNEL=fresh; exec "$@"')
+        for name in ("cleanup-timeout.py", "cleanup-run.sh"):
+            # Run the real cleanup script at its repository location so it can source common.sh.
+            self.script("tests/lab/" + name, f'exec "{ROOT}/tests/lab/{name}" "$@"')
+        job = yaml.safe_load((ROOT / ".github/workflows/hdfs-ha-maintenance.yml").read_text())["jobs"]["observe"]
+        retry = next(step for step in job["steps"] if step.get("id") == "reconcile")
+        command = retry["run"].replace("/tmp/terrasync-lab-tests.lock", '"$HOME/lab.lock"')
+        for sig in ("TERM", "HUP", "INT"):
+            with self.subTest(sig=sig):
+                report.write_text("")
+                order.write_text("")
+                result = subprocess.run([HA, run], cwd=ROOT, env=dict(env, INTERRUPT=sig),
+                                        start_new_session=True, capture_output=True, text=True, timeout=8)
+                self.assertEqual(result.returncode, 143, result)
+                self.assertEqual(order.read_text(), "")
+                original = report.read_text()
+                self.assertIn("observation=failure", original)
+                self.assertIn("cleanup=skipped", original)
+                for _ in range(2):
+                    subprocess.run(["bash", "-ec", command], env=env, cwd=self.home, check=True, timeout=8)
+                self.assertEqual(order.read_text().splitlines(), ["fresh", "fresh"])
+                self.assertEqual(report.read_text(), original)
+
     def test_shared_observer_reports_actual_roles_and_cleanup(self):
         # Exercise the real gate on every sample, including both confirmations.
         self.script("ssh", r"""
