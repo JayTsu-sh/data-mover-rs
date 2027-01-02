@@ -63,6 +63,31 @@ LISTING_MARKERS = {
 }
 CURSOR_FIELDS = {name for names in LISTING_MARKERS.values() for name in names}
 
+LISTING_ENTRIES = {
+    "Contents": ("Contents", None),
+    "Version": ("Versions", "VersionId"),
+    "DeleteMarker": ("DeleteMarkers", "VersionId"),
+    "Upload": ("Uploads", "UploadId"),
+}
+ROOT_FIELDS = {
+    *LISTING_ENTRIES, *CURSOR_FIELDS, *("Next" + name for name in CURSOR_FIELDS),
+    "EncodingType", "Bucket", "Name", "Prefix", "IsTruncated", "KeyCount", "MaxKeys", "MaxUploads",
+}
+
+
+def check_listing_structure(root):
+    # Botocore and direct-child searches both silently skip wrapped records.
+    # Allow extension metadata, but never let it hide listing evidence.
+    for parent in root.iter():
+        tag = parent.tag.rsplit("}", 1)[-1]
+        for child in parent:
+            field = child.tag.rsplit("}", 1)[-1]
+            if field == "CommonPrefixes" or (field in ROOT_FIELDS and parent is not root):
+                raise InvalidListing("misplaced listing field")
+            if field in ("Key", "VersionId", "UploadId"):
+                if tag not in LISTING_ENTRIES or field not in ("Key", LISTING_ENTRIES[tag][1]):
+                    raise InvalidListing("misplaced entry identity")
+
 
 def check_cursor_xml(root, parsed, encoding):
     # The SDK omits unmodeled fields. Validate both next and echoed markers
@@ -81,6 +106,7 @@ def check_cursor_xml(root, parsed, encoding):
 def check_listing_xml(root, parsed, bucket):
     # The SDK drops unmodeled fields and can truncate mixed content to the
     # first text node. Validate structure before trusting decoded identifiers.
+    check_listing_structure(root)
     encoding = scalar(root, "EncodingType")
     if encoding not in (None, "url"):
         raise InvalidListing("invalid encoding")
@@ -101,10 +127,7 @@ def check_listing_xml(root, parsed, bucket):
         value = scalar(root, name)
         if value is not None and (not re.fullmatch("[0-9]+", value) or int(value) != parsed.get(name)):
             raise InvalidListing(f"invalid {name}")
-    for tag, field, identifier in (
-        ("Contents", "Contents", None), ("Version", "Versions", "VersionId"),
-        ("DeleteMarker", "DeleteMarkers", "VersionId"), ("Upload", "Uploads", "UploadId"),
-    ):
+    for tag, (field, identifier) in LISTING_ENTRIES.items():
         entries = root.findall("{*}" + tag)
         if len(entries) != len(parsed.get(field, [])):
             raise InvalidListing
@@ -156,13 +179,18 @@ def cleanup_attempt(failures, operation):
         failures[f"{operation} ({type(error).__name__})"] += 1
 
 
-def read_listing(listing, bucket, prefix, **options):
+def cleanup_call(operation, **options):
+    # Botocore can fail before after-call while decoding XML charsets,
+    # numeric fields, timestamps or URL-encoded identities. Only translate
+    # conversion failures at the SDK boundary, including mutation responses.
     try:
-        page = listing(Bucket=bucket, Prefix=prefix, **options)
-    except (ValueError, OverflowError, KeyError, TypeError) as error:
-        # Numeric/timestamp parsing and automatic URL decoding of entry keys
-        # can fail before our after-call validation sees the XML.
+        return operation(**options)
+    except (ValueError, OverflowError, LookupError, TypeError) as error:
         raise InvalidListing("invalid response field") from error
+
+
+def read_listing(listing, bucket, prefix, **options):
+    page = cleanup_call(listing, Bucket=bucket, Prefix=prefix, **options)
     # Some compatible endpoints omit echoes (notably Prefix for empty MPU
     # listings). Any echoes supplied must match this request, even on empty pages.
     if (page.get("Name", bucket) != bucket or page.get("Bucket", bucket) != bucket
@@ -250,7 +278,7 @@ def abort_uploads(s3, bucket, prefix, failures):
     for uploads in cleanup_pages(s3.list_multipart_uploads, bucket, prefix, ("Uploads",)):
         for upload in uploads:
             with cleanup_attempt(failures, "abort upload"):
-                s3.abort_multipart_upload(Bucket=bucket, **upload)
+                cleanup_call(s3.abort_multipart_upload, Bucket=bucket, **upload)
 
 
 def delete_objects(s3, args, failures, versioned):
@@ -264,10 +292,10 @@ def delete_objects(s3, args, failures, versioned):
         if args.single_delete:
             for item in objects:
                 with cleanup_attempt(failures, "delete object"):
-                    s3.delete_object(Bucket=args.bucket, **item)
+                    cleanup_call(s3.delete_object, Bucket=args.bucket, **item)
         elif objects:
             with cleanup_attempt(failures, "bulk delete"):
-                response = s3.delete_objects(Bucket=args.bucket, Delete={"Objects": objects})
+                response = cleanup_call(s3.delete_objects, Bucket=args.bucket, Delete={"Objects": objects})
                 if response.get("Errors"):
                     failures["bulk deletion reported object errors"] += len(response["Errors"])
 
@@ -289,7 +317,7 @@ def cleanup_prefix(s3, args):
     else:
         versioned = False
         with cleanup_attempt(failures, "list objects"):
-            status = s3.get_bucket_versioning(Bucket=args.bucket).get("Status")
+            status = cleanup_call(s3.get_bucket_versioning, Bucket=args.bucket).get("Status")
             if status not in (None, "Enabled", "Suspended"):
                 raise InvalidListing
             versioned = status is not None

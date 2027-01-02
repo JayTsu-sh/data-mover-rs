@@ -1120,10 +1120,12 @@ together toward `MaxKeys`.
 Each listing keeps fixed-size cursor fingerprints for at most 1,024 pages.
 If the last permitted page is truncated, cleanup fails that listing before
 mutating that page, continues independent checks and allows a fresh retry.
-A malformed, ambiguous or mixed-scope page
-cannot authorize any deletion or abort. If the next page fails validation,
-cleanup still processes the previously confirmed page and runs the independent
-final checks.
+A malformed, ambiguous or mixed-scope page cannot authorize any deletion
+or abort. Listing entries, counts, scope and pagination fields must be direct
+children of the response root. Keys and IDs must belong directly to their
+corresponding entries. These checks also apply to the final empty listings.
+If the next page fails validation or XML decoding, cleanup still processes the
+previously confirmed page and runs the independent final checks.
 Cleanup still tries independent upload keys and reports the failed listing.
 Both individual and bulk deletion require a
 final check for objects and unfinished uploads on each endpoint.

@@ -385,11 +385,11 @@ class MultipartCleanupTests(unittest.TestCase):
                 empty = "<IsTruncated>false</IsTruncated>"
                 fields = next(remaining, empty) if operation == api else empty
                 root = roots[operation]
-                body = f'<{root} xmlns="urn:s3">{fields}</{root}>'
+                body = fields if isinstance(fields, bytes) else f'<{root} xmlns="urn:s3">{fields}</{root}>'
             else:
                 body = "<DeleteResult/>" if operation == "DeleteObjects" else ""
             raw = Mock()
-            raw.stream.return_value = [body.encode()]
+            raw.stream.return_value = [body if isinstance(body, bytes) else body.encode()]
             return AWSResponse(request.url, 200, {}, raw)
 
         s3 = boto3.client("s3", region_name="us-east-1", endpoint_url="https://lab.invalid",
@@ -398,6 +398,57 @@ class MultipartCleanupTests(unittest.TestCase):
         command = "abort-multipart-prefix" if api == "ListMultipartUploads" else "delete-prefix"
         with patch.object(boto3, "client", return_value=s3):
             self.invoke(command, single)
+
+    def test_sdk_rejects_misplaced_listing_fields_before_mutation_and_on_recheck(self):
+        end = "<IsTruncated>false</IsTruncated>"
+        for api, tag, identity in (
+            ("ListObjectsV2", "Contents", ""),
+            ("ListObjectVersions", "Version", "<VersionId>v</VersionId>"),
+            ("ListObjectVersions", "DeleteMarker", "<VersionId>d</VersionId>"),
+            ("ListMultipartUploads", "Upload", "<UploadId>u</UploadId>"),
+        ):
+            item = f"<{tag}><Key>{self.prefix}visible</Key>{identity}</{tag}>"
+            hidden = "<Entries>" + item.replace("visible", "hidden") + "</Entries>"
+            for single in (True, False):
+                for fields in (hidden + item, item + hidden, hidden, hidden * 2):
+                    with self.subTest(tag=tag, single=single, fields=fields):
+                        calls = []
+                        with self.assertRaisesRegex(SystemExit, "cleanup failed"):
+                            self.sdk_cleanup(api, [end + fields], calls, single=single)
+                        self.assertFalse({"DeleteObject", "DeleteObjects", "AbortMultipartUpload"} & set(calls))
+                if tag != "Upload":
+                    calls = []
+                    with self.assertRaisesRegex(SystemExit, "verify"):
+                        self.sdk_cleanup(api, [end + item, end + hidden], calls, single=single)
+                    self.assertEqual(calls.count("DeleteObject" if single else "DeleteObjects"), 1)
+                    self.assertIn("ListMultipartUploads", calls)
+
+        for hidden in ("<Key>other</Key>", "<NextContinuationToken>x</NextContinuationToken>",
+                       "<Prefix>other/</Prefix>", "<Contents/>", "<CommonPrefixes/>"):
+            with self.subTest(hidden=hidden), self.assertRaisesRegex(SystemExit, "verify objects"):
+                self.sdk_cleanup("ListObjectsV2", [end, end + f"<Extension>{hidden}</Extension>"], [])
+        self.sdk_cleanup("ListObjectsV2", [end + "<Extension><Extra/></Extension>"], [])
+
+    def test_sdk_xml_encoding_errors_keep_confirmed_pages_and_independent_checks(self):
+        end = "<IsTruncated>false</IsTruncated>"
+        first = ("<IsTruncated>true</IsTruncated><NextContinuationToken>more</NextContinuationToken>"
+                 f"<Contents><Key>{self.prefix}key</Key></Contents>")
+        for encoding in ("unknown", "UTF-7"):
+            xml = f'<?xml version="1.0" encoding="{encoding}"?>'
+            for single in (True, False):
+                for stage in ("versioning", "first", "next", "verify"):
+                    with self.subTest(encoding=encoding, single=single, stage=stage):
+                        bad = (xml + "<ListBucketResult>" + end + "</ListBucketResult>").encode()
+                        versioning = xml + "<VersioningConfiguration/>" if stage == "versioning" else None
+                        pages = {"versioning": [], "first": [bad], "next": [first, bad], "verify": [end, bad]}
+                        calls = []
+                        with self.assertRaisesRegex(SystemExit, "cleanup failed") as error:
+                            self.sdk_cleanup("ListObjectsV2", pages[stage], calls,
+                                             single=single, versioning=versioning)
+                        self.assertNotIn(encoding, str(error.exception))
+                        self.assertEqual(calls.count("DeleteObject" if single else "DeleteObjects"), int(stage == "next"))
+                        self.assertEqual(calls[-(3 if single else 2):],
+                                         ["ListObjectsV2"] + ["ListMultipartUploads"] * (2 if single else 1))
 
     def test_sdk_rejects_ambiguous_identity_before_mutating_any_entry(self):
         for api, entry, identifier in (("ListObjectsV2", "Contents", None),
@@ -711,7 +762,7 @@ class MultipartCleanupTests(unittest.TestCase):
         hidden = {"Key": self.prefix + self.key, "UploadId": "hidden"}
         first = dict(IsTruncated=True, Uploads=[confirmed], NextKeyMarker=confirmed["Key"],
                      NextUploadIdMarker=confirmed["UploadId"])
-        for error in (ValueError("private timestamp"), ParserError("private XML")):
+        for error in (ValueError("private timestamp"), ParserError("private XML"), LookupError("private codec")):
             for previous in ([], [first]):
                 with self.subTest(error=type(error), earlier=bool(previous)):
                     s3 = self.service()
