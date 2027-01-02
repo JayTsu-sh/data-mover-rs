@@ -27,9 +27,10 @@ it kills remaining group members before reaping the leader. The shared tunnel
 owns teardown of its separate child group. The shared HA controller authorizes
 cleanup only after the child confirms it can handle cancellation. They exchange
 readiness and permission through private FIFOs with five-second read limits.
-If cancellation precedes authorization, the controller records skipped cleanup.
-If cleanup is already running, it preserves the completed observation and reports the cleanup
-result separately. In both cases the maintenance workflow retries cleanup under
+The child records its acceptance before executing cleanup. A cancellation before
+acceptance means cleanup was skipped. Once accepted, the controller preserves
+the completed observation and reports the cleanup result separately.
+In both cases the maintenance workflow retries cleanup under
 a fresh tunnel. A successful retry preserves the original failure.
 
 The same supervisor bounds the HA controller's own cleanup

@@ -920,20 +920,37 @@ socket.getaddrinfo = resolve
         (self.home / "cargo").rename(self.home / "normal-cargo")
         self.script("cargo", """
             if [[ $1 == test ]]; then
+                : > "$HOME/started"
                 kill -s "$INTERRUPT" -- "-$CONTROLLER"
                 exec sleep 30
             fi
             exec "$HOME/normal-cargo" "$@"
         """)
-        for sig in ("TERM", "HUP", "INT"):
-            with self.subTest(during_cleanup=sig):
-                for node in ("nn1", "nn2"):
+        # The child can start cleanup before the sender is scheduled again.
+        script = """
+        printf() {
+            builtin printf "$@"
+            if [[ $PAUSE == yes && ${FUNCNAME[1]:-} == run_shared_cleanup && $1 == start* ]]; then
+                for _ in {1..250}; do
+                    [[ ! -e "$HOME/started" ]] || break
+                    sleep 0.02
+                done
+            fi
+        }
+        export -f printf
+        export CONTROLLER=$$
+        exec "$@"
+        """
+        for sig, pause in (("TERM", "no"), ("HUP", "no"), ("INT", "no"), ("TERM", "yes")):
+            with self.subTest(during_cleanup=sig, pause=pause):
+                for node in ("nn1", "nn2", "started"):
                     (self.home / node).unlink(missing_ok=True)
                 output.write_text("")
                 process = subprocess.run(
-                    ["bash", "-c", 'export CONTROLLER=$$; exec "$@"', "_", HA, self.run_id],
-                    env=dict(env, FAIL_QUERY="0", INTERRUPT=sig, RUNNER_TEMP=str(self.home)),
+                    ["bash", "-c", script, "_", HA, self.run_id],
+                    env=dict(env, FAIL_QUERY="0", INTERRUPT=sig, PAUSE=pause, RUNNER_TEMP=str(self.home)),
                     cwd=ROOT, start_new_session=True, capture_output=True, text=True, timeout=12)
+                self.assertTrue((self.home / "started").exists(), process)
                 self.assertIn("switch nn1 to nn2 verified", process.stdout)
                 self.assertEqual(process.returncode, 143, process)
                 self.assertEqual(dict(line.split("=", 1) for line in output.read_text().splitlines()),

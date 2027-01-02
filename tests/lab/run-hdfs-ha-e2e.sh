@@ -55,15 +55,16 @@ run_shared_cleanup() {
     trap 'exit 143' TERM INT HUP
     printf 'ready\n' >&"$ack" || exit 1
     read -r -t 5 -u "$gate" decision && [[ "$decision" == start ]] || exit 1
+    # Only the receiver knows whether it accepted the grant. It may already
+    # be running while the controller is still returning from the write.
+    : > "$local_root/authorized" || exit 1
     exec {gate}>&- {ack}>&-
     exec "$@"
   ) &
   supervisor=$!
   if [[ "$interrupted" == false ]] && read -r -t 5 -u "$ack" reply &&
       [[ "$reply" == ready && "$interrupted" == false ]]; then
-    if printf 'start\n' >&"$gate" && [[ "$interrupted" == false ]]; then
-      shared_authorized=true
-    fi
+    printf 'start\n' >&"$gate"
   else
     printf 'cancel\n' >&"$gate"
   fi
@@ -82,7 +83,7 @@ run_shared_cleanup() {
 }
 
 cleanup() {
-  local status=$? cleanup_status=0 shared_authorized=false
+  local status=$? cleanup_status=0
   # Once finalization starts, a second exit would bypass the observation
   # report and local teardown. The supervisor receives group signals itself.
   trap 'interrupted=true' TERM INT HUP
@@ -113,7 +114,7 @@ cleanup() {
     fi
     # Cancellation may also interrupt setup itself. A setup error without
     # cancellation remains a failure, even if no deletion could start.
-    if [[ "$interrupted" == true && "$shared_authorized" == false ]]; then outcome=skipped; fi
+    if [[ "$interrupted" == true && ! -e "$local_root/authorized" ]]; then outcome=skipped; fi
   elif (( cleanup_status == 0 )); then
     "${command[@]}" || cleanup_status=$?
   else
