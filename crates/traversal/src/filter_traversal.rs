@@ -218,6 +218,25 @@ pub(crate) fn assert_session_paths(paths: &[String], emitted: u64) {
     assert!(paths.windows(2).all(|pair| pair[0] < pair[1]), "{paths:?}");
 }
 
+// Selection keys captured from d59faa76 for both key and resume tests.
+#[cfg(test)]
+mod recorded {
+    pub(super) const EXCLUDE_FILES_UNDER_KEEP: &str =
+        "07cfaeaab5de3dcae1d0204fb060fe6fc4f7520580cf41880e960a5e2bb716e4";
+    pub(super) const EXCLUDE_FILES_OUTSIDE_KEEP: &str =
+        "37eb2abd647b8ee460282575d3e5555fc636ca9dbf1b1ea3a4740710a4ed0d2e";
+    pub(super) const INCLUDE_KEEP_THEN_FILE: &str =
+        "45c269b8929a820abeff57c290c3e93a0d902bd7699c811679ca1fbc9bb70464";
+    pub(super) const INCLUDE_EMPTY_NAME_THEN_KEEP: &str =
+        "7c4b2d60649b089993169aec2ca7b42eeb5d589f07503f8ba7484b1140675ad6";
+    pub(super) const LOG_NAMES: &str =
+        "d405569ddb5ebb20a88434d20386453c33b7b4aa554935d4f6ee809a5109c282";
+    pub(super) const EXCLUDE_KEEP_THEN_DIR: &str =
+        "d8b50a15d7071f61c7061139f41554dd042c16739b5e20a2cb497bd5771f09b9";
+    pub(super) const INCLUDE_FILE_THEN_KEEP: &str =
+        "ef219f755943895e35cfdb1bc4bf19721061ea7e3d85fa248ae302daa2d5a6ea";
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

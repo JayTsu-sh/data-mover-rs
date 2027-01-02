@@ -44,7 +44,7 @@ fn mainline_glob_separator_progress_cannot_cross_platforms() {
     // Recorded from d59faa76, independent of the current expression formatter.
     assert_ne!(
         blake3::Hash::from(*f.selection_key()).to_hex().as_str(),
-        "d405569ddb5ebb20a88434d20386453c33b7b4aa554935d4f6ee809a5109c282"
+        recorded::LOG_NAMES
     );
 }
 
@@ -54,12 +54,12 @@ fn mainline_selection_keys_follow_directory_short_circuit_order() {
         (
             "type == file and path == keep",
             true,
-            "ef219f755943895e35cfdb1bc4bf19721061ea7e3d85fa248ae302daa2d5a6ea",
+            recorded::INCLUDE_FILE_THEN_KEEP,
         ),
         (
             "path == keep and type == file",
             false,
-            "45c269b8929a820abeff57c290c3e93a0d902bd7699c811679ca1fbc9bb70464",
+            recorded::INCLUDE_KEEP_THEN_FILE,
         ),
     ] {
         let f = filter(Some(rule), Some("type == dir"));
@@ -409,11 +409,11 @@ fn mainline_file_only_exclusions_keep_portable_path_progress() {
     for (rule, original) in [
         (
             "type == file and path == keep",
-            "07cfaeaab5de3dcae1d0204fb060fe6fc4f7520580cf41880e960a5e2bb716e4",
+            recorded::EXCLUDE_FILES_UNDER_KEEP,
         ),
         (
             "type == file and path != keep",
-            "37eb2abd647b8ee460282575d3e5555fc636ca9dbf1b1ea3a4740710a4ed0d2e",
+            recorded::EXCLUDE_FILES_OUTSIDE_KEEP,
         ),
         (
             "path == keep and type == file",
@@ -457,7 +457,7 @@ fn mainline_root_only_conjunct_cannot_enable_named_directory_pruning() {
         (
             "name == '' and path == keep",
             true,
-            "7c4b2d60649b089993169aec2ca7b42eeb5d589f07503f8ba7484b1140675ad6",
+            recorded::INCLUDE_EMPTY_NAME_THEN_KEEP,
         ),
         (
             "name == '' and path != '/'",
@@ -512,7 +512,7 @@ const EXCLUSION_KEYS: &[(&str, bool, &str)] = &[
     (
         "path == keep and type == dir",
         false,
-        "d8b50a15d7071f61c7061139f41554dd042c16739b5e20a2cb497bd5771f09b9",
+        recorded::EXCLUDE_KEEP_THEN_DIR,
     ),
     (
         "type == dir and path == keep",

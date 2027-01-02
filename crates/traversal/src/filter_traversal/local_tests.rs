@@ -599,10 +599,7 @@ async fn glob_separator_refuses_foreign_and_untagged_progress_in_both_directions
         } else {
             "1eb8790a46a218a2f29c1768b006d1eaa108b6298f77c744bb138b6e214cb368"
         };
-        for original in [
-            "d405569ddb5ebb20a88434d20386453c33b7b4aa554935d4f6ee809a5109c282",
-            foreign,
-        ] {
+        for original in [super::recorded::LOG_NAMES, foreign] {
             let other = || {
                 let mut f = make();
                 f.selection_key = recorded_key(original);
@@ -633,37 +630,37 @@ async fn selection_keys_follow_directory_short_circuit_across_mainline_progress(
             (
                 Some("type == file and path == keep"),
                 "type == dir",
-                "ef219f755943895e35cfdb1bc4bf19721061ea7e3d85fa248ae302daa2d5a6ea",
+                super::recorded::INCLUDE_FILE_THEN_KEEP,
                 Some(kept),
             ),
             (
                 Some("path == keep and type == file"),
                 "type == dir",
-                "45c269b8929a820abeff57c290c3e93a0d902bd7699c811679ca1fbc9bb70464",
+                super::recorded::INCLUDE_KEEP_THEN_FILE,
                 None,
             ),
             (
                 None,
                 "type == file and path == keep",
-                "07cfaeaab5de3dcae1d0204fb060fe6fc4f7520580cf41880e960a5e2bb716e4",
+                super::recorded::EXCLUDE_FILES_UNDER_KEEP,
                 Some(others),
             ),
             (
                 None,
                 "type == file and path != keep",
-                "37eb2abd647b8ee460282575d3e5555fc636ca9dbf1b1ea3a4740710a4ed0d2e",
+                super::recorded::EXCLUDE_FILES_OUTSIDE_KEEP,
                 Some(under_keep),
             ),
             (
                 Some("name == '' and path == keep"),
                 "type == dir",
-                "7c4b2d60649b089993169aec2ca7b42eeb5d589f07503f8ba7484b1140675ad6",
+                super::recorded::INCLUDE_EMPTY_NAME_THEN_KEEP,
                 Some(&[][..]),
             ),
             (
                 None,
                 "path == keep and type == dir",
-                "d8b50a15d7071f61c7061139f41554dd042c16739b5e20a2cb497bd5771f09b9",
+                super::recorded::EXCLUDE_KEEP_THEN_DIR,
                 None,
             ),
         ] {
