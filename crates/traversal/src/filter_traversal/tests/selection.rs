@@ -267,7 +267,7 @@ fn selection_keys_follow_the_affected_expression_shapes() {
         ),
         (Some("modified == 00010101"), None, CURRENT),
         (Some("modified != 19700101"), None, CURRENT),
-        (None, Some("modified == 20240101"), CURRENT),
+        (None, Some("modified == 20240101"), MAINLINE),
         (Some("path == k"), Some("modified > 7d"), CURRENT),
         (Some("type == file"), Some("dir_date == 20240101"), CURRENT),
         (Some("dir_date <= 20240301"), None, CURRENT),
@@ -478,6 +478,119 @@ fn mainline_root_only_conjunct_cannot_enable_named_directory_pruning() {
             blake3::Hash::from(*f.selection_key()).to_hex().as_str() == original,
             descends,
             "{include}"
+        );
+    }
+}
+
+// d59faa76 exclusion keys and whether each rule can retain them.
+const EXCLUSION_KEYS: &[(&str, bool, &str)] = &[
+    (
+        "path == keep or type == dir",
+        true,
+        "ff2fa381bf67a33661cc9c83285c4264e72d3eebd4726f19cd7282d640cc28f1",
+    ),
+    (
+        "type == dir or path == keep",
+        false,
+        "a801b6013dc9caf14b65d49c4028614188f2a577de1e3ada1a5b8848a639167c",
+    ),
+    (
+        "type == file or path == keep",
+        true,
+        "bcc9d0cc496146286335b8d8543d6ff5bbc82164ec218d303090fbf527dc14c8",
+    ),
+    (
+        "path == keep or path == logs",
+        true,
+        "ed417166bdb1a5bc3ad53818ba4b8e6a79d6a47b8c517715bd6a7eb2670da3e6",
+    ),
+    (
+        "path == keep and path == logs",
+        true,
+        "5595dd53326bc032cbb31a9e4ed57a49a7e8bd06548fe7ee38dc22ed0731fe4a",
+    ),
+    (
+        "path == keep and type == dir",
+        false,
+        "d8b50a15d7071f61c7061139f41554dd042c16739b5e20a2cb497bd5771f09b9",
+    ),
+    (
+        "type == dir and path == keep",
+        false,
+        "786b460381431be96f1f778e3e90c41dffad11d6a157b44f520978362a62a22a",
+    ),
+    (
+        "name == '' and path == keep",
+        true,
+        "9bb9e0c9e42a23b5074af414a381509421abf605f2e595e668077e0181ecf1f6",
+    ),
+    (
+        "path == keep or name == a",
+        true,
+        "c288827cbbac51c29139f1309a21f1c0e3f616c0ded0b15839e2c7dddf79ad22",
+    ),
+    (
+        "path == keep or (type == file and path == keep)",
+        true,
+        "10e7b317fb50675cfedc3fbe5237f92905ebeb4eecf91e63188a38472ceaef7f",
+    ),
+    (
+        "path != '/' and type == dir",
+        true,
+        "1ff9faa663d599b874d51c001a7735e5cf0ab4afbaab090851f75a83e9fe9816",
+    ),
+    (
+        "type == dir and path != '**'",
+        true,
+        "704590f8e4903768268544954cd4b3b3f2f561ba0b5aec94a6802a52410954a5",
+    ),
+    (
+        "modified > 7d",
+        true,
+        "bcacd485222e68fb95d172197a247d9862a9993fffb0f017c6cf4d8a69fe0931",
+    ),
+    (
+        "modified > 7d or type == file",
+        true,
+        "785152be0d9329b008c5338e16df635d879383d740e03209db83d0d04f0c7cfe",
+    ),
+    (
+        "modified == 20240101",
+        true,
+        "68bf5b059479a1e7e371491ee775128542feb556e17da17882a075b93912fd4d",
+    ),
+    (
+        "modified > 7d and type == file",
+        false,
+        "405dcd25818536c27eb712606a02742b92ea582786ab7068f29f0b4df4d203ce",
+    ),
+    (
+        "type == dir and path != keep",
+        false,
+        "a736773b13a4541a3c4b8bed3dcb442e5cec422aeec3c5296790693f0772cf33",
+    ),
+    (
+        "modified > 7d or path == keep",
+        false,
+        "57b25b7fc0180e545a98cb9074dc52c3822cd5034d4af66834d474439ed2122b",
+    ),
+    (
+        "path == keep or modified > 7d",
+        true,
+        "030f904bac39c554425d6bb001bb8bd91bc44fde5583ed97efc06f7e01974313",
+    ),
+];
+
+// A directory hidden by the left operand may acquire a new pruning proof
+// on the right. Reversing the operands can remove that change.
+#[test]
+fn mainline_exclusion_order_preserves_only_unchanged_subtree_decisions() {
+    for &(exclude, compatible, original) in EXCLUSION_KEYS {
+        let f = filter(None, Some(exclude));
+        assert_eq!(
+            blake3::Hash::from(*f.selection_key()).to_hex().as_str() == original,
+            compatible,
+            "{exclude}"
         );
     }
 }

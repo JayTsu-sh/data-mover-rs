@@ -428,6 +428,7 @@ enum Context {
     Include,
     IncludeOr,
     Exclude,
+    ExcludeAnd,
 }
 
 impl Binding {
@@ -454,7 +455,7 @@ impl Binding {
     fn condition(condition: &FilterCondition, context: Context) -> Self {
         match condition {
             FilterCondition::DirDate { .. } => Self::Current,
-            FilterCondition::Modified { .. } if context == Context::Exclude => Self::Current,
+            FilterCondition::Modified { .. } if context == Context::ExcludeAnd => Self::Current,
             FilterCondition::Modified {
                 operator: CompareOp::Eq | CompareOp::Ne,
                 value: ModifiedValue::AbsoluteEpoch(epoch),
@@ -495,7 +496,13 @@ impl DirectoryPlan {
     fn include(expr: &FilterExpression) -> Self {
         let mut plan = expr.root.fold(
             Context::Include,
-            |context, and| if and { context } else { Context::IncludeOr },
+            |context, and| {
+                if and || expr.positive_paths_only {
+                    context
+                } else {
+                    Context::IncludeOr
+                }
+            },
             |condition, context| {
                 let binding = Binding::condition(condition, context);
                 if let FilterCondition::Path {
@@ -551,15 +558,20 @@ impl DirectoryPlan {
 
     fn with_exclude(self, expr: &FilterExpression) -> Binding {
         let exclude = expr.root.fold(
-            (),
-            |(), _| (),
-            |condition, ()| Exclusion::leaf(condition),
+            Context::Exclude,
+            // A missing timestamp changes exclusion only under AND. An
+            // independent OR can still supply a directory pruning proof.
+            |context, and| if and { Context::ExcludeAnd } else { context },
+            Exclusion::leaf,
             |_, _, _, _| false,
             Exclusion::join,
         );
         let binding = self.binding.max(exclude.binding);
-        if self.prune.intersect(exclude.hides).any()
-            || (exclude.path.any() && !matches!(expr.root.as_ref(), FilterASTNode::Condition(_)))
+        if exclude.changed.any()
+            || self
+                .prune
+                .intersect(exclude.local.union(exclude.partial))
+                .any()
         {
             binding.max(Binding::Current)
         } else {
@@ -568,52 +580,96 @@ impl DirectoryPlan {
     }
 }
 
-// Directory effects disappear when an AND cannot match any directory.
-// The file decision can still depend on either operand's glob or date.
+// Potential directory results for portable rules. A local match and a
+// partial path both hide a directory, but only a match short-circuits OR.
+// File-sensitive glob and date bindings always survive the directory fold.
+#[derive(Default)]
 struct Exclusion {
     binding: Binding,
-    matches: Directories,
-    path: Directories,
-    hides: Directories,
+    subtree: Directories,
+    local: Directories,
+    partial: Directories,
+    changed: Directories,
 }
 
 impl Exclusion {
-    fn leaf(condition: &FilterCondition) -> Self {
-        let binding = Binding::condition(condition, Context::Exclude);
-        if let FilterCondition::Path {
-            operator, pattern, ..
+    fn leaf(condition: &FilterCondition, context: Context) -> Self {
+        let binding = Binding::condition(condition, context);
+        let FilterCondition::Path {
+            operator,
+            pattern,
+            pattern_parts,
+            ..
         } = condition
-        {
-            // A partial match can hide the root without pruning it. At a
-            // named boundary a portable, single path either prunes or misses.
-            let partial_root =
-                *operator == CompareOp::Eq && !pattern.matches_with("", super::GLOB_MATCH_OPTIONS);
+        else {
             return Self {
                 binding,
-                matches: Directories::BOTH,
-                path: Directories::BOTH,
-                hides: Directories {
-                    named: false,
-                    root: partial_root,
-                },
+                local: condition.matching_directories(),
+                ..Self::default()
             };
-        }
-        let matches = condition.matching_directories();
+        };
+        // Only portable components and universal paths can retain a mainline
+        // key. Their only partial match is at the unnamed root.
+        let root = pattern.matches_with("", super::GLOB_MATCH_OPTIONS);
+        let positive = *operator == CompareOp::Eq;
+        let named = if positive {
+            pattern_parts.is_empty() || possible_path_match(pattern.as_str(), pattern_parts)
+        } else {
+            !matches!(
+                PathShape::of(pattern_parts, unavailable_in_class),
+                PathShape::Universal | PathShape::EveryName
+            )
+        };
         Self {
             binding,
-            matches,
-            path: Directories::default(),
-            hides: matches,
+            subtree: Directories {
+                named,
+                root: positive && root,
+            },
+            partial: Directories {
+                named: false,
+                root: positive && !root,
+            },
+            ..Self::default()
         }
     }
 
+    fn matched(&self) -> Directories {
+        self.subtree.union(self.local)
+    }
+
     fn join(and: bool, left: Self, right: Self) -> Self {
-        let matches = left.matches.combine(and, right.matches);
+        let binding = left.binding.max(right.binding);
+        if !and {
+            // An earlier local hit used to skip a later subtree proof.
+            return Self {
+                binding,
+                subtree: left.subtree.union(right.subtree),
+                local: left.local.union(right.local),
+                partial: left.partial.union(right.partial),
+                changed: left
+                    .changed
+                    .union(right.changed)
+                    .union(left.local.intersect(right.subtree)),
+            };
+        }
+        // A path AND a per-entry match hides only the current directory.
+        // A guaranteed miss on either side cancels any directory effect.
+        let mixed = left
+            .subtree
+            .intersect(right.local)
+            .union(right.subtree.intersect(left.local));
+        let matched = left.matched().intersect(right.matched());
+        let partial = left
+            .partial
+            .intersect(right.matched().union(right.partial))
+            .union(right.partial.intersect(left.matched()));
         Self {
-            binding: left.binding.max(right.binding),
-            matches,
-            path: matches.intersect(left.path.union(right.path)),
-            hides: left.hides.combine(and, right.hides),
+            binding,
+            subtree: left.subtree.intersect(right.subtree),
+            local: left.local.intersect(right.local).union(mixed),
+            partial,
+            changed: mixed.union(matched.intersect(left.changed.union(right.changed))),
         }
     }
 }
