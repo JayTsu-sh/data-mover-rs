@@ -46,28 +46,34 @@ before=
 after=
 
 run_shared_cleanup() {
-  local gate supervisor result=0
-  # A signal sent before fork cannot reach the new supervisor. Authorize
-  # startup only after the child has joined the tunnel's process group.
-  mkfifo "$local_root/start" || return 1
-  exec {gate}<>"$local_root/start" || return 1
+  local gate ack supervisor result=0
+  # A newly forked shell can still ignore the tunnel signal. Wait until the
+  # child handles cancellation before deciding whether to start cleanup.
+  mkfifo "$local_root/start" "$local_root/ack" || return 1
+  exec {gate}<>"$local_root/start" {ack}<>"$local_root/ack" || return 1
   (
-    trap - TERM HUP
+    trap 'exit 143' TERM INT HUP
+    printf 'ready\n' >&"$ack" || exit 1
     read -r -t 5 -u "$gate" decision && [[ "$decision" == start ]] || exit 1
-    exec {gate}>&-
+    exec {gate}>&- {ack}>&-
     exec "$@"
   ) &
   supervisor=$!
-  if [[ "$interrupted" == true ]]; then
-    outcome=skipped
-    printf 'cancel\n' >&"$gate"
+  if [[ "$interrupted" == false ]] && read -r -t 5 -u "$ack" reply &&
+      [[ "$reply" == ready && "$interrupted" == false ]]; then
+    if printf 'start\n' >&"$gate" && [[ "$interrupted" == false ]]; then
+      shared_authorized=true
+    fi
   else
-    printf 'start\n' >&"$gate"
+    printf 'cancel\n' >&"$gate"
   fi
-  exec {gate}>&-
-  # An interrupted wait can return before the supervisor has reaped its group.
-  wait "$supervisor" || result=$?
-  if [[ "$interrupted" == true ]] && kill -0 "$supervisor" 2>/dev/null; then
+  exec {gate}>&- {ack}>&-
+  # A signal can arrive before wait or interrupt it. Reap the supervisor
+  # before the tunnel drops its lock in either case.
+  if [[ "$interrupted" == false ]]; then
+    wait "$supervisor" || result=$?
+  fi
+  if [[ "$interrupted" == true ]]; then
     trap '' TERM INT HUP
     kill -TERM "$supervisor" 2>/dev/null || true
     wait "$supervisor" || result=$?
@@ -76,7 +82,7 @@ run_shared_cleanup() {
 }
 
 cleanup() {
-  local status=$? cleanup_status=0
+  local status=$? cleanup_status=0 shared_authorized=false
   # Once finalization starts, a second exit would bypass the observation
   # report and local teardown. The supervisor receives group signals itself.
   trap 'interrupted=true' TERM INT HUP
@@ -101,12 +107,17 @@ cleanup() {
   local lab_dir
   lab_dir="$(dirname "$0")" || cleanup_status=$?
   local -a command=("$lab_dir/cleanup-timeout.py" --grace 5 300 "$lab_dir/cleanup-run.sh" "$run_id" --hdfs-only)
-  if (( cleanup_status != 0 )) || [[ "$mode" == shared && "$interrupted" == true ]]; then
-    outcome=skipped
-  elif [[ "$mode" == dedicated ]]; then
+  if [[ "$mode" == shared ]]; then
+    if (( cleanup_status == 0 )) && [[ "$interrupted" == false ]]; then
+      run_shared_cleanup "${command[@]}" || cleanup_status=$?
+    fi
+    # Cancellation may also interrupt setup itself. A setup error without
+    # cancellation remains a failure, even if no deletion could start.
+    if [[ "$interrupted" == true && "$shared_authorized" == false ]]; then outcome=skipped; fi
+  elif (( cleanup_status == 0 )); then
     "${command[@]}" || cleanup_status=$?
   else
-    run_shared_cleanup "${command[@]}" || cleanup_status=$?
+    outcome=skipped
   fi
   rm -r -- "$local_root" || cleanup_status=$?
   if [[ -n "${HDFS_HA_OUTPUT:-}" ]]; then

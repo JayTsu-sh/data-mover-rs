@@ -25,10 +25,10 @@ command runs in its own process group. On timeout or cancellation the supervisor
 sends TERM to the group. When the leader exits or the grace period expires,
 it kills remaining group members before reaping the leader. The shared tunnel
 owns teardown of its separate child group. The shared HA controller authorizes
-cleanup through a private FIFO after starting the child. The child waits up to
-five seconds for permission. If cancellation precedes authorization, the
-controller records skipped cleanup. If cleanup is
-already running, it preserves the completed observation and reports the cleanup
+cleanup only after the child confirms it can handle cancellation. They exchange
+readiness and permission through private FIFOs with five-second read limits.
+If cancellation precedes authorization, the controller records skipped cleanup.
+If cleanup is already running, it preserves the completed observation and reports the cleanup
 result separately. In both cases the maintenance workflow retries cleanup under
 a fresh tunnel. A successful retry preserves the original failure.
 

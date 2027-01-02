@@ -876,27 +876,40 @@ socket.getaddrinfo = resolve
             fi
         }
         mkfifo() {
+            if [[ $STAGE == interrupted_setup ]]; then
+                bash -c 'touch "$HOME/cancelled"; kill -TERM -- "-$PPID"; exit 1'
+                return $?
+            fi
+            if [[ $STAGE == failed_setup ]]; then return 1; fi
             /usr/bin/mkfifo "$@" || return 1
             if [[ $STAGE == launch ]]; then
                 touch "$HOME/cancelled"
                 kill -TERM -- "-$$"
             fi
         }
-        export -f dirname mkfifo
+        printf() {
+            if [[ $STAGE == grant && ${FUNCNAME[1]:-} == run_shared_cleanup && $1 == start* ]]; then
+                : > "$HOME/cancelled"
+                kill -TERM -- "-$$"
+            fi
+            builtin printf "$@"
+        }
+        export -f dirname mkfifo printf
         exec "$@"
         """
-        for stage in ("resolve", "launch"):
+        for stage in ("resolve", "interrupted_setup", "launch", "grant", "failed_setup"):
             with self.subTest(stage=stage):
-                for name in ("nn1", "nn2", "cancelled", "output"):
+                for name in ("nn1", "nn2", "cancelled", "output", "deleted"):
                     (self.home / name).unlink(missing_ok=True)
                 result = subprocess.run(["bash", "-c", script, "_", HA, self.run_id],
                                         env=dict(env, FAIL_QUERY="0", STAGE=stage, RUNNER_TEMP=str(self.home)),
                                         cwd=ROOT, start_new_session=True, capture_output=True, text=True, timeout=12)
-                self.assertTrue((self.home / "cancelled").exists(), result)
-                self.assertEqual(result.returncode, 143, result)
+                cancelled = stage != "failed_setup"
+                self.assertEqual((self.home / "cancelled").exists(), cancelled, result)
+                self.assertEqual(result.returncode, 143 if cancelled else 1, result)
                 self.assertFalse((self.home / "deleted").exists())
                 self.assertIn("observation=success", output.read_text())
-                self.assertIn("cleanup=skipped", output.read_text())
+                self.assertIn("cleanup=skipped" if cancelled else "cleanup=failure", output.read_text())
                 self.assertFalse(list(self.home.glob("hdfs-ha-observer.*")))
 
     def test_shared_cancellation_during_cleanup_keeps_observation(self):
