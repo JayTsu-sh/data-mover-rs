@@ -49,27 +49,17 @@ pub struct DslTraversalFilter {
 /// 此指纹不包含时钟；固定时钟模式的 checkpoint 在此基础上另绑定本轮时间。
 /// 实时模式继续在每次决策时读取时钟。
 ///
-/// v2 binds subtree admission, v3 binds missing mtime in exclusions and v4 binds
-/// mixed exclusions. v5 binds ancestor dates and revised subtree decisions.
-/// v6 covers slash classes, nested path conjunctions and inherited date exclusions.
-/// v7 binds path pruning behind a hidden directory and UTC day comparisons
-/// through the epoch day. v8 binds lossless multi-component path matching.
-/// v9 binds corrected root inheritance and named negative prefix proofs.
-/// v13 isolates Windows multi-component glob boundaries, including empty
-/// components in both direct checks and reconstructed ancestor proofs.
-/// v14 binds mixed include proofs across outer conjunctions.
-/// Ambiguous post-v2 glob keys also bind the separator policy independently
-/// of version priority. The checkpoint encoding is unchanged.
+/// Unaffected mainline rules retain v2. Changed rules use v15, with a
+/// separator tag whenever glob semantics can vary across platforms.
 fn selection_key(
     match_expressions: Option<&FilterExpression>,
     exclude_expressions: Option<&FilterExpression>,
 ) -> [u8; 32] {
-    let version = FilterExpression::selection_version(match_expressions, exclude_expressions);
+    let (version, separator) =
+        FilterExpression::selection_binding(match_expressions, exclude_expressions);
     let mut hasher =
         blake3::Hasher::new_derive_key(&format!("data-mover DSL traversal filter v{version}"));
-    if let Some(windows) =
-        FilterExpression::selection_separator(match_expressions, exclude_expressions, version)
-    {
+    if let Some(windows) = separator {
         hasher.update(&[u8::from(windows)]);
     }
     hasher.update(FilterExpression::selection_repr(match_expressions).as_bytes());
@@ -226,16 +216,6 @@ impl TraversalFilter for DslTraversalFilter {
 pub(crate) fn assert_session_paths(paths: &[String], emitted: u64) {
     assert_eq!(paths.len() as u64, emitted);
     assert!(paths.windows(2).all(|pair| pair[0] < pair[1]), "{paths:?}");
-}
-
-#[cfg(test)]
-fn key_for_version(filter: &DslTraversalFilter, version: u8) -> [u8; 32] {
-    let separator = FilterExpression::selection_separator(
-        filter.match_expressions.as_ref(),
-        filter.exclude_expressions.as_ref(),
-        version,
-    );
-    fixture_key(filter, version, separator)
 }
 
 #[cfg(test)]

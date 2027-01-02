@@ -64,7 +64,7 @@ fn extreme_explicit_clocks_do_not_overflow_relative_time_comparison() {
 }
 
 #[test]
-fn file_only_exclusions_retain_the_original_path_key() {
+fn file_only_glob_exclusions_reject_the_untagged_path_key() {
     let filter = DslTraversalFilter::parse(
         Some("path == keep"),
         Some("type == file and name == '*.tmp'"),
@@ -72,7 +72,7 @@ fn file_only_exclusions_retain_the_original_path_key() {
     .assert_value("parse");
     // v2 as emitted before hidden-directory rechecks. Do not derive the
     // fixture from the current AST representation or version selector.
-    assert_eq!(
+    assert_ne!(
         filter.selection_key(),
         &[
             167, 203, 254, 100, 25, 29, 218, 85, 123, 146, 234, 24, 133, 91, 46, 212, 80, 121, 238,

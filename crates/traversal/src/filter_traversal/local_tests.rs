@@ -494,3 +494,98 @@ async fn root_inheritance_is_independent_of_date_short_circuiting() -> io::Resul
     }
     Ok(())
 }
+
+async fn check_progress(
+    root: &Path,
+    order: TraversalOrder,
+    before: DslTraversalFilter,
+    after: DslTraversalFilter,
+    expected: Option<&[&str]>,
+) -> io::Result<()> {
+    let request = |filter| {
+        TraversalRequest::new(StoragePath::root())
+            .order(order)
+            .filter(filter)
+    };
+    let old = scan(
+        root,
+        request(Arc::new(before)).resumable(Resumable::On {
+            every: Duration::ZERO,
+        }),
+    )
+    .await?;
+    assert_completed(&old);
+    assert_ne!(old.saved, [] as [(Vec<String>, Checkpoint); 0]);
+    let after = Arc::new(after);
+    for (mut prefix, checkpoint) in old.saved {
+        let resumed = scan(root, request(after.clone()).resume_from(checkpoint)).await?;
+        if let Some(paths) = expected {
+            assert_completed(&resumed);
+            prefix.extend(resumed.paths);
+            prefix.sort();
+            prefix.dedup();
+            assert_eq!(prefix, paths);
+        } else {
+            assert_eq!(resumed.paths, [] as [String; 0]);
+            assert_eq!(
+                resumed.outcome,
+                Err(TraversalTerminalFailure::Resume(ResumeRefusal::Mismatch))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn glob_separator_refuses_foreign_and_untagged_progress_in_both_directions() -> io::Result<()>
+{
+    let root = tempfile::tempdir()?;
+    std::fs::create_dir(root.path().join("keep"))?;
+    std::fs::write(root.path().join("keep/test.log"), b"1")?;
+    let make = || DslTraversalFilter::parse(Some("name == '*.log'"), None).assert_value("filter");
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        for (version, separator) in [(2, None), (15, Some(!cfg!(windows)))] {
+            let other = || {
+                let mut f = make();
+                f.selection_key = super::fixture_key(&f, version, separator);
+                f
+            };
+            check_progress(root.path(), order, other(), make(), None).await?;
+            check_progress(root.path(), order, make(), other(), None).await?;
+        }
+        check_progress(root.path(), order, make(), make(), Some(&["keep/test.log"])).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn selection_keys_follow_directory_short_circuit_across_mainline_progress() -> io::Result<()>
+{
+    let root = tempfile::tempdir()?;
+    for name in ["keep", "drop/sub"] {
+        let dir = root.path().join(name);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("pass"), b"1")?;
+    }
+    for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
+        for (include, compatible) in [
+            ("type == file and path == keep", true),
+            ("path == keep and type == file", false),
+        ] {
+            let make = || {
+                DslTraversalFilter::parse(Some(include), Some("type == dir")).assert_value("filter")
+            };
+            let mut before = make();
+            before.selection_key = super::fixture_key(&before, 2, None);
+            check_progress(
+                root.path(),
+                order,
+                before,
+                make(),
+                compatible.then_some(&["keep/pass"][..]),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}

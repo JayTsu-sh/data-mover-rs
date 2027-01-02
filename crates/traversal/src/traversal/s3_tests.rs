@@ -796,3 +796,18 @@ async fn filter_directory_objects_distinguishes_markers_from_content() -> TestRe
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn filter_glob_separator_keeps_backslashes_in_s3_object_names() -> TestResult {
+    let protocol = Arc::new(MemoryS3::default());
+    for key in [r"a\b.log", "later/tail.log"] {
+        put(&protocol, key, b"1").await?;
+    }
+    protocol.listing().page_size = 1;
+    let (files, filtered) = if cfg!(windows) {
+        (&["later/tail.log"][..], 2)
+    } else {
+        (&[r"a\b.log", "later/tail.log"][..], 1)
+    };
+    check_filter_and_resume(&protocol, Some("name == '*.log'"), None, files, filtered, 0).await
+}

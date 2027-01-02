@@ -455,3 +455,46 @@ fn concurrent_date_ranges_keep_interior_dates_local_to_each_candidate() {
         }
     });
 }
+
+#[test]
+fn directory_field_domains_check_class_complements_and_unicode_ranges() {
+    for (pattern, possible) in [
+        ("[!\u{1}-\u{10ffff}]", false),
+        ("[!0-\u{10ffff}\u{1}-.]", false),
+        ("[!b-\u{10ffff}\u{1}-ZQ-\u{60}]", true),
+        ("[!\u{1}-\u{d7ff}\u{e000}-\u{10ffff}]", false),
+        ("[!\u{1}-\u{10fffe}]", true),
+        ("[!z-a]", true),
+    ] {
+        for extension in [false, true] {
+            assert_eq!(
+                super::possible_component(pattern, extension, extension),
+                possible,
+                "{pattern:?}"
+            );
+        }
+    }
+    for (class, covers) in [
+        ("[\u{1}-\u{10ffff}]", true),
+        ("[\u{e000}-\u{10ffff}\u{1}-\u{d7ff}z-a]", true),
+        ("[b-\u{10ffff}\u{1}-b\u{1}-Z]", true),
+        ("[0-\u{10ffff}\u{1}-.]", true),
+        ("[b-\u{10ffff}\u{1}-\u{60}]", false),
+        ("[\u{1}-\u{10fffe}]", false),
+        ("[!z-*]", true),
+        ("[!*/]", false),
+    ] {
+        for pat in [format!("{class}*"), format!("*{class}")] {
+            assert_eq!(
+                super::covers_every_name(&pat, false, super::unavailable_in_class),
+                covers && !cfg!(windows),
+                "{pat:?}"
+            );
+            assert!(!super::covers_every_name(
+                &pat,
+                true,
+                super::unavailable_in_class
+            ));
+        }
+    }
+}

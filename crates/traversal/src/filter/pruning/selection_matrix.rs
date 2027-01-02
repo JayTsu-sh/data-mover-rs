@@ -420,8 +420,8 @@ fn glob_separator_rebuilds_the_same_exclusion_across_dates() {
         ] {
             let f = parse_filter_expression(&rule).assert_value("dated negative");
             assert_eq!(
-                FilterExpression::selection_version(None, Some(&f)),
-                if cfg!(windows) { 13 } else { 9 }
+                FilterExpression::selection_binding(None, Some(&f)),
+                (15, Some(cfg!(windows)))
             );
             for path in [r"20240301\/20240101", r"20240301\/20240101/20240501"] {
                 let d = should_skip(
@@ -556,16 +556,16 @@ fn pruning_after_an_alternative_survives_grouping_and_operand_order() {
 #[test]
 fn pruning_after_an_alternative_preserves_reachable_descendants() {
     let group = "(name == extra or path == keep)";
-    for (rhs, version, reaches) in [
-        ("path != drop", 14, false),
-        ("path != '[z-a]'", 5, true),
-        ("path != '.data-mover-*'", 5, true),
-        ("(path != drop or dir_date == 20240101)", 5, true),
-        ("(name == extra and path != drop)", 14, false),
-        ("path != '**/private'", 14, true),
-        ("path == '**/extra'", 5, true),
-        ("type == file", 5, true),
-        ("dir_date == 20240101", 5, true),
+    for (rhs, mixed, reaches) in [
+        ("path != drop", true, false),
+        ("path != '[z-a]'", false, true),
+        ("path != '.data-mover-*'", false, true),
+        ("(path != drop or dir_date == 20240101)", false, true),
+        ("(name == extra and path != drop)", true, false),
+        ("path != '**/private'", true, true),
+        ("path == '**/extra'", false, true),
+        ("type == file", false, true),
+        ("dir_date == 20240101", false, true),
     ] {
         let rule = format!("{group} and {rhs}");
         let f = parse_filter_expression(&rule).assert_value("include");
@@ -574,11 +574,7 @@ fn pruning_after_an_alternative_preserves_reachable_descendants() {
             reaches,
             "{rule}"
         );
-        assert_eq!(
-            FilterExpression::selection_version(Some(&f), None),
-            version,
-            "{rule}"
-        );
+        assert_eq!(f.mixed == super::Mixed::Listed, mixed, "{rule}");
     }
 }
 
@@ -595,7 +591,7 @@ fn pruning_after_an_alternative_preserves_listing_short_circuits() {
         let f = parse_filter_expression(&rule)
             .assert_value("include")
             .for_listing();
-        assert_eq!(FilterExpression::selection_version(Some(&f), None), 5);
+        assert!(f.mixed == super::Mixed::Never);
         assert_eq!(should_skip(Some(&f), None, input, None), (true, true, true));
 
         // A vacuous tail must not erase a complete rejection in an earlier OR.
@@ -604,7 +600,7 @@ fn pruning_after_an_alternative_preserves_listing_short_circuits() {
         let f = parse_filter_expression(&complete)
             .assert_value("include")
             .for_listing();
-        assert_eq!(FilterExpression::selection_version(Some(&f), None), 14);
+        assert!(f.mixed == super::Mixed::Listed);
         assert_eq!(
             should_skip(Some(&f), None, input, None),
             (true, false, false)
@@ -664,37 +660,33 @@ fn mixed_progress_requires_a_local_miss_and_a_proof_on_the_same_directory() {
                 .assert_value("include")
                 .for_listing();
             assert_eq!(
-                FilterExpression::selection_version(Some(&f), None),
-                2,
+                FilterExpression::selection_binding(Some(&f), None),
+                (2, None),
                 "{rule}"
             );
         }
     }
-    for (left, version) in [
-        ("path == '/'", 5),
-        ("path == '**'", 5),
-        ("path != drop", 5),
-        ("type == dir", 5),
-        ("dir_date == 20240101", 5),
-        ("type == file", 14),
-        ("(type == dir and name == extra)", 14),
-        ("(path == keep or name == extra)", 14),
+    for (left, mixed) in [
+        ("path == '/'", false),
+        ("path == '**'", false),
+        ("path != drop", false),
+        ("type == dir", false),
+        ("dir_date == 20240101", false),
+        ("type == file", true),
+        ("(type == dir and name == extra)", true),
+        ("(path == keep or name == extra)", true),
     ] {
         let rule = format!("{left} and (path == keep or path == logs)");
         let f = parse_filter_expression(&rule)
             .assert_value("include")
             .for_listing();
-        assert_eq!(
-            FilterExpression::selection_version(Some(&f), None),
-            version,
-            "{rule}"
-        );
+        assert_eq!(f.mixed == super::Mixed::Listed, mixed, "{rule}");
     }
     let root =
         parse_filter_expression("path != drop and path != '/' and (type == file or name == extra)")
             .assert_value("include")
             .for_listing();
-    assert_eq!(FilterExpression::selection_version(Some(&root), None), 14);
+    assert!(root.mixed == super::Mixed::Listed);
     let raw = parse_filter_expression("path == drop and (path == keep or path == logs)")
         .assert_value("include");
     for (f, path) in [(root, ""), (raw, "/drop")] {

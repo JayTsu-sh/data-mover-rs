@@ -25,7 +25,7 @@ impl Mixed {
         let mut needed = plan.skipped.max(plan.prefix);
         // A negative component can miss locally at the unnamed root, but a
         // proof valid only on named directories cannot be lost there.
-        if needed != Self::Listed && root.can_prune_listed(true) {
+        if needed != Self::Listed && root.can_reject_root() {
             needed = needed.max(Self::analyze(root, true).skipped);
         }
         needed

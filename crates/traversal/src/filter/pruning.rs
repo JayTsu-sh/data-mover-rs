@@ -3,10 +3,9 @@ use data_mover_storage_core::storage::artifacts::ARTIFACT_PREFIX;
 mod mixed;
 pub(super) use mixed::Mixed;
 
-use self::DirectoryExclusion::{AlwaysPrunes, MayHide, Never, SubtreeOnly};
 use super::{
-    CompareOp, FilterASTNode, FilterCondition, FilterExpression, FilterMode, MatchResult,
-    ModifiedValue, PathSegment,
+    CompareOp, FilterASTNode, FilterCondition, FilterExpression, MatchResult, ModifiedValue,
+    PathSegment,
 };
 
 impl CompareOp {
@@ -199,62 +198,6 @@ impl PathShape {
     }
 }
 
-// At a directory, exclusion AND needs two matches but only one local
-// condition to hide. OR needs just one subtree proof to stop descending.
-#[derive(Clone, Copy)]
-enum DirectoryExclusion {
-    Never,
-    SubtreeOnly,
-    MayHide,
-    AlwaysPrunes,
-}
-
-impl DirectoryExclusion {
-    fn and(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Never, _) | (_, Self::Never) => Self::Never,
-            (Self::MayHide, _) | (_, Self::MayHide) => Self::MayHide,
-            (Self::AlwaysPrunes, Self::AlwaysPrunes) => Self::AlwaysPrunes,
-            _ => Self::SubtreeOnly,
-        }
-    }
-
-    fn or(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::AlwaysPrunes, _) | (_, Self::AlwaysPrunes) => Self::AlwaysPrunes,
-            (Self::MayHide, _) | (_, Self::MayHide) => Self::MayHide,
-            (Self::Never, Self::Never) => Self::Never,
-            _ => Self::SubtreeOnly,
-        }
-    }
-}
-
-// Bind a changed proof only where it can affect a directory. Older
-// evaluators also shared root lookups with other branches, even when the
-// branch doing the lookup eventually failed its type test.
-#[derive(Clone, Copy)]
-struct DirectoryEffects {
-    exclusion: DirectoryExclusion,
-    changed_prefix: bool,
-    cached_root: bool,
-}
-
-impl DirectoryEffects {
-    fn combine(self, other: Self, conjunction: bool) -> Self {
-        let exclusion = if conjunction {
-            self.exclusion.and(other.exclusion)
-        } else {
-            self.exclusion.or(other.exclusion)
-        };
-        Self {
-            exclusion,
-            changed_prefix: !matches!(exclusion, DirectoryExclusion::Never)
-                && (self.changed_prefix || other.changed_prefix),
-            cached_root: self.cached_root || other.cached_root,
-        }
-    }
-}
-
 impl FilterExpression {
     pub(crate) fn for_listing(mut self) -> Self {
         if self.mixed == Mixed::RawOnly {
@@ -271,52 +214,15 @@ impl FilterExpression {
 }
 
 impl FilterASTNode {
-    // Selection keys describe listings. Direct DSL calls can still pass
-    // arbitrary paths, so keep this narrower proof out of runtime can_prune.
-    fn can_prune_listed(&self, root_only: bool) -> bool {
-        self.fold(
-            (),
-            |(), _| (),
-            |condition, ()| match condition {
-                FilterCondition::Path {
-                    operator,
-                    pattern,
-                    pattern_parts,
-                    ..
-                } => {
-                    if root_only {
-                        path_rejects_root(*operator, pattern)
-                    } else {
-                        listed_path_effects(*operator, pattern, pattern_parts).1
-                    }
-                }
-                _ => false,
-            },
-            |(), and, left, _| *left == and,
-            |_, _, right| right,
-        )
-    }
-
-    fn directory_effects(&self, check_root: bool, dated: bool) -> DirectoryEffects {
-        self.fold(
-            (),
-            |(), _| (),
-            |condition, ()| condition.directory_effects(check_root, dated),
-            |(), _, _, _| false,
-            |and, a, b| a.combine(b, and),
-        )
-    }
-
-    fn reads_root(&self, negative_only: bool) -> bool {
+    fn can_reject_root(&self) -> bool {
         self.fold(
             (),
             |(), _| (),
             |condition, ()| {
-                matches!(condition, FilterCondition::Path {
-                pattern_parts, operator, ..
-            } if pattern_parts.is_empty() && (!negative_only || *operator == CompareOp::Ne))
+                matches!(condition, FilterCondition::Path { operator, pattern, .. }
+                if path_rejects_root(*operator, pattern))
             },
-            |(), _, left, _| *left,
+            |(), and, left, _| *left == and,
             |_, _, right| right,
         )
     }
@@ -428,71 +334,182 @@ impl FilterCondition {
         }
     }
 
-    fn directory_effects(&self, check_root: bool, dated: bool) -> DirectoryEffects {
-        let mut effects = DirectoryEffects {
-            exclusion: MayHide,
-            changed_prefix: false,
-            cached_root: false,
-        };
+    // A standalone path exclusion either prunes or admits a named directory.
+    // A positive partial match at the unnamed root can still hide just the root.
+    // Compound path exclusions and recursive suffixes already use current semantics.
+    fn may_hide_directory(&self, check_root: bool) -> bool {
         match self {
-            _ if !self.directory_match_possible(check_root, true) => {
-                effects.exclusion = Never;
-            }
             Self::Path {
-                operator,
-                pattern_parts,
+                operator, pattern, ..
+            } => {
+                check_root
+                    && *operator == CompareOp::Eq
+                    && !pattern.matches_with("", super::GLOB_MATCH_OPTIONS)
+            }
+            _ => self.directory_match_possible(check_root, true),
+        }
+    }
+}
+
+// Only two semantic generations matter: unchanged mainline rules and current
+// rules. A platform-dependent glob always requires the current tagged key.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Binding {
+    #[default]
+    Unchanged,
+    Current,
+    Separator,
+}
+
+impl Binding {
+    fn glob(pattern: &str) -> Self {
+        // A bare globstar consumes separators on both platforms. In a class
+        // only a backslash accepted on Unix can be lost on Windows.
+        if !pattern.contains('\\') && component_pattern(pattern) == "**" {
+            return Self::Unchanged;
+        }
+        let sensitive = super::glob_atoms(pattern).any(|(_, atom)| {
+            if let Some(class) = atom.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                let excluded = class.strip_prefix('!');
+                let mut ranges = class_ranges(excluded.unwrap_or(class));
+                ranges.any(|(lo, hi)| (lo..=hi).contains(&'\\')) != excluded.is_some()
+            } else {
+                matches!(atom, "*" | "?" | "/" | "\\")
+            }
+        });
+        if sensitive {
+            Self::Separator
+        } else {
+            Self::Unchanged
+        }
+    }
+
+    fn condition(condition: &FilterCondition, exclude: bool, compound_path: bool) -> Self {
+        match condition {
+            FilterCondition::DirDate { .. } => Self::Current,
+            FilterCondition::Modified { .. } if exclude => Self::Current,
+            FilterCondition::Modified {
+                operator: CompareOp::Eq | CompareOp::Ne,
+                value: ModifiedValue::AbsoluteEpoch(epoch),
+            } if *epoch < 86_400 => Self::Current,
+            FilterCondition::Path {
                 pattern,
-                has_double_wildcard,
+                pattern_parts,
                 ..
             } => {
-                let shape = PathShape::of(pattern_parts, unavailable_in_class);
-                let negative = *operator == CompareOp::Ne;
-                // A partial path can hide an unnamed root or a directory
-                // before another recursive suffix, even without a full match.
-                if !check_root
-                    && matches!(shape, PathShape::Component | PathShape::RecursiveName)
-                    && !possible_path_match(pattern.as_str(), pattern_parts)
+                // Slashes inside a class used to split a path as well.
+                let glob = Self::glob(pattern.as_str());
+                if compound_path
+                    || pattern_parts
+                        .iter()
+                        .any(|part| part.0.as_str().contains('/'))
                 {
-                    if !negative {
-                        effects.exclusion = Never;
-                    } else if shape == PathShape::Component {
-                        effects.exclusion = AlwaysPrunes;
-                    }
-                    return effects;
-                }
-                effects.exclusion = match (shape, negative) {
-                    (PathShape::Universal | PathShape::EveryName, true) => Never,
-                    (PathShape::EveryName, false)
-                        if !check_root || pattern.matches_with("", super::GLOB_MATCH_OPTIONS) =>
-                    {
-                        AlwaysPrunes
-                    }
-                    (PathShape::Universal, false) => AlwaysPrunes,
-                    (PathShape::Component, true) => SubtreeOnly,
-                    (PathShape::Component | PathShape::RecursiveName, false)
-                        if !check_root || pattern.matches_with("", super::GLOB_MATCH_OPTIONS) =>
-                    {
-                        SubtreeOnly
-                    }
-                    _ => MayHide,
-                };
-                effects.cached_root = dated && !negative && pattern_parts.is_empty();
-                effects.changed_prefix = if negative {
-                    shape == PathShape::Anchored && (!has_double_wildcard || dated)
+                    glob.max(Self::Current)
                 } else {
-                    effects.cached_root
-                        || (dated && pattern_parts.len() == 1 && !has_double_wildcard)
-                };
+                    glob
+                }
             }
-            _ => {}
+            FilterCondition::Name { pattern, .. } | FilterCondition::Extension { pattern, .. } => {
+                Self::glob(pattern.as_str())
+            }
+            _ => Self::Unchanged,
         }
-        effects
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct DirectoryPlan {
+    binding: Binding,
+    may_match: bool,
+    prune: bool,
+    prune_root: bool,
+}
+
+impl DirectoryPlan {
+    fn include(expr: &FilterExpression) -> Self {
+        let mut plan = expr.root.fold(
+            false,
+            |under_or, and| under_or || !and,
+            |condition, under_or| {
+                let binding = Binding::condition(condition, false, under_or);
+                if let FilterCondition::Path {
+                    operator,
+                    pattern,
+                    pattern_parts,
+                    ..
+                } = condition
+                {
+                    return Self {
+                        binding,
+                        may_match: true,
+                        prune: listed_path_effects(*operator, pattern, pattern_parts).1,
+                        prune_root: path_rejects_root(*operator, pattern),
+                    };
+                }
+                // Missing mtime is permissive on includes. Only a guaranteed
+                // directory miss can make the next independent AND unreachable.
+                Self {
+                    binding,
+                    may_match: matches!(condition, FilterCondition::Modified { .. })
+                        || condition.directory_match_possible(true, true),
+                    ..Self::default()
+                }
+            },
+            |_, _, _, _| false,
+            Self::join,
+        );
+        if expr.mixed == Mixed::Listed {
+            plan.binding = plan.binding.max(Binding::Current);
+        }
+        plan
+    }
+
+    fn join(and: bool, left: Self, right: Self) -> Self {
+        // Even an unreachable directory branch may decide files. Always
+        // combine its binding. Path ORs and dates already require current keys.
+        let reachable = |a, b| {
+            if and {
+                a || (left.may_match && b)
+            } else {
+                a && b
+            }
+        };
+        Self {
+            binding: left.binding.max(right.binding),
+            may_match: if and {
+                left.may_match && right.may_match
+            } else {
+                left.may_match || right.may_match
+            },
+            prune: reachable(left.prune, right.prune),
+            prune_root: reachable(left.prune_root, right.prune_root),
+        }
+    }
+
+    fn with_exclude(self, expr: &FilterExpression) -> Binding {
+        let (binding, hides) = expr.root.fold(
+            false,
+            |_, _| true,
+            |condition, compound| {
+                (
+                    Binding::condition(condition, true, compound),
+                    self.prune && condition.may_hide_directory(self.prune_root),
+                )
+            },
+            |_, _, _, _| false,
+            |and, (a, x), (b, y)| (a.max(b), if and { x && y } else { x || y }),
+        );
+        let binding = self.binding.max(binding);
+        if hides {
+            binding.max(Binding::Current)
+        } else {
+            binding
+        }
     }
 }
 
 impl FilterExpression {
-    // Preserve the ordered AST spelling used by existing checkpoints. Derived
-    // evaluation hints belong to the executable plan, never to the selection.
+    // Only the ordered expression belongs to the key, not derived execution hints.
     pub(crate) fn selection_repr(expression: Option<&Self>) -> String {
         match expression {
             None => "None".to_owned(),
@@ -500,149 +517,17 @@ impl FilterExpression {
         }
     }
 
-    // Old v2 tasks keep their existing contract. For newer keys, the
-    // ordered spelling of a glob alone cannot identify its separator rules.
-    // A fixed parent already selects distinct versions on Windows and Unix
-    // unless a mixed include takes precedence over both expressions.
-    pub(crate) fn selection_separator(
+    pub(crate) fn selection_binding(
         include: Option<&Self>,
         exclude: Option<&Self>,
-        version: u8,
-    ) -> Option<bool> {
-        if version == 2 {
-            return None;
+    ) -> (u8, Option<bool>) {
+        let plan = include.map(DirectoryPlan::include).unwrap_or_default();
+        let binding = exclude.map_or(plan.binding, |expr| plan.with_exclude(expr));
+        match binding {
+            Binding::Unchanged => (2, None),
+            Binding::Current => (15, None),
+            Binding::Separator => (15, Some(cfg!(windows))),
         }
-        let mixed = include.is_some_and(|e| e.mixed == Mixed::Listed);
-        let mut sensitive = false;
-        for expr in [include, exclude].into_iter().flatten() {
-            let already_bound = expr.root.fold(
-                (),
-                |(), _| (),
-                |condition, ()| {
-                    let pattern = match condition {
-                        FilterCondition::Path { pattern_parts, .. }
-                            if !mixed && has_fixed_parent(pattern_parts) =>
-                        {
-                            return true;
-                        }
-                        FilterCondition::Path { pattern, .. }
-                        | FilterCondition::Name { pattern, .. }
-                        | FilterCondition::Extension { pattern, .. } => pattern,
-                        _ => return false,
-                    };
-                    sensitive |= pattern.as_str().contains(['/', '\\', '*', '?', '[']);
-                    false
-                },
-                |(), _, left, _| *left,
-                |_, _, right| right,
-            );
-            if already_bound {
-                return None;
-            }
-        }
-        sensitive.then_some(cfg!(windows))
-    }
-
-    /// A skipped subtree can already be behind a saved cursor. Select by expression
-    /// shape, even for branches that happened to short-circuit on the last scan.
-    pub(crate) fn selection_version(include: Option<&Self>, exclude: Option<&Self>) -> u8 {
-        fn visit(node: &FilterASTNode, mode: FilterMode, path_version: u8) -> u8 {
-            node.fold(
-                path_version,
-                |version, and| {
-                    if !and {
-                        version.max(5)
-                    } else if mode == FilterMode::Exclude {
-                        version.max(4)
-                    } else if version >= 5 {
-                        version.max(6)
-                    } else {
-                        version
-                    }
-                },
-                |condition, path_version| match condition {
-                    FilterCondition::DirDate { .. } => {
-                        if mode == FilterMode::Exclude {
-                            6
-                        } else {
-                            5
-                        }
-                    }
-                    // Even a literal a/b used to inherit through a//b. A saved
-                    // cursor cannot tell us whether an opaque key has been crossed.
-                    FilterCondition::Path { pattern_parts, .. }
-                        if has_fixed_parent(pattern_parts) =>
-                    {
-                        if cfg!(windows) {
-                            13
-                        } else {
-                            8
-                        }
-                    }
-                    FilterCondition::Path { pattern_parts, .. }
-                        if pattern_parts
-                            .iter()
-                            .any(|part| part.0.as_str().contains('/')) =>
-                    {
-                        path_version.max(6)
-                    }
-                    // A name after only globstars is independent of intervening
-                    // separators. Preserve its existing negative-exclusion version.
-                    FilterCondition::Path {
-                        operator: CompareOp::Ne,
-                        pattern_after_wildcard,
-                        ..
-                    } if mode == FilterMode::Exclude && !pattern_after_wildcard.is_empty() => {
-                        path_version.max(4)
-                    }
-                    FilterCondition::Path { .. } => path_version,
-                    // Truncation also assigned negative seconds just before 1970 to day zero.
-                    FilterCondition::Modified {
-                        operator: CompareOp::Eq | CompareOp::Ne,
-                        value: ModifiedValue::AbsoluteEpoch(epoch),
-                    } if *epoch < 86_400 => 7,
-                    FilterCondition::Modified { .. } if mode == FilterMode::Exclude => 3,
-                    _ => 2,
-                },
-                |_, _, _, _| false,
-                |_, a, b| a.max(b),
-            )
-        }
-        let effects = exclude.map(|x| {
-            x.root.directory_effects(
-                include.is_some_and(|e| e.root.can_prune_listed(true)),
-                x.root.has_directory_date(),
-            )
-        });
-        let changed_prefix = effects.as_ref().is_some_and(|plan| {
-            plan.changed_prefix
-                || (plan.cached_root
-                    && (include.is_some_and(|e| e.root.reads_root(false))
-                        || exclude.is_some_and(|e| e.root.reads_root(true))))
-        });
-        // Previously hidden entries only consulted an include with dates. Other
-        // path includes may have saved extra listings and failures in their totals.
-        let included = include.map_or(2, |e| {
-            // A previous scan could descend after a mixed OR miss and
-            // persist extra listings or failures before the saved cursor.
-            if e.mixed == Mixed::Listed {
-                return 14;
-            }
-            let path_version = if e.can_prune
-                && !e.root.has_directory_date()
-                && effects.is_some_and(|plan| matches!(plan.exclusion, DirectoryExclusion::MayHide))
-                && e.root.can_prune_listed(false)
-            {
-                7
-            } else {
-                2
-            };
-            visit(&e.root, FilterMode::Include, path_version)
-        });
-        let excluded = exclude.map_or(2, |e| visit(&e.root, FilterMode::Exclude, 2));
-        included
-            .max(excluded)
-            .max(if changed_prefix { 9 } else { 2 })
     }
 }
 
