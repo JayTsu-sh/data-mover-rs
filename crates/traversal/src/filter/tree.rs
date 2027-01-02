@@ -15,10 +15,7 @@ pub(super) struct Child {
 impl Child {
     pub(super) fn new(node: Arc<FilterASTNode>) -> Self {
         let has_subtree_filter = match node.as_ref() {
-            FilterASTNode::Condition(condition) => matches!(
-                condition,
-                FilterCondition::Path { .. } | FilterCondition::DirDate { .. }
-            ),
+            FilterASTNode::Condition(condition) => condition.has_subtree_filter(),
             FilterASTNode::And(a, b, _) | FilterASTNode::Or(a, b, _) => {
                 a.has_subtree_filter || b.has_subtree_filter
             }

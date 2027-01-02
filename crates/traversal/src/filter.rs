@@ -632,14 +632,8 @@ impl<'a> Lexer<'a> {
     fn parse_modified_value(value: &str, op: CompareOp) -> Result<ModifiedValue> {
         let (unquoted, quoted) = date_literal(value)?;
 
-        // 带引号且含 '-' → ISO 8601 日期 "YYYY-MM-DD" 或 "YYYY-MM-DDTHH:MM:SS"
-        if quoted && unquoted.contains('-') {
-            let epoch = parse_date_to_epoch(unquoted)?;
-            return Ok(ModifiedValue::AbsoluteEpoch(epoch));
-        }
-
-        // 带引号且含 'T' → ISO 8601 日期时间
-        if quoted && unquoted.contains('T') {
+        // Quoted ISO dates and timestamps use the same strict calendar parser.
+        if quoted && unquoted.contains(['-', 'T']) {
             let epoch = parse_date_to_epoch(unquoted)?;
             return Ok(ModifiedValue::AbsoluteEpoch(epoch));
         }
@@ -1017,10 +1011,7 @@ impl ParsedExpression {
             FilterCondition::DirDate { .. } => true,
             _ => false,
         };
-        let inherited = matches!(
-            condition,
-            FilterCondition::Path { .. } | FilterCondition::DirDate { .. }
-        );
+        let inherited = condition.has_subtree_filter();
         let positive_paths_only = matches!(
             condition,
             FilterCondition::Path {
@@ -1562,6 +1553,10 @@ impl BitOr for MatchResult {
 }
 
 impl FilterCondition {
+    fn has_subtree_filter(&self) -> bool {
+        matches!(self, Self::Path { .. } | Self::DirDate { .. })
+    }
+
     fn evaluate_path(
         &self,
         file_path: Option<&str>,
