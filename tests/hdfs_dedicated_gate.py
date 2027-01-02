@@ -80,7 +80,7 @@ def validate_ha_config(env, location, directory, *, restore_only=False, switchin
     props = client_settings(directory, topology_only=restore_only)
     if props.get("dfs.nameservices") != "hdfs-ha":
         raise ValueError("expected isolated hdfs-ha nameservice")
-    endpoints = ha_rpc_endpoints(props, "hdfs-ha")
+    endpoints = ha_rpc_endpoints(props, "hdfs-ha", hosts_only=restore_only)
     if set(endpoints) != {"nn1", "nn2"}:
         raise ValueError("unexpected dedicated HA node list")
     members = validate_rpc_hosts(endpoints, restore_only=restore_only,

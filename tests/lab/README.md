@@ -388,7 +388,9 @@ Repeated IDs and conflicting definitions of the same lab setting within one file
 stop the run before any fixture or service changes.
 The runner requires port 9000 for both dedicated NameNode RPC endpoints and
 checks each short name or FQDN against the corresponding VM address. Fixed-IP
-service restoration does not depend on the runner's RPC port setting.
+service restoration still checks both configured host identities if an RPC port
+is missing or invalid. The switch and storage cleanup remain blocked until
+both RPC ports are valid.
 The storage and HTTPS capacity checks reject HA settings that replace these
 addresses with reverse DNS names (`dfs.client.failover.resolve-needed.hdfs-ha=true`
 and `dfs.client.failover.resolver.useFQDN.hdfs-ha` true or absent). Explicit

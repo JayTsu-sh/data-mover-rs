@@ -262,6 +262,46 @@ socket.getaddrinfo = resolve
         self.assertFalse(self.receipt.exists())
         self.assertEqual(self.active.read_text().strip(), "nn1")
 
+    def test_port_drift_after_stop_allows_recovery_but_not_storage_cleanup(self):
+        (self.home / "ssh").rename(self.home / "normal-ssh")
+        self.script("ssh", """
+        if [[ ${!#} == *'stop hadoop-namenode.service' ]]; then
+          sed -i "s/10.131.9.33:9000/10.131.9.33:0/" "$HOME/hdfs-site.xml"
+        fi
+        exec "$HOME/normal-ssh" "$@"
+        """)
+        output = self.home / "report"
+        self.launch(HA, self.run_id, success=False, HDFS_HA_OUTPUT=str(output))
+        fields = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        self.assertEqual(fields["restoration"], "success")
+        self.assertEqual(fields["cleanup"], "failure")
+        self.assertFalse((self.home / "deleted").exists())
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(self.active.read_text().strip(), "nn1")
+
+    def test_restore_only_requires_pinned_hosts_even_when_ports_are_unusable(self):
+        site = self.home / "hdfs-site.xml"
+        valid = site.read_text()
+        self.receipt.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.receipt.write_text("nn2\n")
+        for address in ("192.0.2.30:0", "10.131.9.30:22@other", "10.131.9.30:22:90", ""):
+            with self.subTest(invalid=address):
+                site.write_text(valid.replace("10.131.9.30:9000", address))
+                self.launch(HA, self.run_id, "--restore-only", success=False)
+                self.assertEqual(self.receipt.read_text().strip(), "nn2")
+                self.assertEqual(self.active.read_text().strip(), "nn1")
+        for suffix in (":0", ":90000", ":", "", ":invalid", ": 9000", ":9 000"):
+            with self.subTest(port=suffix):
+                site.write_text(valid.replace("10.131.9.30:9000", "10.131.9.30" + suffix))
+                self.receipt.write_text("nn2\n")
+                self.active.write_text("nn1")
+                self.launch(HA, self.run_id, "--restore-only")
+                self.assertFalse(self.receipt.exists())
+                self.assertEqual(self.active.read_text().strip(), "nn2")
+                self.launch(HA, self.run_id, success=False)
+                self.assertFalse((self.home / "stopped").exists())
+                self.assertFalse((self.home / "deleted").exists())
+
     def test_dedicated_readiness_requires_one_usable_member_but_stop_requires_both(self):
         self.script("getent", """
         case "$2" in

@@ -85,7 +85,7 @@ def rpc_addresses(host, *, eager):
         return set()
 
 
-def ha_rpc_endpoints(settings, service):
+def ha_rpc_endpoints(settings, service, *, hosts_only=False):
     # With both flags enabled hdfs-native replaces each IP with its PTR name.
     # Checking the original address cannot establish where that name connects.
     if (eager_rpc_resolution(settings, service)
@@ -98,8 +98,17 @@ def ha_rpc_endpoints(settings, service):
     endpoints = {}
     for node in nodes:
         address = settings.get(f"dfs.namenode.rpc-address.{service}.{node}", "")
-        if not re.fullmatch(r"(?:\[[^\]]+\]|[^:/?#@\s]+):[0-9]+", address):
+        # Fixed-IP recovery needs a single unambiguous host, but never uses
+        # the port. Only storage clients and pre-switch checks parse it.
+        match = re.fullmatch(r"(\[[^\]]+\]|[^:/?#@\s]+)(?::([^:/?#@]*))?", address)
+        if not match:
             raise ValueError("invalid HA NameNode RPC address")
+        host, port = match.groups()
+        if hosts_only:
+            endpoints[node] = (urlsplit("hdfs://" + host).hostname, None)
+            continue
+        if not re.fullmatch(r"[0-9]+", port or ""):
+            raise ValueError("invalid HA NameNode RPC port")
         endpoint = urlsplit("hdfs://" + address)
         if not endpoint.hostname or not endpoint.port:
             raise ValueError("missing HA NameNode RPC address or port")
