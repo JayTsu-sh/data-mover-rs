@@ -49,6 +49,7 @@ jobs:
         run: >-
           cargo test --locked -p data-mover-traversal --lib --
           --test-threads=1 glob_separator selection_keys_follow directory_field_domains
+          mainline_ calendar_pruning_and_path_globs old_checkpoints_cannot_skip
       - name: Save build cache even when runtime tests fail
         if: always() && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
