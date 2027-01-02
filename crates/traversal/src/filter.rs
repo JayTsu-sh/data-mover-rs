@@ -1,6 +1,8 @@
 // 标准库
 use std::fmt;
+use std::iter::from_fn;
 use std::ops::{BitAnd, BitOr};
+use std::path::is_separator;
 use std::sync::Arc;
 
 // 外部crate
@@ -1624,7 +1626,7 @@ impl FilterCondition {
 // has already checked the syntax, including leading ! and a literal first ].
 fn glob_atoms(pattern: &str) -> impl Iterator<Item = (usize, &str)> {
     let mut chars = pattern.char_indices().peekable();
-    std::iter::from_fn(move || {
+    from_fn(move || {
         let (index, ch) = chars.next()?;
         let end = if ch == '[' {
             chars.next_if(|&(_, c)| c == '!');
@@ -1641,7 +1643,7 @@ fn split_glob_components(pattern: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut start = 0;
     for (index, atom) in glob_atoms(pattern) {
-        if atom.starts_with(std::path::is_separator) {
+        if atom.starts_with(is_separator) {
             parts.push(pattern[start..index].to_owned());
             start = index + 1;
         }
@@ -1727,7 +1729,7 @@ fn first_matching_prefix(
     // actual ancestor of a storage key, even if a name contains backslashes.
     if !recursive {
         let end = path
-            .match_indices(std::path::is_separator)
+            .match_indices(is_separator)
             .map(|(i, _)| i)
             .chain([path.len()])
             .nth(parts.len() - 1)?;
@@ -1774,13 +1776,13 @@ impl FixedPrefix {
         }
         for (PathSegment(part), name) in parts[self.depth..]
             .iter()
-            .zip(path[self.offset..].split(std::path::is_separator))
+            .zip(path[self.offset..].split(is_separator))
         {
             if part.as_str() == "**" {
                 // A globstar can consume any number of empty components.
                 // Only a name beyond the pending mismatch confirms it.
                 if self.relation == PrefixRelation::EmptyMismatch {
-                    if !path[self.offset..].contains(|c| !std::path::is_separator(c)) {
+                    if !path[self.offset..].contains(|c| !is_separator(c)) {
                         self.offset = path.len() + 1;
                         break;
                     }
@@ -1831,7 +1833,7 @@ fn match_directory_prefix(file_path: &str, path_pattern: &PathPatternMatch<'_>) 
     }
     // Once a fixed-length pattern misses a named boundary, it cannot
     // match deeper. Only an unnamed boundary needs the full negative proof.
-    let mut names = file_path.split_terminator(std::path::is_separator);
+    let mut names = file_path.split_terminator(is_separator);
     if recursive.is_empty()
         && let Some(last) = names.nth(fixed.len().saturating_sub(1))
         && (!path_pattern.negative || fixed.len() == 1 || !last.is_empty())
@@ -1848,10 +1850,7 @@ fn match_directory_prefix(file_path: &str, path_pattern: &PathPatternMatch<'_>) 
         || recursive.get(1).is_some_and(|PathSegment(suffix)| {
             names.nth(fixed.len()).is_some()
                 && !suffix.matches_with(
-                    file_path
-                        .rsplit(std::path::is_separator)
-                        .next()
-                        .unwrap_or(file_path),
+                    file_path.rsplit(is_separator).next().unwrap_or(file_path),
                     GLOB_MATCH_OPTIONS,
                 )
         })

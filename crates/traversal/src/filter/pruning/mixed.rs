@@ -1,4 +1,6 @@
 //! Which outer conjunctions can lose a subtree proof after an OR miss?
+use std::path::is_separator;
+
 use super::{
     CompareOp, FilterASTNode, FilterCondition, PathShape, listed_path_effects, path_rejects_root,
 };
@@ -86,7 +88,7 @@ impl Branch {
                     }
                     return branch;
                 }
-                let shape = PathShape::of(pattern_parts, std::path::is_separator);
+                let shape = PathShape::of(pattern_parts, is_separator);
                 let (listed, can_prune) = listed_path_effects(*operator, pattern, pattern_parts);
                 branch.proof = if can_prune {
                     Mixed::Listed

@@ -1,3 +1,6 @@
+use std::iter::from_fn;
+use std::path::is_separator;
+
 use data_mover_storage_core::storage::artifacts::ARTIFACT_PREFIX;
 
 mod mixed;
@@ -49,7 +52,7 @@ fn component_pattern(mut pattern: &str) -> &str {
     let mut recursive = false;
     while let Some(rest) = pattern
         .strip_prefix("**")
-        .and_then(|s| s.strip_prefix(std::path::is_separator))
+        .and_then(|s| s.strip_prefix(is_separator))
     {
         recursive = true;
         pattern = rest;
@@ -65,7 +68,7 @@ fn component_pattern(mut pattern: &str) -> &str {
 // ranges supply no candidates. Character classes cannot match separators.
 fn class_ranges(chars: &str) -> impl Iterator<Item = (char, char)> {
     let mut chars = chars.chars();
-    std::iter::from_fn(move || {
+    from_fn(move || {
         let start = chars.next()?;
         let mut tail = chars.clone();
         if let (Some('-'), Some(end)) = (tail.next(), tail.next()) {
@@ -83,11 +86,40 @@ fn ranges_all(chars: &str, accepts: impl Fn(char) -> bool) -> bool {
     class_ranges(chars).all(|(start, end)| (start..=end).all(&accepts))
 }
 
-fn class_all(class: &str, accepts: impl Fn(char) -> bool) -> bool {
-    let Some(excluded) = class.strip_prefix('!') else {
-        return ranges_all(class, accepts);
-    };
-    complement_all(excluded, accepts)
+struct CharacterClass<'a> {
+    ranges: &'a str,
+    negated: bool,
+}
+
+impl<'a> CharacterClass<'a> {
+    fn parse(atom: &'a str) -> Option<Self> {
+        let body = atom.strip_prefix('[')?.strip_suffix(']')?;
+        let excluded = body.strip_prefix('!');
+        Some(Self {
+            ranges: excluded.unwrap_or(body),
+            negated: excluded.is_some(),
+        })
+    }
+
+    fn all(&self, accepts: impl Fn(char) -> bool) -> bool {
+        if self.negated {
+            complement_all(self.ranges, accepts)
+        } else {
+            ranges_all(self.ranges, accepts)
+        }
+    }
+
+    fn covers(&self, unavailable: fn(char) -> bool) -> bool {
+        if self.negated {
+            ranges_all(self.ranges, unavailable)
+        } else {
+            complement_all(self.ranges, unavailable)
+        }
+    }
+
+    fn contains_backslash(&self) -> bool {
+        class_ranges(self.ranges).any(|(lo, hi)| (lo..=hi).contains(&'\\')) != self.negated
+    }
 }
 
 // Check the gaps in a union of scalar ranges. Both an impossible negated
@@ -117,7 +149,7 @@ fn complement_all(excluded: &str, accepts: impl Fn(char) -> bool) -> bool {
 
 // Glob classes never consume separators. Storage paths also forbid NUL.
 fn unavailable_in_class(c: char) -> bool {
-    c == '\0' || std::path::is_separator(c)
+    c == '\0' || is_separator(c)
 }
 
 fn covers_every_name(pattern: &str, may_be_empty: bool, unavailable: fn(char) -> bool) -> bool {
@@ -141,14 +173,10 @@ fn covers_every_name(pattern: &str, may_be_empty: bool, unavailable: fn(char) ->
             return false;
         }
         if atom != "?" {
-            let Some(class) = atom.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            let Some(class) = CharacterClass::parse(atom) else {
                 return false;
             };
-            let covers = match class.strip_prefix('!') {
-                Some(excluded) => ranges_all(excluded, unavailable),
-                None => complement_all(class, unavailable),
-            };
-            if !covers {
+            if !class.covers(unavailable) {
                 return false;
             }
         }
@@ -209,7 +237,7 @@ impl FilterExpression {
     pub(super) fn path_can_prune(parts: &[PathSegment]) -> bool {
         // Raw FilterInput has no StoragePath validation. Only separators
         // are excluded by glob itself, even inside a negated class.
-        PathShape::of(parts, std::path::is_separator).can_reject_descendants()
+        PathShape::of(parts, is_separator).can_reject_descendants()
     }
 }
 
@@ -241,8 +269,8 @@ fn forces_unlisted_name(pattern: &str) -> bool {
         let mut atoms = super::glob_atoms(pattern);
         let fixed = text.chars().all(|expected| {
             atoms.next().is_some_and(|(_, atom)| {
-                if let Some(class) = atom.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                    class_all(class, |c| unavailable_in_class(c) || c == expected)
+                if let Some(class) = CharacterClass::parse(atom) {
+                    class.all(|c| unavailable_in_class(c) || c == expected)
                 } else {
                     atom.starts_with(expected)
                 }
@@ -263,10 +291,8 @@ fn possible_component(pattern: &str, extension: bool, may_be_empty: bool) -> boo
     let pattern = component_pattern(pattern);
     (may_be_empty || !pattern.is_empty())
         && super::glob_atoms(pattern).all(|(_, atom)| {
-            if let Some(class) = atom.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                !class_all(class, |c| {
-                    unavailable_in_class(c) || (extension && c == '.')
-                })
+            if let Some(class) = CharacterClass::parse(atom) {
+                !class.all(|c| unavailable_in_class(c) || (extension && c == '.'))
             } else {
                 !(atom == "\0" || atom == "/" && !cfg!(windows) || atom == "." && extension)
             }
@@ -397,6 +423,13 @@ enum Binding {
     Separator,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Context {
+    Include,
+    IncludeOr,
+    Exclude,
+}
+
 impl Binding {
     fn glob(pattern: &str) -> Self {
         // A bare globstar consumes separators on both platforms. In a class
@@ -405,10 +438,8 @@ impl Binding {
             return Self::Unchanged;
         }
         let sensitive = super::glob_atoms(pattern).any(|(_, atom)| {
-            if let Some(class) = atom.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                let excluded = class.strip_prefix('!');
-                let mut ranges = class_ranges(excluded.unwrap_or(class));
-                ranges.any(|(lo, hi)| (lo..=hi).contains(&'\\')) != excluded.is_some()
+            if let Some(class) = CharacterClass::parse(atom) {
+                class.contains_backslash()
             } else {
                 matches!(atom, "*" | "?" | "/" | "\\")
             }
@@ -420,10 +451,10 @@ impl Binding {
         }
     }
 
-    fn condition(condition: &FilterCondition, exclude: bool, compound_path: bool) -> Self {
+    fn condition(condition: &FilterCondition, context: Context) -> Self {
         match condition {
             FilterCondition::DirDate { .. } => Self::Current,
-            FilterCondition::Modified { .. } if exclude => Self::Current,
+            FilterCondition::Modified { .. } if context == Context::Exclude => Self::Current,
             FilterCondition::Modified {
                 operator: CompareOp::Eq | CompareOp::Ne,
                 value: ModifiedValue::AbsoluteEpoch(epoch),
@@ -435,7 +466,7 @@ impl Binding {
             } => {
                 // Slashes inside a class used to split a path as well.
                 let glob = Self::glob(pattern.as_str());
-                if compound_path
+                if context == Context::IncludeOr
                     || pattern_parts
                         .iter()
                         .any(|part| part.0.as_str().contains('/'))
@@ -463,10 +494,10 @@ struct DirectoryPlan {
 impl DirectoryPlan {
     fn include(expr: &FilterExpression) -> Self {
         let mut plan = expr.root.fold(
-            false,
-            |under_or, and| under_or || !and,
-            |condition, under_or| {
-                let binding = Binding::condition(condition, false, under_or);
+            Context::Include,
+            |context, and| if and { context } else { Context::IncludeOr },
+            |condition, context| {
+                let binding = Binding::condition(condition, context);
                 if let FilterCondition::Path {
                     operator,
                     pattern,
@@ -548,7 +579,7 @@ struct Exclusion {
 
 impl Exclusion {
     fn leaf(condition: &FilterCondition) -> Self {
-        let binding = Binding::condition(condition, true, false);
+        let binding = Binding::condition(condition, Context::Exclude);
         if let FilterCondition::Path {
             operator, pattern, ..
         } = condition
