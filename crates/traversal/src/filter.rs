@@ -714,17 +714,17 @@ impl<'a> Lexer<'a> {
 // as both delimiters, even when it is the entire input.
 fn date_literal(value: &str) -> Result<(&str, bool)> {
     let text = value.trim();
-    for quote in ['\'', '"'] {
-        if let Some(rest) = text.strip_prefix(quote) {
-            return rest
-                .strip_suffix(quote)
-                .map(|inner| (inner, true))
-                .ok_or_else(|| {
-                    StorageError::InvalidFilterExpression("Unclosed date literal".to_owned())
-                });
-        }
+    let quotes = ['\'', '"'];
+    let inner = quotes
+        .into_iter()
+        .find_map(|quote| text.strip_prefix(quote)?.strip_suffix(quote));
+    let literal = inner.unwrap_or(text);
+    if literal.contains(quotes) {
+        return Err(StorageError::InvalidFilterExpression(
+            "Unexpected quote in date literal".to_owned(),
+        ));
     }
-    Ok((text, false))
+    Ok((literal, inner.is_some()))
 }
 
 /// 解析 "YYYY-MM-DD" 或 "YYYY-MM-DDTHH:MM:SS" 格式日期为 epoch seconds
