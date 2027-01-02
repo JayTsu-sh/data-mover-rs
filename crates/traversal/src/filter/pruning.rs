@@ -423,13 +423,6 @@ pub(crate) enum Binding {
     Separator,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Context {
-    Include,
-    IncludeOr,
-    Exclude,
-}
-
 impl Binding {
     fn glob(pattern: &str) -> Self {
         // A bare globstar consumes separators on both platforms. In a class
@@ -451,7 +444,7 @@ impl Binding {
         }
     }
 
-    fn condition(condition: &FilterCondition, context: Context) -> Self {
+    fn condition(condition: &FilterCondition) -> Self {
         match condition {
             FilterCondition::DirDate { .. } => Self::Current,
             FilterCondition::Modified {
@@ -465,10 +458,9 @@ impl Binding {
             } => {
                 // Slashes inside a class used to split a path as well.
                 let glob = Self::glob(pattern.as_str());
-                if context == Context::IncludeOr
-                    || pattern_parts
-                        .iter()
-                        .any(|part| part.0.as_str().contains('/'))
+                if pattern_parts
+                    .iter()
+                    .any(|part| part.0.as_str().contains('/'))
                 {
                     glob.max(Self::Current)
                 } else {
@@ -485,6 +477,8 @@ impl Binding {
 
 #[derive(Clone, Copy, Default)]
 struct DirectoryPlan {
+    path_under_or: bool,
+    components_only: bool,
     binding: Binding,
     may_match: Directories,
     prune: Directories,
@@ -493,30 +487,25 @@ struct DirectoryPlan {
 impl DirectoryPlan {
     fn include(expr: &FilterExpression, excluded: Option<&FilterCondition>) -> Self {
         let mut plan = expr.root.fold(
-            Context::Include,
-            |context, and| {
-                if and || expr.positive_paths_only {
-                    context
-                } else {
-                    Context::IncludeOr
-                }
-            },
-            |condition, context| Self::leaf(condition, context, excluded),
+            false,
+            |in_or, and| in_or || !and,
+            |condition, in_or| Self::leaf(condition, in_or, excluded),
             |_, _, _, _| false,
             Self::join,
         );
-        if expr.mixed == Mixed::Listed {
+        // Single, nonempty path components either settle the first named
+        // segment or reject it completely. At the unnamed root none can
+        // prune. OR cannot combine a local miss with a subtree rejection.
+        if expr.mixed == Mixed::Listed
+            || (plan.path_under_or && !expr.positive_paths_only && !plan.components_only)
+        {
             plan.binding = plan.binding.max(Binding::Current);
         }
         plan
     }
 
-    fn leaf(
-        condition: &FilterCondition,
-        context: Context,
-        excluded: Option<&FilterCondition>,
-    ) -> Self {
-        let binding = Binding::condition(condition, context);
+    fn leaf(condition: &FilterCondition, in_or: bool, excluded: Option<&FilterCondition>) -> Self {
+        let binding = Binding::condition(condition);
         if let FilterCondition::Path {
             operator,
             pattern,
@@ -533,6 +522,9 @@ impl DirectoryPlan {
             );
             return Self {
                 binding,
+                path_under_or: in_or,
+                components_only: pattern_parts.len() == 1
+                    && !pattern.matches_with("", super::GLOB_MATCH_OPTIONS),
                 may_match: Directories::BOTH,
                 prune: if covered {
                     Directories::default()
@@ -562,6 +554,8 @@ impl DirectoryPlan {
         // combine its binding. Path ORs and dates already require current keys.
         Self {
             binding: left.binding.max(right.binding),
+            path_under_or: left.path_under_or || right.path_under_or,
+            components_only: left.components_only && right.components_only,
             may_match: left.may_match.combine(and, right.may_match),
             prune: if and {
                 left.prune.union(left.may_match.intersect(right.prune))
@@ -573,10 +567,10 @@ impl DirectoryPlan {
 
     fn with_exclude(self, expr: &FilterExpression) -> Binding {
         let exclude = expr.root.fold(
-            Context::Exclude,
-            |context, _| context,
-            Exclusion::leaf,
-            |_, _, _, _| false,
+            (),
+            |(), _| (),
+            |condition, ()| Exclusion::leaf(condition),
+            |(), _, _, _| false,
             Exclusion::join,
         );
         let binding = self.binding.max(exclude.binding);
@@ -619,8 +613,8 @@ struct Exclusion {
 }
 
 impl Exclusion {
-    fn leaf(condition: &FilterCondition, context: Context) -> Self {
-        let binding = Binding::condition(condition, context);
+    fn leaf(condition: &FilterCondition) -> Self {
+        let binding = Binding::condition(condition);
         let FilterCondition::Path {
             operator,
             pattern,

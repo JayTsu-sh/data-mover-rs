@@ -715,3 +715,39 @@ fn mainline_time_range_shares_one_missing_observation() {
         assert_binding(&filter(None, Some(rule)), CURRENT);
     }
 }
+
+#[test]
+fn mainline_component_path_disjunction_has_no_local_misses_on_named_directories() {
+    let rule = "path != '[a-z]' or path == a";
+    let f = filter(Some(rule), None);
+    assert_eq!(
+        blake3::Hash::from(*f.selection_key()).to_hex().as_str(),
+        "d5d466de23f842ffcff60386ec25de846fbf535d29f3eb04f723c14c649cb418"
+    );
+    for (path, expected) in [
+        ("", (false, true, true)),
+        ("a", (true, true, true)),
+        ("b", (false, false, false)),
+        ("keep", (true, true, true)),
+    ] {
+        assert_eq!(decide(&f, path, EntryKind::Directory, None, None), expected);
+    }
+    for other in [
+        "path == a or path != '[a-z]'",
+        "path != a or path != b",
+        "(path == keep and path != drop) or path == a",
+    ] {
+        assert_binding(&filter(Some(other), None), MAINLINE);
+    }
+    for other in [
+        "path != '[a-z]' or path != '/'",
+        "path != '[a-z]' or name == a",
+    ] {
+        assert_binding(&filter(Some(other), None), CURRENT);
+    }
+    assert_binding(&filter(Some(rule), Some("type == dir")), CURRENT);
+    assert_binding(
+        &filter(Some("path != '[a-z]' or path == '*'"), None),
+        TAGGED,
+    );
+}
