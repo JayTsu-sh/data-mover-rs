@@ -802,7 +802,7 @@ socket.getaddrinfo = resolve
                 self.assertEqual(order.read_text().splitlines(), ["fresh", "fresh"])
                 self.assertEqual(report.read_text(), original)
 
-    def test_shared_observer_reports_actual_roles_and_cleanup(self):
+    def shared_observation_env(self, output):
         # Exercise the real gate on every sample, including both confirmations.
         self.script("ssh", r"""
         node="${!#}"
@@ -827,11 +827,14 @@ socket.getaddrinfo = resolve
         """)
         site = self.home / "hdfs-site.xml"
         site.write_text(site.read_text().replace("hdfs-ha", "hdfscluster"))
+        return dict(self.env, LAB_HDFS_MODE="shared", LAB_HDFS_LOCATION="hdfs://ci@hdfscluster/",
+                    LAB_HDFS_BASE_PATH="/tmp/terrasync-nightly/terrasync-lab-ci",
+                    LAB_HDFS_FINGERPRINT="shared/test", HDFS_HA_OUTPUT=str(output),
+                    FIRST_GATEWAY=GATEWAYS[0])
+
+    def test_shared_observer_reports_actual_roles_and_cleanup(self):
         output = self.home / "output"
-        env = dict(self.env, LAB_HDFS_MODE="shared", LAB_HDFS_LOCATION="hdfs://ci@hdfscluster/",
-                   LAB_HDFS_BASE_PATH="/tmp/terrasync-nightly/terrasync-lab-ci",
-                   LAB_HDFS_FINGERPRINT="shared/test", HDFS_HA_OUTPUT=str(output),
-                   FIRST_GATEWAY=GATEWAYS[0])
+        env = self.shared_observation_env(output)
         for result, fail_query in (("success", 0), ("failure", 0), ("success", 3), ("success", 4)):
             with self.subTest(cleanup=result, fail_query=fail_query):
                 env["FAIL_QUERY"] = str(fail_query)
@@ -858,6 +861,35 @@ socket.getaddrinfo = resolve
         self.assertNotIn("Operator may now", process.stdout)
         self.assertIn("observation=failure", output.read_text())
         self.assertIn("cleanup=success", output.read_text())
+
+    def test_shared_cancellation_during_cleanup_keeps_observation(self):
+        output = self.home / "output"
+        env = self.shared_observation_env(output)
+        # Signal the controller group only after the supervisor has actually
+        # started cleanup. The completed observation must survive cancellation.
+        (self.home / "cargo").rename(self.home / "normal-cargo")
+        self.script("cargo", """
+            if [[ $1 == test ]]; then
+                kill -s "$INTERRUPT" -- "-$CONTROLLER"
+                exec sleep 30
+            fi
+            exec "$HOME/normal-cargo" "$@"
+        """)
+        for sig in ("TERM", "HUP", "INT"):
+            with self.subTest(during_cleanup=sig):
+                for node in ("nn1", "nn2"):
+                    (self.home / node).unlink(missing_ok=True)
+                output.write_text("")
+                process = subprocess.run(
+                    ["bash", "-c", 'export CONTROLLER=$$; exec "$@"', "_", HA, self.run_id],
+                    env=dict(env, FAIL_QUERY="0", INTERRUPT=sig, RUNNER_TEMP=str(self.home)),
+                    cwd=ROOT, start_new_session=True, capture_output=True, text=True, timeout=12)
+                self.assertIn("switch nn1 to nn2 verified", process.stdout)
+                self.assertEqual(process.returncode, 143, process)
+                self.assertEqual(dict(line.split("=", 1) for line in output.read_text().splitlines()),
+                                 dict(fingerprint="shared/test", active_before="nn1", active_after="nn2",
+                                      observation="success", cleanup="failure"))
+                self.assertFalse(list(self.home.glob("hdfs-ha-observer.*")))
 
     def test_standalone_storage_checks_target_before_writes_and_again_on_exit(self):
         self.script("cargo", """

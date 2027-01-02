@@ -47,6 +47,9 @@ after=
 
 cleanup() {
   local status=$? cleanup_status=0
+  # Once finalization starts, a second exit would bypass the observation
+  # report and local teardown. The supervisor receives group signals itself.
+  trap 'interrupted=true' TERM INT HUP
   local restoration=skipped observation=success outcome=success fingerprint="${LAB_HDFS_FINGERPRINT:-}"
   if [[ -n "$observer_pid" ]]; then
     kill "$observer_pid" 2>/dev/null || true
@@ -82,6 +85,7 @@ cleanup() {
     fi
   fi
   if (( status != 0 )); then exit "$status"; fi
+  if [[ "$interrupted" == true ]]; then exit 143; fi
   exit "$cleanup_status"
 }
 trap cleanup EXIT

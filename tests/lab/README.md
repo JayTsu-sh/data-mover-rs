@@ -24,12 +24,16 @@ The Linux runner uses `cleanup-timeout.py` to hold the lock while the cleanup
 command runs in its own process group. On timeout or cancellation the supervisor
 sends TERM to the group. When the leader exits or the grace period expires,
 it kills remaining group members before reaping the leader. The shared tunnel
-owns teardown of its separate child group. An interrupted shared HA controller
-records skipped cleanup and leaves the fixture to the maintenance workflow's
-reconciliation step under a fresh tunnel. A successful retry preserves the
-original failure. The same supervisor bounds the HA controller's own cleanup
+owns teardown of its separate child group. If shared HA observation is interrupted
+before cleanup starts, the controller records skipped cleanup. If cleanup is
+already running, it preserves the completed observation and reports the cleanup
+result separately. In both cases the maintenance workflow retries cleanup under
+a fresh tunnel. A successful retry preserves the original failure.
+
+The same supervisor bounds the HA controller's own cleanup
 and the NFSv4.0 receipt retry with a five-second grace period. Nightly and
-Release acquire the lock separately for non-HDFS cleanup even if HDFS timed out. A successful second phase cannot clear the earlier failure.
+Release acquire the lock separately for non-HDFS cleanup even if HDFS timed out.
+A successful second phase cannot clear the earlier failure.
 
 Release validation can select a candidate different from the workflow revision.
 The selected revision must provide both the HDFS launcher and the cleanup
