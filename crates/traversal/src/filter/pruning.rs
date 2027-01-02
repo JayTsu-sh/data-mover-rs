@@ -334,19 +334,55 @@ impl FilterCondition {
         }
     }
 
-    // A standalone path exclusion either prunes or admits a named directory.
-    // A positive partial match at the unnamed root can still hide just the root.
-    // Compound path exclusions and recursive suffixes already use current semantics.
-    fn may_hide_directory(&self, check_root: bool) -> bool {
-        match self {
-            Self::Path {
-                operator, pattern, ..
-            } => {
-                check_root
-                    && *operator == CompareOp::Eq
-                    && !pattern.matches_with("", super::GLOB_MATCH_OPTIONS)
+    fn matching_directories(&self) -> Directories {
+        let named = self.directory_match_possible(false, true);
+        let root = match self {
+            Self::Name { operator, pattern } | Self::Extension { operator, pattern } => {
+                operator.accepts_match(pattern.matches_with("", super::GLOB_MATCH_OPTIONS))
             }
-            _ => self.directory_match_possible(check_root, true),
+            _ => named,
+        };
+        Directories { named, root }
+    }
+}
+
+// Keep the two populations separate across the entire conjunction. A match
+// possible only at the unnamed root cannot enable pruning a named child.
+#[derive(Clone, Copy, Default)]
+struct Directories {
+    named: bool,
+    root: bool,
+}
+
+impl Directories {
+    const BOTH: Self = Self {
+        named: true,
+        root: true,
+    };
+
+    fn any(self) -> bool {
+        self.named || self.root
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            named: self.named || other.named,
+            root: self.root || other.root,
+        }
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        Self {
+            named: self.named && other.named,
+            root: self.root && other.root,
+        }
+    }
+
+    fn combine(self, and: bool, other: Self) -> Self {
+        if and {
+            self.intersect(other)
+        } else {
+            self.union(other)
         }
     }
 }
@@ -420,9 +456,8 @@ impl Binding {
 #[derive(Clone, Copy, Default)]
 struct DirectoryPlan {
     binding: Binding,
-    may_match: bool,
-    prune: bool,
-    prune_root: bool,
+    may_match: Directories,
+    prune: Directories,
 }
 
 impl DirectoryPlan {
@@ -441,17 +476,22 @@ impl DirectoryPlan {
                 {
                     return Self {
                         binding,
-                        may_match: true,
-                        prune: listed_path_effects(*operator, pattern, pattern_parts).1,
-                        prune_root: path_rejects_root(*operator, pattern),
+                        may_match: Directories::BOTH,
+                        prune: Directories {
+                            named: listed_path_effects(*operator, pattern, pattern_parts).1,
+                            root: path_rejects_root(*operator, pattern),
+                        },
                     };
                 }
                 // Missing mtime is permissive on includes. Only a guaranteed
                 // directory miss can make the next independent AND unreachable.
                 Self {
                     binding,
-                    may_match: matches!(condition, FilterCondition::Modified { .. })
-                        || condition.directory_match_possible(true, true),
+                    may_match: if matches!(condition, FilterCondition::Modified { .. }) {
+                        Directories::BOTH
+                    } else {
+                        condition.matching_directories()
+                    },
                     ..Self::default()
                 }
             },
@@ -467,22 +507,14 @@ impl DirectoryPlan {
     fn join(and: bool, left: Self, right: Self) -> Self {
         // Even an unreachable directory branch may decide files. Always
         // combine its binding. Path ORs and dates already require current keys.
-        let reachable = |a, b| {
-            if and {
-                a || (left.may_match && b)
-            } else {
-                a && b
-            }
-        };
         Self {
             binding: left.binding.max(right.binding),
-            may_match: if and {
-                left.may_match && right.may_match
+            may_match: left.may_match.combine(and, right.may_match),
+            prune: if and {
+                left.prune.union(left.may_match.intersect(right.prune))
             } else {
-                left.may_match || right.may_match
+                left.prune.intersect(right.prune)
             },
-            prune: reachable(left.prune, right.prune),
-            prune_root: reachable(left.prune_root, right.prune_root),
         }
     }
 
@@ -490,18 +522,13 @@ impl DirectoryPlan {
         let exclude = expr.root.fold(
             (),
             |(), _| (),
-            |condition, ()| Exclusion {
-                binding: Binding::condition(condition, true, false),
-                matches: condition.directory_match_possible(true, true),
-                path: matches!(condition, FilterCondition::Path { .. }),
-                hides: self.prune && condition.may_hide_directory(self.prune_root),
-            },
+            |condition, ()| Exclusion::leaf(condition),
             |_, _, _, _| false,
             Exclusion::join,
         );
         let binding = self.binding.max(exclude.binding);
-        if exclude.hides
-            || (exclude.path && !matches!(expr.root.as_ref(), FilterASTNode::Condition(_)))
+        if self.prune.intersect(exclude.hides).any()
+            || (exclude.path.any() && !matches!(expr.root.as_ref(), FilterASTNode::Condition(_)))
         {
             binding.max(Binding::Current)
         } else {
@@ -514,20 +541,48 @@ impl DirectoryPlan {
 // The file decision can still depend on either operand's glob or date.
 struct Exclusion {
     binding: Binding,
-    matches: bool,
-    path: bool,
-    hides: bool,
+    matches: Directories,
+    path: Directories,
+    hides: Directories,
 }
 
 impl Exclusion {
+    fn leaf(condition: &FilterCondition) -> Self {
+        let binding = Binding::condition(condition, true, false);
+        if let FilterCondition::Path {
+            operator, pattern, ..
+        } = condition
+        {
+            // A partial match can hide the root without pruning it. At a
+            // named boundary a portable, single path either prunes or misses.
+            let partial_root =
+                *operator == CompareOp::Eq && !pattern.matches_with("", super::GLOB_MATCH_OPTIONS);
+            return Self {
+                binding,
+                matches: Directories::BOTH,
+                path: Directories::BOTH,
+                hides: Directories {
+                    named: false,
+                    root: partial_root,
+                },
+            };
+        }
+        let matches = condition.matching_directories();
+        Self {
+            binding,
+            matches,
+            path: Directories::default(),
+            hides: matches,
+        }
+    }
+
     fn join(and: bool, left: Self, right: Self) -> Self {
-        let combine = |a, b| if and { a && b } else { a || b };
-        let matches = combine(left.matches, right.matches);
+        let matches = left.matches.combine(and, right.matches);
         Self {
             binding: left.binding.max(right.binding),
             matches,
-            path: matches && (left.path || right.path),
-            hides: combine(left.hides, right.hides),
+            path: matches.intersect(left.path.union(right.path)),
+            hides: left.hides.combine(and, right.hides),
         }
     }
 }

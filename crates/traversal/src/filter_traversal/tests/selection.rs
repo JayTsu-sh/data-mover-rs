@@ -450,3 +450,34 @@ fn mainline_file_only_exclusions_keep_portable_path_progress() {
         cfg!(windows)
     );
 }
+
+#[test]
+fn mainline_root_only_conjunct_cannot_enable_named_directory_pruning() {
+    for (include, descends, original) in [
+        (
+            "name == '' and path == keep",
+            true,
+            "7c4b2d60649b089993169aec2ca7b42eeb5d589f07503f8ba7484b1140675ad6",
+        ),
+        (
+            "name == '' and path != '/'",
+            false,
+            "4d37ca3da7fcb6385b80f7c94fc9cdd5f29751cbb4905e66b570c649d2301615",
+        ),
+    ] {
+        let f = filter(Some(include), Some("type == dir"));
+        assert_eq!(
+            decide(&f, "", EntryKind::Directory, None, None),
+            (false, descends, descends)
+        );
+        assert_eq!(
+            decide(&f, "drop", EntryKind::Directory, None, None),
+            (false, true, true)
+        );
+        assert_eq!(
+            blake3::Hash::from(*f.selection_key()).to_hex().as_str() == original,
+            descends,
+            "{include}"
+        );
+    }
+}
