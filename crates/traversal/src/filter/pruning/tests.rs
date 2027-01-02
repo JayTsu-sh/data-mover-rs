@@ -498,3 +498,19 @@ fn directory_field_domains_check_class_complements_and_unicode_ranges() {
         }
     }
 }
+
+#[test]
+fn unpaired_date_quotes_return_a_filter_error() {
+    for field in ["dir_date", "modified"] {
+        for value in ["'", "\"", "'20240229", "20240229\"", "'20240229\""] {
+            let rule = format!("{field} > {value}");
+            assert!(
+                matches!(
+                    parse_filter_expression(&rule),
+                    Err(crate::error::StorageError::InvalidFilterExpression(_))
+                ),
+                "{rule}"
+            );
+        }
+    }
+}

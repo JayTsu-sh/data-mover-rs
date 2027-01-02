@@ -630,25 +630,16 @@ impl<'a> Lexer<'a> {
 
     /// 解析 modified 条件的值
     fn parse_modified_value(value: &str, op: CompareOp) -> Result<ModifiedValue> {
-        let trimmed = value.trim();
-
-        // 检查是否有引号包裹（绝对时间格式）
-        let unquoted = if (trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
-        {
-            &trimmed[1..trimmed.len() - 1]
-        } else {
-            trimmed
-        };
+        let (unquoted, quoted) = date_literal(value)?;
 
         // 带引号且含 '-' → ISO 8601 日期 "YYYY-MM-DD" 或 "YYYY-MM-DDTHH:MM:SS"
-        if unquoted != trimmed && unquoted.contains('-') {
+        if quoted && unquoted.contains('-') {
             let epoch = parse_date_to_epoch(unquoted)?;
             return Ok(ModifiedValue::AbsoluteEpoch(epoch));
         }
 
         // 带引号且含 'T' → ISO 8601 日期时间
-        if unquoted != trimmed && unquoted.contains('T') {
+        if quoted && unquoted.contains('T') {
             let epoch = parse_date_to_epoch(unquoted)?;
             return Ok(ModifiedValue::AbsoluteEpoch(epoch));
         }
@@ -723,6 +714,23 @@ impl<'a> Lexer<'a> {
         // 如果没有引号，尝试提取下一个token
         rest.split_whitespace().next().unwrap_or("").to_string()
     }
+}
+
+// Keep the quote distinction for ISO dates. A single quote cannot serve
+// as both delimiters, even when it is the entire input.
+fn date_literal(value: &str) -> Result<(&str, bool)> {
+    let text = value.trim();
+    for quote in ['\'', '"'] {
+        if let Some(rest) = text.strip_prefix(quote) {
+            return rest
+                .strip_suffix(quote)
+                .map(|inner| (inner, true))
+                .ok_or_else(|| {
+                    StorageError::InvalidFilterExpression("Unclosed date literal".to_owned())
+                });
+        }
+    }
+    Ok((text, false))
 }
 
 /// 解析 "YYYY-MM-DD" 或 "YYYY-MM-DDTHH:MM:SS" 格式日期为 epoch seconds
@@ -922,16 +930,7 @@ fn extract_date_from_dir_name(name: &str) -> Option<i64> {
 /// - 20240301（8 位 YYYYMMDD）
 /// - 240301（6 位 YYMMDD，year = 2000+YY）
 fn parse_dir_date_value(value: &str) -> Result<i64> {
-    let trimmed = value.trim();
-
-    // 去引号
-    let unquoted = if (trimmed.starts_with('"') && trimmed.ends_with('"'))
-        || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
-    {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    };
+    let (unquoted, _) = date_literal(value)?;
 
     // 含 '-' → YYYY-MM-DD
     if unquoted.contains('-') {
