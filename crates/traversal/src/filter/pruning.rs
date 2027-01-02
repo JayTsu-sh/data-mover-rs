@@ -487,23 +487,47 @@ impl DirectoryPlan {
     }
 
     fn with_exclude(self, expr: &FilterExpression) -> Binding {
-        let (binding, hides) = expr.root.fold(
-            false,
-            |_, _| true,
-            |condition, compound| {
-                (
-                    Binding::condition(condition, true, compound),
-                    self.prune && condition.may_hide_directory(self.prune_root),
-                )
+        let exclude = expr.root.fold(
+            (),
+            |(), _| (),
+            |condition, ()| Exclusion {
+                binding: Binding::condition(condition, true, false),
+                matches: condition.directory_match_possible(true, true),
+                path: matches!(condition, FilterCondition::Path { .. }),
+                hides: self.prune && condition.may_hide_directory(self.prune_root),
             },
             |_, _, _, _| false,
-            |and, (a, x), (b, y)| (a.max(b), if and { x && y } else { x || y }),
+            Exclusion::join,
         );
-        let binding = self.binding.max(binding);
-        if hides {
+        let binding = self.binding.max(exclude.binding);
+        if exclude.hides
+            || (exclude.path && !matches!(expr.root.as_ref(), FilterASTNode::Condition(_)))
+        {
             binding.max(Binding::Current)
         } else {
             binding
+        }
+    }
+}
+
+// Directory effects disappear when an AND cannot match any directory.
+// The file decision can still depend on either operand's glob or date.
+struct Exclusion {
+    binding: Binding,
+    matches: bool,
+    path: bool,
+    hides: bool,
+}
+
+impl Exclusion {
+    fn join(and: bool, left: Self, right: Self) -> Self {
+        let combine = |a, b| if and { a && b } else { a || b };
+        let matches = combine(left.matches, right.matches);
+        Self {
+            binding: left.binding.max(right.binding),
+            matches,
+            path: matches && (left.path || right.path),
+            hides: combine(left.hides, right.hides),
         }
     }
 }

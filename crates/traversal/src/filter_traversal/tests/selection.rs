@@ -270,7 +270,7 @@ fn selection_keys_follow_the_affected_expression_shapes() {
         (
             Some("path == keep"),
             Some("path != keep and type == file"),
-            CURRENT,
+            MAINLINE,
         ),
         (
             Some("path == keep"),
@@ -401,4 +401,52 @@ fn directory_field_domains_only_skip_provably_unreachable_conjuncts() {
             (false, false, false)
         );
     }
+}
+
+// Keys captured from d59faa76, not from the current AST formatter.
+#[test]
+fn mainline_file_only_exclusions_keep_portable_path_progress() {
+    for (rule, original) in [
+        (
+            "type == file and path == keep",
+            "07cfaeaab5de3dcae1d0204fb060fe6fc4f7520580cf41880e960a5e2bb716e4",
+        ),
+        (
+            "type == file and path != keep",
+            "37eb2abd647b8ee460282575d3e5555fc636ca9dbf1b1ea3a4740710a4ed0d2e",
+        ),
+        (
+            "path == keep and type == file",
+            "94c7ce90ec89fd0608e25c892fad89185fa83c1725e84c6e0634d2e9a95f4f2b",
+        ),
+        (
+            "path != keep and type == file",
+            "d21418ffc023f8804daef65a74e91d6c00d8d75a9390a07b25dd1f35119d828e",
+        ),
+        (
+            "type == file and path == keep or name == a",
+            "0790b47d1d0ced09c9e00a31183a31f06599fbe3cf5a1687e11e6c286a1865df",
+        ),
+        (
+            "type == file and (path == keep or path == logs)",
+            "e3685675ab5d15138142fb07eb831220695f7f96c04e56beafea7f3ddbbfeb42",
+        ),
+    ] {
+        let f = filter(None, Some(rule));
+        assert_eq!(
+            decide(&f, "keep", EntryKind::Directory, None, None),
+            (true, true, true)
+        );
+        assert_eq!(
+            blake3::Hash::from(*f.selection_key()).to_hex().as_str(),
+            original,
+            "{rule}"
+        );
+    }
+    let sensitive = filter(None, Some("type == file and path == '*.log'"));
+    assert_key(&sensitive, TAGGED);
+    assert_eq!(
+        decide(&sensitive, r"a\b.log", EntryKind::File, None, None).0,
+        cfg!(windows)
+    );
 }
