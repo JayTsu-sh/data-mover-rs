@@ -32,6 +32,7 @@ class PerformanceBaselineTest(unittest.TestCase):
             project = Path(temporary)
             lab = project / "tests" / "lab"
             lab.mkdir(parents=True)
+            (project / ".claude").symlink_to(ROOT / ".claude", target_is_directory=True)
             (lab / "run-performance-baseline.sh").write_text(RUNNER.read_text())
             (lab / "common.sh").write_text('validate_run_id() { return 0; }\n')
             large_marker = project / "large-was-run"
@@ -73,6 +74,42 @@ class PerformanceBaselineTest(unittest.TestCase):
             self.assertFalse(large_marker.exists())
             self.assertFalse(small_marker.exists())
             self.assertFalse((project / "performance-baseline.csv").exists())
+
+    def test_large_benchmark_builds_the_candidate_even_with_a_cached_binary(self):
+        runner = RUNNER.with_name("run-inflight-benchmark.sh")
+        # Run the actual selection code, stopping before any lab fixture is seeded.
+        setup = runner.read_text().split("storage_url() {")[0]
+        setup = setup.replace("/tmp/data-mover-lab", "$TEMP_ROOT") + '\n"$binary"\n'
+        with tempfile.TemporaryDirectory(prefix="baseline target ") as directory:
+            root = Path(directory)
+            cached = root / "release/examples/storage_copy"
+            cached.parent.mkdir(parents=True)
+            cached.write_text("#!/bin/sh\necho stale\n")
+            cached.chmod(0o755)
+            fresh = root / "host/release/examples/storage_copy"
+            fresh.parent.mkdir(parents=True)
+            fresh.write_text("#!/bin/sh\necho fresh\n")
+            fresh.chmod(0o755)
+            cargo = root / "cargo"
+            cargo.write_text("""#!/bin/bash
+if [[ $1 == metadata ]]; then echo "$META"; exit 0; fi
+[[ $1 == build && " $* " == *" --release "* && " $* " == *" --locked "* &&
+   " $* " == *" --example storage_copy "* ]] || exit 91
+echo "$ARTIFACT"
+exit "$STATUS"
+""")
+            cargo.chmod(0o755)
+            env = dict(os.environ, PATH=directory + os.pathsep + os.environ["PATH"], TEMP_ROOT=directory,
+                       LAB_S3_ACCESS_KEY="test", LAB_S3_SECRET_KEY="test",
+                       META=json.dumps({"target_directory": directory}),
+                       ARTIFACT=json.dumps({"reason": "compiler-artifact", "executable": str(fresh),
+                                            "target": {"kind": ["example"], "name": "storage_copy"}}))
+            for status in (0, 44):
+                result = subprocess.run(["bash", "-c", setup, str(runner), "nightly-fixture"],
+                                        cwd=ROOT, env=dict(env, RUN_ID="nightly-fixture", STATUS=str(status)),
+                                        text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(result.stdout.strip(), "fresh" if not status else "")
 
     def test_runner_fixes_conditions_and_exercises_public_scan_and_copy(self):
         runner = RUNNER.read_text()

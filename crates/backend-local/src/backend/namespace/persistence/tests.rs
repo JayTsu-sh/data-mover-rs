@@ -62,20 +62,46 @@ async fn files_directories_and_later_metadata_are_persisted_without_body_replay(
 
 #[tokio::test]
 async fn stale_data_and_replaced_inodes_are_refused() -> TestResult {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::time::Duration;
+
     let root = tempfile::tempdir()?;
     let namespace = namespace(root.path())?;
-    std::fs::write(root.path().join("file"), b"before")?;
+    let file = root.path().join("file");
+    std::fs::write(&file, b"before")?;
     let path = crate::model::StoragePath::new("file")?;
     let before = namespace.stat(&path, false).await?;
-    std::fs::write(root.path().join("file"), b"after!")?;
+    let initial = std::fs::metadata(&file)?;
+    std::fs::write(&file, b"after!")?;
+
+    // Two immediate writes can share a filesystem clock tick. Restore mtime and wait for
+    // independently observable ctime evidence before exercising the persistence guard once.
+    let handle = std::fs::File::options().write(true).open(&file)?;
+    let mtime = initial.modified()?;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            handle.set_modified(mtime)?;
+            let now = handle.metadata()?;
+            if (now.ctime(), now.ctime_nsec()) != (initial.ctime(), initial.ctime_nsec()) {
+                return Ok::<_, io::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await??;
+    drop(handle);
+    let current = namespace.stat(&path, false).await?;
+    assert_eq!(before.source_identity, current.source_identity);
+    assert_eq!(before.size, current.size);
+    assert_eq!(std::fs::metadata(&file)?.modified()?, mtime);
+    assert_ne!(before.content_version, current.content_version);
     assert!(
         namespace
             .persist_observed(&before, CancellationToken::new())
             .await
             .is_err()
     );
-    let current = namespace.stat(&path, false).await?;
-    std::fs::rename(root.path().join("file"), root.path().join("old"))?;
+    std::fs::rename(&file, root.path().join("old"))?;
     std::fs::write(root.path().join("file"), b"after!")?;
     assert!(
         namespace

@@ -4,7 +4,7 @@ use data_mover::model::{EntryKind, FailureClass, ObservedEntry, StoragePath};
 use data_mover::storage::{
     BackendConfig, HdfsBackendConfig, Storage, StorageRoleFailure, connect_backend,
 };
-use data_mover::storage::{HdfsConfig, build_hdfs_client};
+use data_mover::storage::{HdfsConfig, HdfsLocation, build_hdfs_client};
 use data_mover::transfer::TransferPolicy;
 use data_mover::traversal::{
     StorageTraversalSource, TraversalItem, TraversalOutcome, TraversalRequest, TraversalSource,
@@ -32,14 +32,19 @@ fn valid_hdfs_lab_run_id(run_id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-fn validated_hdfs_lab_root(location: &str) -> Result<data_mover::storage::HdfsLocation, String> {
+struct HdfsLabRoot {
+    location: HdfsLocation,
+    run_id: String,
+}
+
+fn validated_hdfs_lab_root(location: &str) -> Result<HdfsLabRoot, String> {
     validated_hdfs_lab_root_with_config(location, &HdfsConfig::default())
 }
 
 fn validated_hdfs_lab_root_with_config(
     location: &str,
     config: &HdfsConfig,
-) -> Result<data_mover::storage::HdfsLocation, String> {
+) -> Result<HdfsLabRoot, String> {
     let authority_end = location
         .find("://")
         .and_then(|offset| {
@@ -58,8 +63,18 @@ fn validated_hdfs_lab_root_with_config(
         .split('/')
         .filter(|component| !component.is_empty())
         .collect::<Vec<_>>();
-    let ["tmp", parent, run_id, "hdfs"] = components.as_slice() else {
-        return Err("HDFS lab root must have the fixed confined shape".to_string());
+    let shared_cluster = parsed.endpoint() == "hdfs://hdfscluster";
+    let (parent, run_id) = match components.as_slice() {
+        ["tmp", parent, run_id, "hdfs"] if !shared_cluster => (parent, run_id),
+        [
+            "tmp",
+            "terrasync-nightly",
+            "terrasync-lab-ci",
+            parent,
+            run_id,
+            "hdfs",
+        ] if shared_cluster => (parent, run_id),
+        _ => return Err("HDFS lab root must match the confined path for its cluster".to_string()),
     };
     let expected_parent = if run_id.starts_with("nightly-") {
         "data-mover-nightly"
@@ -71,10 +86,13 @@ fn validated_hdfs_lab_root_with_config(
     if *parent != expected_parent || !valid_hdfs_lab_run_id(run_id) {
         return Err("HDFS lab root does not match its validated run id".to_string());
     }
-    Ok(parsed)
+    Ok(HdfsLabRoot {
+        run_id: (*run_id).to_owned(),
+        location: parsed,
+    })
 }
 
-fn hdfs_lab_root() -> Result<data_mover::storage::HdfsLocation, Box<dyn std::error::Error>> {
+fn hdfs_lab_root() -> TestResult<HdfsLabRoot> {
     let location = std::env::var("LAB_HDFS_RUN_ROOT")?;
     validated_hdfs_lab_root_with_config(&location, &hdfs_lab_config()).map_err(Into::into)
 }
@@ -101,7 +119,7 @@ fn hdfs_short_user(user: &str) -> &str {
 }
 
 fn hdfs_lab_location(case: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let root = hdfs_lab_root()?;
+    let root = hdfs_lab_root()?.location;
     hdfs_lab_location_as(case, root.user())
 }
 
@@ -116,7 +134,7 @@ fn hdfs_lab_location_as(case: &str, user: &str) -> Result<String, Box<dyn std::e
     if user.is_empty() {
         return Err("empty HDFS lab user".into());
     }
-    let root = hdfs_lab_root()?;
+    let root = hdfs_lab_root()?.location;
     let endpoint = root
         .endpoint()
         .strip_prefix("hdfs://")
@@ -125,25 +143,21 @@ fn hdfs_lab_location_as(case: &str, user: &str) -> Result<String, Box<dyn std::e
     Ok(format!("hdfs://{user}@{endpoint}{}/{case}", root.root()))
 }
 
-fn hdfs_lab_local_path(case: &str) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
-    if case.is_empty()
-        || !case
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    {
-        return Err("unsafe local HDFS lab case name".into());
+impl HdfsLabRoot {
+    fn local_path(&self, case: &str) -> TestResult<std::path::PathBuf> {
+        if case.is_empty()
+            || !case
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err("unsafe local HDFS lab case name".into());
+        }
+        Ok(std::env::temp_dir()
+            .join("data-mover-lab")
+            .join(&self.run_id)
+            .join("hdfs")
+            .join(case))
     }
-    let root = hdfs_lab_root()?;
-    let run_id = root
-        .root()
-        .split('/')
-        .nth(3)
-        .ok_or("validated HDFS run root lost its run id")?;
-    Ok(std::env::temp_dir()
-        .join("data-mover-lab")
-        .join(run_id)
-        .join("hdfs")
-        .join(case))
 }
 
 struct HdfsFixture {
@@ -362,6 +376,51 @@ fn hdfs_lab_root_validation_rejects_broad_or_escaped_cleanup_targets() {
     )));
 }
 
+#[test]
+fn hdfs_lab_root_validation_binds_the_shared_root_to_hdfscluster() -> TestResult {
+    let config = HdfsConfig {
+        overrides: [
+            ("dfs.ha.namenodes.hdfscluster", "nn1,nn2"),
+            ("dfs.namenode.rpc-address.hdfscluster.nn1", "nn1:8020"),
+            ("dfs.namenode.rpc-address.hdfscluster.nn2", "nn2:8020"),
+            ("dfs.ha.namenodes.other-ha", "nn1"),
+            ("dfs.namenode.rpc-address.other-ha.nn1", "other:8020"),
+        ]
+        .map(|(key, value)| (key.into(), value.into()))
+        .into(),
+        ..Default::default()
+    };
+    let base = "/tmp/terrasync-nightly/terrasync-lab-ci";
+    for kind in ["nightly", "release"] {
+        for (endpoint, prefix) in [("hdfscluster", base), ("127.0.0.1:9000", "/tmp")] {
+            for attempt in [1, 2] {
+                let run = format!("{kind}-42-{attempt}");
+                let url = format!("hdfs://ci@{endpoint}{prefix}/data-mover-{kind}/{run}/hdfs");
+                let root = validated_hdfs_lab_root_with_config(&url, &config)?;
+                assert_eq!(
+                    root.local_path("fixture")?,
+                    std::env::temp_dir().join(format!("data-mover-lab/{run}/hdfs/fixture"))
+                );
+                assert!(root.local_path("../other").is_err());
+            }
+        }
+    }
+    for url in [
+        format!("hdfs://ci@other-ha{base}/data-mover-nightly/nightly-x/hdfs"),
+        format!("hdfs://ci@hdfscluster:8020{base}/data-mover-nightly/nightly-x/hdfs"),
+        format!("hdfs://ci@hdfscluster{base}/data-mover-release/nightly-x/hdfs"),
+        "hdfs://ci@hdfscluster/tmp/data-mover-nightly/nightly-x/hdfs".to_string(),
+        format!("hdfs://ci@hdfscluster{base}/data-mover-nightly"),
+        format!("hdfs://ci@hdfscluster{base}/data-mover-nightly/nightly-%2E%2E/hdfs"),
+    ] {
+        assert!(
+            validated_hdfs_lab_root_with_config(&url, &config).is_err(),
+            "{url}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires an isolated Kerberos HDFS lab and independently registered NameNode principals"]
 async fn guarded_lab_namenode_principal_binding() -> TestResult {
@@ -445,7 +504,7 @@ async fn nightly_lab_reads_root_status_without_mutation() -> Result<(), Box<dyn 
 #[tokio::test]
 #[ignore = "requires the nightly lab HDFS cluster"]
 async fn nightly_lab_cleanup_confined_run_root() -> Result<(), Box<dyn std::error::Error>> {
-    let root = hdfs_lab_root()?;
+    let root = hdfs_lab_root()?.location;
     let (client, _) = build_hdfs_client(&std::env::var("LAB_HDFS_RUN_ROOT")?, &hdfs_lab_config())?;
     cleanup::delete_with_recovery_wait(|| client.delete(root.root(), true)).await
 }

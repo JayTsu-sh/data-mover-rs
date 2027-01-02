@@ -10,7 +10,45 @@ The lab is shared by `nfs-rs`, `data-mover-rs`, and `terrasync-rs`.
 | Worker | 10.131.9.14 | 10.10.1.14 | RustFS, fault injection |
 
 Every run must call `prepare-run.sh` with a unique `nightly-*` or `release-*`
-identifier and call `cleanup-run.sh` from an `always()` step.
+identifier and call `cleanup-run.sh` from an `always()` step. Preparation attempts
+NFSv3, NFSv4.1 and the two standard S3 buckets independently. Any failure fails
+the step and blocks the full matrix. Each standalone NFSv3 or NFSv4.1 contract
+uses its own export result, and the standard S3 contract needs only the source
+bucket. NFSv4.0 and DXN use their own fixtures and run even after preparation
+fails. Cleanup still covers partial runs.
+
+After a 60-second lock wait, final HDFS cleanup and maintenance reconciliation
+have a 300-second execution limit. A further 240 seconds before forced termination
+allows the shared tunnel to finish its 230-second child watchdog and teardown.
+The Linux runner uses `cleanup-timeout.py` to hold the lock while the cleanup
+command runs in its own process group. On timeout or cancellation the supervisor
+sends TERM to the group. When the leader exits or the grace period expires,
+it kills remaining group members before reaping the leader. The shared tunnel
+owns teardown of its separate child group. The shared HA controller authorizes
+cleanup only after the child confirms it can handle cancellation. They exchange
+readiness and permission through private FIFOs with five-second read limits.
+The child records its acceptance before executing cleanup. A cancellation before
+acceptance means cleanup was skipped. Once accepted, the controller preserves
+the completed observation and reports the cleanup result separately.
+In both cases the maintenance workflow retries cleanup under
+a fresh tunnel. A successful retry preserves the original failure.
+
+The same supervisor bounds the HA controller's own cleanup
+and the NFSv4.0 receipt retry with a five-second grace period. Nightly and
+Release acquire the lock separately for non-HDFS cleanup even if HDFS timed out.
+A successful second phase cannot clear the earlier failure.
+
+Release validation can select a candidate different from the workflow revision.
+The selected revision must provide both the HDFS launcher and the cleanup
+supervisor before HDFS checks and fixture preparation can run.
+Before the DXN contract, Release checks that the candidate explicitly handles
+`--cleanup-only` without invoking the runner. In dedicated mode, a separate
+check verifies the controller's recovery option and report fields, then calls
+the candidate's report builder in memory with successful, failed and cancelled
+steps, failed restoration and a mismatched workflow attempt. The report must preserve the original
+step outcome. An incompatible candidate fails the affected check before the
+contract or switch starts. Independent tests and cleanup retain their own
+prerequisites.
 
 Management traffic uses `10.131.9.0/20`. Test data uses `10.10.1.0/24`.
 Credentials are provisioned on the self-hosted runner and must not be committed.
@@ -312,22 +350,130 @@ independent inspection retains three source versions plus the sentinel per case.
 This does not establish NFS/CIFS/HDFS fault behavior, atomic source metadata
 snapshots or task-level source purge readiness.
 
-The runner must resolve the canonical Kerberos HDFS hostnames to their lab
-management/data addresses. `health-check.sh` verifies the NameNode and both
-DataNode mappings (plus the second NameNode when HA is configured) before any
-long-running test starts.
+For direct HDFS runs, `health-check.sh` verifies the canonical Kerberos names
+before long-running tests start. On the shared cluster the TerraSync tunnel
+checks NameNode, DataNode and KDC reachability before running the health check.
+Both workflows record HDFS readiness before checking management hosts, NFS and
+RustFS. A later failure still blocks the full matrix and fails the job. HDFS
+smoke and its dependent gates can run with only HDFS ready.
 
 `run-hdfs-smoke.sh <run-id>` exercises the HDFS dependency and backend contract.
 For a Kerberized cluster, `LAB_HDFS_LOCATION` contains the percent-encoded
 principal in its username, while `LAB_HDFS_CONFIG_DIR` and `LAB_HDFS_KEYTAB`
 provide client-scoped configuration for that backend. The keytab must be mounted
 into the process running the test and is never embedded in the URL. Stateful HDFS
-cases run with one test thread so concurrent creates, appends, block deletion,
-and lease recovery do not compete for the two shared lab DataNodes.
-Root lifecycle cases use `LAB_HDFS_ADMIN_USER` (default
-`hdfs/hdfs-namenode@HDFS.LOCAL`) only to create
-and remove their isolated `/tmp/data-mover-nightly` namespace; read-only smoke
-coverage continues to use the user embedded in `LAB_HDFS_LOCATION`.
+cases run with one test thread to limit contention for the shared DataNodes
+while creating, appending, deleting blocks and recovering leases.
+When running smoke or S3 metadata tests directly in dedicated mode, use the
+pinned RPC endpoint (`10.131.9.30:9000`) or the validated `hdfs-ha` configuration.
+Both entry and cleanup check the storage target without requiring VM credentials
+or permission to stop services. The dedicated workflow launcher still requires
+the full lab configuration and explicit failover approval.
+Root lifecycle cases use the selected lab's `LAB_HDFS_ADMIN_USER` within the
+isolated run root. Read-only smoke coverage uses the user in `LAB_HDFS_LOCATION`.
+
+By default, Nightly and Release check out the same pinned JayTsu-sh/deepsync-rs lab tunnel for the
+functional HDFS checks against `hdfscluster`. The tunnel supplies the logical
+HA address, client keytab and `LAB_HDFS_BASE_PATH=/tmp/terrasync-nightly/terrasync-lab-ci`.
+Each `data-mover` run writes under `data-mover-nightly/<run-id>/hdfs` or
+`data-mover-release/<run-id>/hdfs` beneath that base. The cleanup check binds
+the shared base to the `hdfscluster` nameservice and validates the run ID and
+directory shape before deleting the run root. When `RUN_ID` is set, lab scripts
+require the same positional run ID for setup, execution, recovery and cleanup.
+For a standalone retry, use the original run ID in both places or unset `RUN_ID`.
+NFSv4.0 contract setup records its export and AUTH_SYS identity under the local run
+directory. A retry with a different mount cannot overwrite that record. Non-HDFS cleanup checks that record, removes only `data-mover-ci/<run-id>`
+through NFSv4.0 and checks that the directory is absent. A mismatch or failed
+verification fails cleanup and retains the local receipt for retry.
+
+The client connection fault gate uses the same cluster with isolated forwarding.
+The manual HA maintenance workflow always observes shared NameNode switches.
+
+For the isolated lab only, set both Actions variables `LAB_HDFS_MODE=dedicated`
+and `LAB_HDFS_ALLOW_FAILOVER=true`. Defaults are `shared` and `false`.
+The dedicated launcher skips the tunnel and uses the runner settings shown in
+`lab.example.env`. It derives `LAB_HDFS_MEMORY_LOCATION` and `LAB_HDFS_HA_LOCATION`
+from the run ID and the admin principal, and points the memory run at
+`LAB_HDFS_HA_CONFIG_DIR` — the same configuration the dedicated gate validates — so a copy or
+cleanup of an HA address loads the configuration that declares that nameservice.
+A logical `hdfs-ha` endpoint requires both configuration directories to refer to the same
+directory. Only a direct RPC endpoint may use a separate ordinary client configuration.
+The preflight reads `core-site.xml` followed by `hdfs-site.xml`. Like the client,
+it matches XML elements by local name regardless of namespace and trims property
+names and values. Use `nn1,nn2` without spaces between IDs.
+Repeated IDs and conflicting definitions of the same lab setting within one file
+stop the run before any fixture or service changes.
+The runner requires port 9000 for both dedicated NameNode RPC endpoints and
+checks each short name or FQDN against the corresponding VM address. Fixed-IP
+service restoration still checks both configured host identities if an RPC port
+is missing or invalid. The switch and storage cleanup remain blocked until
+both RPC ports are valid.
+The storage and HTTPS capacity checks reject HA settings that replace these
+addresses with reverse DNS names (`dfs.client.failover.resolve-needed.hdfs-ha=true`
+and `dfs.client.failover.resolver.useFQDN.hdfs-ha` true or absent). Explicit
+core/hdfs settings override YARN and MapReduce defaults per key. IP-only
+resolution remains supported. Fixed-IP VM recovery does not open an HDFS client.
+A name resolving to any other address blocks the run, even when the other member
+is correct. Health checks, storage entry and cleanup each require at least
+one member to pass both RPC and canonical Kerberos name checks. With lazy
+resolution the other RPC host may be unresolved. With IP-only pre-resolution
+(`resolve-needed=true`, `useFQDN=false`), every configured RPC host must
+resolve before the client can try any peer. The HTTPS capacity check applies
+the same requirement even after matching the active node. A direct RPC
+connection requires the first NameNode. Both DataNode names remain mandatory.
+Before a controlled switch the controller requires both NameNodes to pass.
+The controller can still restart and restore the verified VMs by fixed IP if DNS
+changes after a stop. Cleanup rechecks RPC resolution before deleting the run root.
+The memory gate derives its root from its positional run ID and rejects a mismatched
+launcher root before checking capacity, writing fixtures or installing cleanup. Preconfigure
+trusted SSH host keys for
+the hypervisor and both VMs. The controller checks VM 301 and 304, hostnames,
+Hadoop configuration and active/standby roles before stopping the active
+NameNode. After the last VM and RPC checks, it confirms the original roles
+and live observer, then writes the recovery receipt immediately before sending
+the stop command. A failed preflight cannot trigger service restoration.
+The dedicated observer has a 14-minute budget including the role
+checks and stop. The six-minute switch window begins after the stop completes.
+The controller checks the peer and payload, starts the former active and ZKFC,
+then restores and verifies the initial roles. A failed restoration blocks
+subsequent switches and leaves the run's HDFS fixtures intact until recovery succeeds. After a runner interruption, use the original runner,
+dedicated settings, lab lock and run ID to retry recovery.
+
+```bash
+export RUN_ID=nightly-123-1  # Replace with the interrupted run ID.
+flock /tmp/terrasync-lab-tests.lock tests/lab/with-hdfs-lab.sh \
+  tests/lab/run-hdfs-ha-e2e.sh "$RUN_ID" --restore-only
+```
+
+Keep the receipt in `~/.local/state/data-mover-hdfs-ha/` until recovery succeeds.
+Only dedicated mode accepts `--restore-only`. This command uses the VM service
+keytab and can recover without the runner's client keytab. It still validates
+the run ID, HA configuration and explicit failover permission. Both recovery
+paths verify the original VM before restarting it, then recheck the peer's
+identity before querying roles or issuing failover. A failed check keeps the receipt.
+Ordinary storage access and fixture cleanup still need the client keytab.
+Unknown or extra arguments stop
+the controller before it creates fixtures or changes services.
+
+For each dedicated HA attempt, Nightly and Release upload `hdfs-ha-<run-id>`.
+The `DM-HDFS-HA` report binds the candidate and locked HDFS dependency to the
+two validated hosts, the observed roles and the workflow attempt. It records
+the original step outcome (`step_outcome`), observation, restoration of the
+original roles, fixture cleanup and the recovery retry separately. Both the
+reporter and ledger validator require one Actions attempt link matching the repository and the numeric run and attempt in
+`nightly-<run>-<attempt>` or `release-<run>-<attempt>`. Shared maintenance uses
+`release-ha-<run>-<attempt>`. Failed restoration leaves cleanup marked as skipped. A later
+successful retry cannot change the failed gate result.
+
+For both modes the ledger rechecks each claimed pass from the recorded fields.
+It requires a successful step, observation and cleanup, a switch between distinct
+NameNodes, a gateway or cluster fingerprint, the HA fixture and locked HDFS revision,
+and no reconciliation. Dedicated runs require successful restoration. Shared runs
+require operator-managed restoration and the tunnel revision. The fingerprint
+must identify the dedicated VM pair or, for shared maintenance, the pinned
+hdfscluster NameNodes and one of the tunnel's two gateways. A record missing
+the original step outcome cannot establish a pass.
+
 The position-read contract `nightly_lab_reads_positional_ranges_and_common_stream` checks
 external writes and deletes through a second client, including rejection of an outdated source
 identity. Run it using a Hadoop configuration selecting `ObserverReadProxyProvider` to exercise
@@ -366,11 +512,12 @@ changed), then runs the cluster-free API/config/error contracts. Nightly invokes
 the same entry point with `--nightly --run-id "$RUN_ID"`, which additionally
 runs the complete real HDFS lab. A new resolved commit is accepted only after those contracts, bounded
 streaming tests, the Windows build job, and the real lab all pass.
-Both HDFS runners require a validated `nightly-*` or `release-*` identifier and
-derive exactly one remote root at
-`/tmp/data-mover-{nightly|release}/<run-id>/hdfs`. Every HDFS fixture is a
-validated child of that root, and an EXIT trap performs idempotent exact-root
-cleanup. Manual runs must therefore supply their own unique safe ID, for
+Both HDFS runners require a validated `nightly-*` or `release-*` identifier.
+The remote root is `data-mover-{nightly|release}/<run-id>/hdfs` beneath
+`/tmp/terrasync-nightly/terrasync-lab-ci` in shared mode or `/tmp` in dedicated mode.
+Local smoke fixtures use `<temp-dir>/data-mover-lab/<run-id>/hdfs/<case>` in either mode.
+Every remote HDFS fixture is a validated child of that root. An EXIT trap performs
+idempotent exact-root cleanup. Manual runs must therefore supply their own unique safe ID, for
 example `nightly-local-$(date +%s)-$$`; no shared fallback namespace exists.
 `run-hdfs-s3-metadata.sh <run-id>` adds the real S3-to-HDFS metadata contract using the
 standard `LAB_S3_ACCESS_KEY`, `LAB_S3_SECRET_KEY`, and `LAB_S3_BUCKET` secrets.
@@ -399,26 +546,30 @@ session-limited effective `wsize`.
 
 `run-nfs3-contract.sh <run-id>` is the dedicated `DM-NFS3-CONTRACT` gate. It bypasses
 the legacy storage enum and validates the public NFS role handle, protocol-neutral traversal,
-typed unsupported NFSv3 ACL/xattr observations, streaming overwrite publication, and recovery
-of a remotely re-observed durable prefix after a fresh mount.
+POSIX ACL observation when the mount supports it, streaming overwrite publication, and
+recovery of a remotely re-observed durable prefix after a fresh mount. Across all three
+NFS versions, traversal requests extended attributes. An advertised family must return a
+value (possibly an empty list for xattrs) on every file and directory, and an unadvertised
+family must return typed `Unsupported`. Links are never followed for optional metadata and
+may report `NotApplicable` or `Unsupported`. A failed observation on any entry fails the gate.
 
 `run-nfs40-contract.sh <run-id>` is the independent `DM-NFS40-CONTRACT` gate against the
-DXN `10.131.7.201:/jay_nfs` fixture using the exact `version=4.0` selector. It seeds an isolated
+DXN `10.128.135.141:/labenv-nfs` fixture using the exact `version=4.0` selector. The runner must be
+allowed by the export client allowlist. It seeds an isolated
 run root through NFSv4.0, then validates the production role seam for traversal, stateful file
 handles, streaming copy, source-only QoS accounting, reconnect recovery, and atomic recovery
 claims. ACL operations are exercised rather than inferred from a capability bit: DXN GETACL is
 observed and SETACL must succeed with identical ACL read-back, both through raw `nfs-rs` and
-through a fresh production role connection. The current fixture supports this round-trip;
+through a fresh production role connection. The fixture must support this round-trip;
 `--expect-setacl-unsupported` is reserved for explicitly unsupported fixtures, not selected by
 the nightly runner. Typed permanent `Unsupported` mapping is covered by a cluster-free
-metadata-adapter test. Named attributes are also typed `Unsupported`.
+metadata-adapter test.
 
 `run-nfs41-contract.sh <run-id>` is the independent `DM-NFS41-CONTRACT` gate across the source
 and destination Linux NFS servers using exact `version=4.1` URLs. It replaces a source directory
 after the role has cached its old file handle, then covers ACL operation results, traversal,
 streaming integrity, in-flight cancellation, restart upload, reconnect recovery, and competing
-recovery claims. Named attributes must return typed `Unsupported` until the adapter implements
-that operation.
+recovery claims. Both NFSv4 fixtures require NFSv4-encoded ACL observations.
 
 For NFSv4 cancellation, restart is a new transfer attempt on freshly connected
 source and destination handles. The native client can fence session slots whose
@@ -760,11 +911,41 @@ The full gate also fails closed unless all nine baseline profile/direction group
 contain both exact fixture sizes with their declared concurrency settings.
 The same run also preloads sparse deterministic zero fixtures into HDFS, then
 measures one `high` HDFS→HDFS transfer at `1 GiB + 137 bytes` and one at
-`100 GiB + 137 bytes`, with identical inflight, chunk, channel and file-concurrency
-settings. The short run is a size/absolute-budget control, NOT the reference for
-long-run RSS: peaks from unrelated processes cannot demonstrate sustained growth.
+`24 GiB + 137 bytes`, with identical inflight, chunk, channel and file-concurrency
+settings. Set `HDFS_MEMORY_SCALE_GIB=100` for a dedicated 100 GiB run on a cluster
+with enough space. The short run is a size and absolute-budget control. The long
+run supplies its own steady-state reference.
 
-For the 100 GiB run, `hdfs_memory_sampler.py` samples only the copy child's Linux
+Before writing fixtures, the gate checks active NameNode metrics and uses the
+client's `dfs.replication` for new files. Explicit settings from `core-site.xml`
+and then `hdfs-site.xml` override the native loader's defaults from `yarn-site.xml`
+and then `mapred-site.xml`. For these two fallback files the native loader
+reads only the first text child of each name and value. A leading XML comment
+can therefore prevent an override. If none sets the value, the gate uses the
+NameNode default. On `hdfscluster` both the effective replica count and
+the server default must be three. The budget includes all retained HDFS source
+and destination copies and keeps an 8 GiB margin per replica. The 24 GiB gate
+at replication three requires about 221.25 GiB of raw space and about 73.75 GiB
+free on each of three healthy DataNodes.
+
+For a tunneled `hdfscluster` run, the capacity probe uses a separate SSH key,
+`capacity_key`, and pinned `capacity_known_hosts` under
+`~/.local/share/terrasync-hdfs-ci`. Set `LAB_HDFS_MEMORY_CAPACITY_SSH_DIR` to
+use a different credential directory. Install `hdfs-capacity-query.sh` as a
+root-owned forced command for `terrasync-hdfs-capacity` on the two SSH gateways.
+Restrict the public key to the approved individual runner addresses and disable forwarding and PTY access.
+The command accepts only the fixed NameNode and metric queries. The runner
+tries the primary gateway first and verifies that the responder describes the
+active NameNode and the correct nameservice.
+
+For a direct HTTPS capacity check, set `LAB_HDFS_MEMORY_JMX_URLS` to
+comma-separated HTTPS origins for the matching NameNodes reachable from the
+runner. The active NameNode must report an RPC host and port matching the direct
+target or a member of the run's HA nameservice in the client `hdfs-site.xml`.
+Set `LAB_HDFS_MEMORY_JMX_CA_FILE` when using a TLS CA file for those origins.
+Tunneled runs ignore both HTTPS settings.
+
+For the long run, `hdfs_memory_sampler.py` samples only the copy child's Linux
 `VmRSS` every 100 ms into `hdfs-memory.csv.samples.csv`. The example's optional
 `--report-phases` markers distinguish transfer (including its policy verification)
 from the subsequent independent content comparison. In EACH phase, the p90 RSS
@@ -776,14 +957,20 @@ test, not a proof of absence of leaks, nor a per-byte allocation slope measureme
 Both phases must last at least five seconds, contain at least 50 samples and at
 least ten samples per comparison window, with no internal sampling gap above two
 seconds. Unknown/reordered phases, nonpositive RSS, missing evidence and mismatched
-run/commit bindings fail closed. The whole-process peak (the larger of the kernel
+run/commit bindings fail closed. Each driver invocation generates a fresh
+`measurement_id` shared by every report and trace row. Each trace row must
+also match the long copy's exact byte count. The driver checks the inspected
+size and content before recording a result. Keep both CSVs from the same
+invocation together, including on retries. Older files without this binding
+need a new measurement. The whole-process peak (the larger of the kernel
 child high-water mark and sampled RSS) STILL must satisfy the calculated absolute
 budget; short spikes are not exempt. The sampler excludes its own RSS and the
 later `storage_inspect` processes, propagates copy failure, kills a timed-out child
 after 90 minutes, and preserves partial traces for diagnostics.
 
 Nightly and release validation upload BOTH CSVs, even after failure. Validate with
-`python3 tests/hdfs_memory_budget.py --require-100-gib --trace hdfs-memory.csv.samples.csv hdfs-memory.csv`.
+`python3 tests/hdfs_memory_budget.py --scale-gib 24 --trace hdfs-memory.csv.samples.csv hdfs-memory.csv`.
+Use `--scale-gib 100` only for evidence from the dedicated 100 GiB run.
 Old peak-only artifacts intentionally cannot pass the rebuilt growth gate: a new
 real run is required. No measured result for the old peak-comparison gate is
 retroactively reclassified as passing.
@@ -812,44 +999,45 @@ transport session. Before starting it, the probe rechecks source size, observati
 and derived transfer identity; a changed source or unexpected read/connection error
 still fails the gate rather than being silently retried.
 
-`run-hdfs-fault-e2e.sh` is the destructive HDFS service-recovery gate. Before
-every mutation it verifies that PVE VM 301/302/303 still map to the expected
-NameNode and two DataNodes by VM name, configured IP, guest hostname and exact
-systemd unit. It stops only `hadoop-namenode.service` or
-`hadoop-datanode.service`, never a VM. An EXIT trap restores all three units and
-waits for SafeMode to be off with two live DataNodes before exact run-root
-cleanup. The gate proves replica failover with one DataNode down, bounded and
-root-relative failure with both replicas down, bounded NameNode failure, and
-successful independent reopen/hash verification after each recovery. Its
-artifact contains structured redacted diagnostics only.
-The raw append checkpoint opens a writer but sends no append payload before SIGKILL.
-After services are healthy, the harness explicitly recovers ONLY that killed
-writer's file lease and waits for closure (120 seconds including RPC waits, with
-an outer 125-second process bound). It then independently reopens the file and
-requires the exact original size AND BLAKE3 digest, not just a size range. A healthy
-new-write probe does not establish closure of an unrelated abandoned append lease;
-ordinary readers must not fence potentially live writers to make such a file readable.
-Reopen retries have a 90-second overall deadline and bounded individual probes;
-their last redacted failure is preserved in the artifact instead of being discarded.
+`run-hdfs-fault-e2e.sh` exercises the real HDFS client through the shared tunnel
+in `--client-faults` mode. The proxy controls only this run's NameNode and DataNode
+connections. Before releasing the replica read barrier, the gate requires all
+DataNode connections from the preceding write to close. It then interrupts
+a newly observed replica connection and verifies unchanged
+content, checks bounded failures when every path to a role is unavailable,
+and cancels a read whose DataNode connections accept requests without answering.
+The inspector must return exit code 1 and the expected typed scope, operation,
+class and transience. After the proxy confirms a stalled connection, the inspector
+cancels its read token and waits up to two seconds for that read to return Cancelled.
+The inspector checks elapsed time even when a single poll overruns the timer.
+The driver requires exactly one `cancel_elapsed_ms` sample at or below 2000.
+SIGTERM tests process termination separately. Both cases have a 12-second process
+watchdog that reaps a stuck inspector before proxy recovery. Each recovery
+independently reads the 256 MiB fixture. A complete read may use the full
+90-second window. Retries share the remaining time and late results fail.
+For each network injection, `hdfs-fault.log` records the target, per-node and total connection
+hits, milliseconds from injection to observed client exit, and milliseconds from clearing
+the proxy to verified readback (including the write probe for role outages). Only hits on
+the selected nodes count. For each new inspector, the harness records the counters
+after injection and before launch, then requires an increase. Only the replica
+interruption test counts existing connections. A missing hit or a failed check fails the run. Token cancellation
+latency and final cleanup status are recorded separately. Interrupting the
+controller with TERM, INT or HUP records run status 143, 130 or 129 even
+when cleanup succeeds. All remote fixtures stay inside
+the confined run root. A fresh tunnel can remove that root after interruption.
+The client still uses its normal Kerberos identity. The fault proxy leaves the
+KDC path and cluster services available for other clients.
 
-Cancellation can kill the fault harness before its EXIT restoration finishes.
-Before any service mutation the harness writes a run-scoped `restore-required`
-marker. Independent cleanup restores the validated services and cluster health
-before deleting any fixtures when that marker is present. Restoration failure
-stops cleanup and retains the marker for another attempt; ordinary unmarked
-runs do not restart or fail over services.
-The run-root delete additionally retries only the NameNode restart
-`SafeModeException` (including Hadoop's `RetriableException` wrapper), with one
-120-second deadline covering both RPC waits and retry sleeps. Other errors fail
-immediately. This does not force SafeMode off or broaden deletion authority:
-the same validated run root is deleted, and repeated deletion remains idempotent.
+Mutation checkpoints are process-only SIGKILL tests. The harness never releases the
+barrier and makes no claim that the pending mutation encountered a network fault.
+The raw append probe opens a writer and stops at the pre-write checkpoint.
+After SIGKILL the harness recovers only that writer's file lease, with a
+120-second RPC budget and a 125-second outer bound. Independent readback must
+match the original size and digest. Append reopen attempts last at most 15 seconds each, share a 90-second deadline
+and preserve the final redacted failure. The other mutation checkpoints verify
+create, close, rename and permissions through independent reads.
 
-Fault cleanup also restores the direct NameNode to HA active. A systemd service can be active
-before its RPC/HA ports accept requests, so restoration retries state queries and failed
-failovers under one 120-second administration deadline, including blocked CLI calls. Each
-attempt queries the current state; only a successful `active` observation completes restoration.
-Node validation and credential failures still fail restoration, and the temporary Kerberos
-cache is destroyed on exit.
+The Nightly storage job allows 210 minutes for the full sequence, including recovery and cleanup. Individual fault deadlines remain unchanged.
 
 Runner transport failures are separate from storage test failures. For example,
 nightly #188's runner exhausted ten broker long-poll retries and canceled its
@@ -864,21 +1052,22 @@ The dedicated service drop-in is `zz-broker-direct.conf` under
 The original `lab.conf` is unchanged. Rollback consists of removing only this
 drop-in, reloading systemd, and restarting this runner while it is idle.
 
-`run-hdfs-ha-e2e.sh` is a separate, opt-in HA acceptance gate. The current
-10.131.9.30/31/32 lab has one NameNode and two DataNodes, so it is not an HA
-topology and this gate visibly reports `NOT RUN`; that result is not HA
-acceptance. A real run requires an all-or-none set of
-`LAB_HDFS_HA_LOCATION`, `LAB_HDFS_HA_CONFIG_DIR`, and
-`LAB_HDFS_HA_NAMENODE{1,2}_{ID,HOST,VMID,NAME,SERVICE}`. The location must be a
-password-free logical NameService URL whose path is the exact run-scoped HDFS
-root, and the configuration directory must contain the matching Hadoop client
-XML files. When configured, the runner validates both PVE guests and exact
-NameNode services, discovers active/standby state, streams a fixture through
-the logical NameService, stops only the validated active service, verifies that
-the former standby becomes active and independently reopens and hashes the
-fixture, then restores both services and deletes the run root from an EXIT
-trap. Hadoop XML contents and credentials must be provisioned outside the
-repository and must not be printed or uploaded.
+Use the manual **HDFS HA maintenance observation** workflow during a coordinated
+maintenance window. After the step reports the active NameNode and the observer
+is ready, a cluster operator performs the planned role switch. The runner polls
+the existing read-only capacity identity for both NameNode states. It requires
+an active/standby pair before and after the switch, continuous metadata access
+through the logical nameservice, and an unchanged payload digest. The initial role sample follows observer readiness. The same client performs
+a final stat after detection and the runner confirms the new role again. The observer
+waits up to six minutes for the switch within a ten-minute process budget and deletes its confined fixture on
+exit. The cluster operator owns service changes and any rollback.
+
+Each maintenance attempt uploads `hdfs-ha-<run-id>` with a `DM-HDFS-HA` JSON record
+for the checked-out candidate, locked hdfs-native revision, tunnel revision and actual
+gateway fingerprint. It includes the observed roles, start and finish times, the workflow
+attempt link, and separate step, observation, cleanup and reconciliation results. A successful
+cleanup retry never changes a failed observation into a pass. Missing switch or cleanup
+evidence also prevents a pass.
 
 `run-integrity-e2e.sh` independently re-reads both the small and large complete
 4-by-4 directed matrices through Local, NFSv3, NFSv4.1, and S3: four
@@ -910,10 +1099,77 @@ contract tests until a real SMB service is added.
 
 The self-hosted runner may provide `LAB_S3_ACCESS_KEY` and
 `LAB_S3_SECRET_KEY`. When both are absent, the lab reads the active values from
-`/etc/default/rustfs` over the existing root SSH channel, verifies that source
-and destination use the same credentials, and exports them only to the current
-test process. A partially supplied pair is rejected. Credentials must not be
-committed, printed, or written to artifacts.
+`/etc/default/rustfs` over the existing root SSH channel. Bucket preparation
+and cleanup load each endpoint's credentials independently. The standard S3
+contract needs only the source host. The full matrix requires matching credentials
+on both hosts. Missing credentials fail the affected operation while cleanup
+continues on the other endpoint and NFS. Credentials stay in the test process
+and must never be committed, printed, or written to artifacts.
+
+Both S3 contract scripts put the run prefix in the storage URL. The source key
+`objects/published.bin` and the native destination `copy-target/objects/published.bin`
+therefore share the same cleanup scope. Cleanup attempts both multipart abort and object
+deletion. Cleanup requires `GetBucketVersioning`. Only an empty
+`VersioningConfiguration` confirms that a bucket has never been versioned.
+Otherwise the XML must contain a single direct `Status` matching the SDK
+result. For enabled or suspended buckets, cleanup also needs permission
+to list and delete specific versions. It deletes versions
+(including the null version) and delete markers by ID, then checks the history again.
+The helper reads the next page before deleting a pagination marker. Unknown bucket
+status, malformed listings and truncated final checks fail cleanup.
+An explicit `Error` element invalidates the entire bucket versioning or
+listing response, even when HTTP status is 200 and other entries are valid.
+Any bucket or prefix echoed by the service must match the request on every page,
+including empty pages. Cleanup requests the full prefix without grouping or a
+start offset. The helper also checks for V1 cursors because V1 and V2 share the
+`ListBucketResult` root. Each unused field (`Delimiter`, `StartAfter`, `Marker`,
+`NextMarker`) may be absent or appear once as an empty root-level field.
+The helper checks both bucket fields in the original XML
+because the SDK can omit unmodeled fields. It compares the decoded prefix
+with the request. Each entry must have one nonempty text key and, where
+applicable, one text version or upload ID. For URL-encoded listings, the
+helper strictly decodes percent escapes and UTF-8 in keys, prefixes and key
+markers. The result must match what the SDK will use. Echoed cursors must match
+the request. Only truncated pages may carry a nonempty next cursor. They must
+supply a continuation token for ordinary objects or an in-prefix key marker
+for versions and uploads. Tokens and IDs remain opaque. These checks apply
+to empty verification pages too. When present, `KeyCount`, `MaxKeys` and
+`MaxUploads` must contain only ASCII decimal digits and agree with the SDK.
+`KeyCount` must equal the number of objects, including zero on an empty page.
+`MaxKeys` and `MaxUploads` must be positive and match the explicit request
+limit (one for empty checks).
+Each page must fit its reported limit. Versions and delete markers count
+together toward `MaxKeys`. Within each page, a key may occur only once in
+an ordinary object listing. Version and delete marker entries share a unique
+(key, version ID) identity. Multipart entries use (key, upload ID). Cleanup
+rejects repeated identities before mutating any entry from that page.
+Each listing keeps fixed-size cursor fingerprints for at most 1,024 pages.
+If the last permitted page is truncated, cleanup fails that listing before
+mutating that page, continues independent checks and allows a fresh retry.
+A malformed, ambiguous or mixed-scope page cannot authorize any deletion
+or abort. Listing entries, counts, scope and pagination fields must be direct
+children of the response root. Keys and IDs must belong directly to their
+corresponding entries. These checks also apply to the final empty listings.
+If the next page fails validation or XML decoding, cleanup still processes the
+previously confirmed page and runs the independent final checks.
+Cleanup still tries independent upload keys and reports the failed listing.
+Both individual and bulk deletion require a
+final check for objects and unfinished uploads on each endpoint.
+In addition to listing the run prefix, both contract scripts query the exact
+keys of the publish, restart, native copy and applicable
+DXN rename operations for servers that only list multipart uploads by full key.
+If the standard S3 contract is interrupted before its exit trap runs, the workflow
+finalizer also aborts and rechecks those three exact upload keys on the source
+endpoint while cleaning the full run prefix.
+After every DXN contract attempt, Nightly and Release independently run
+`run-dxn-s3-contract.sh <run-id> --cleanup-only` against the DXN endpoint.
+This retries deletion and aborts uploads for all four contract keys without
+rerunning the tests or changing the original evidence. A failed cleanup
+fails the job even if the other cleanup attempt succeeds.
+
+Run `python3 tests/test_s3_lab_cleanup.py` with the PyYAML, boto3 and botocore
+versions in `.github/workflows/ci.yml`. The response tests intercept HTTP
+transport locally and use the real SDK XML parser.
 
 `run-s3-architecture-contract.sh` is the `DM-S3-CONTRACT` gate for the
 ArchitectureReady roles. It exercises multipart staging, interruption and
@@ -933,11 +1189,18 @@ but can be overridden with `LAB_DXN_S3_ENDPOINT` and `LAB_DXN_S3_BUCKET`.
 Credentials remain process-local. The gate covers multipart interruption,
 service-enumerated recovery after outstanding requests settle, restart,
 readback, cancellation, connected-pair route selection, the explicit tag-unsupported result, the
-DXN delete checksum contract, and a
-standard-S3 isolation control.
+DXN delete checksum contract, and a standard-S3 isolation control.
+The public DXN `Namespace::rename` returns `Unsupported` for regular objects.
+A separate internal protocol test calls `rename_with_limits` directly to force
+multipart copy and deletion of a 20 MiB object with spaces, `%`, `?`, `#` and
+Chinese text in both keys. It checks destination content and source removal on
+success. It also checks that a directory-marker target is rejected locally and
+the source survives.
 Every run writes `dxn-s3-evidence.json`, including the exact candidate SHA,
-run ID, environment fingerprint, timestamps, gate ID, and outcome. Nightly and
-release workflows upload this report even when the gate fails.
+run ID, environment fingerprint, timestamps, gate ID, and outcome. Before testing,
+the driver atomically publishes a failed record with a null completion time.
+Only completed tests and successful cleanup permit a passing replacement.
+Nightly and Release require this report even when the gate fails.
 
 The lab does not currently contain a real StorageGRID system. Request-level
 tests use a capturing Smithy connector to verify that standard S3 requests

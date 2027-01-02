@@ -8,8 +8,12 @@ declare -A CARGO_EXAMPLE_BINARIES=()
 cargo_build_examples() {
   local artifacts resolved status example executable
   local -a arguments=()
-  [ "$#" -gt 0 ] || { echo "cargo_build_examples needs example names" >&2; return 2; }
   CARGO_EXAMPLE_BINARIES=()
+  while [[ "${1:-}" == --release || "${1:-}" == --locked ]]; do
+    arguments+=("$1")
+    shift
+  done
+  [ "$#" -gt 0 ] || { echo "cargo_build_examples needs example names" >&2; return 2; }
   for example in "$@"; do arguments+=(--example "$example"); done
   artifacts=$(mktemp) || return 1
   if cargo build -p data-mover --quiet --message-format=json-render-diagnostics "${arguments[@]}" >"$artifacts"; then

@@ -28,7 +28,8 @@ def measure(args: argparse.Namespace) -> int:
     sampled_peak = 0
     with args.trace.open("x", newline="") as trace, args.log.open("w") as log:
         writer = csv.writer(trace)
-        writer.writerow(["run_id", "commit", "pid", "phase", "elapsed_s", "rss_kib"])
+        writer.writerow(["run_id", "commit", "pid", "phase", "elapsed_s", "rss_kib",
+                         "measurement_id", "bytes"])
         trace.flush()
         with subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT) as child:
             try:
@@ -55,7 +56,7 @@ def measure(args: argparse.Namespace) -> int:
                         if rss > 0:
                             writer.writerow([
                                 args.run_id, args.commit, child.pid, phase,
-                                f"{elapsed:.6f}", rss,
+                                f"{elapsed:.6f}", rss, args.measurement_id, args.payload_bytes,
                             ])
                             trace.flush()
                         if elapsed > args.timeout:
@@ -87,6 +88,8 @@ def main() -> int:
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--commit", required=True)
+    parser.add_argument("--measurement-id", required=True)
+    parser.add_argument("--payload-bytes", type=int, required=True)
     parser.add_argument("--timeout", type=float, default=5400)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     return measure(parser.parse_args())

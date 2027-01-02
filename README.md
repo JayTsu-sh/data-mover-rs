@@ -487,16 +487,15 @@ DXN's HTTPS endpoint presents a self-signed certificate: trust its CA through
 
 #### Known DXN limitations
 
-- Multipart rename uses S3 `UploadPartCopy`. DXN returns `InvalidArgument`
-  when the source object key contains characters such as spaces, `%`, `?`,
-  `#`, or non-ASCII text. Small-object rename through `CopyObject` is not
-  affected. Data-mover currently reports the operation error and preserves
-  the source object; it does not fall back to client-side streaming.
+- With `compat=dxn`, the public `Namespace::rename` operation returns
+  `Unsupported` even for regular objects. The DXN lab separately exercises
+  the internal multipart copy-and-delete routine with a 20 MiB object and
+  special characters in both keys. This protocol test bypasses the public
+  capability check. Earlier runs returned `InvalidArgument` for some
+  `UploadPartCopy` source keys.
 - DXN does not preserve the `x-amz-tagging` value supplied to
-  `CreateMultipartUpload`. A multipart rename can therefore copy object data,
-  content type, and user metadata while losing object tags. Callers that
-  require tag preservation should not use multipart rename on DXN until a
-  verified `PutObjectTagging` compatibility path is implemented.
+  `CreateMultipartUpload`. A successful multipart copy can preserve the
+  content and user metadata while losing object tags.
 
 The ArchitectureReady DXN adapter therefore reports tags as unsupported
 without issuing an extra storage request. It still exposes conditional native
@@ -505,8 +504,7 @@ service manifest after reconnect; callers resume from that latest durable
 prefix because already-issued inflight requests may settle after an earlier
 checkpoint observation.
 
-These limitations have been reproduced against the current DXN lab endpoint.
-They do not change standard S3 or StorageGRID behavior.
+These observations apply to DXN. Standard S3 and StorageGRID behavior is unchanged.
 
 ### Integrity-check inputs
 

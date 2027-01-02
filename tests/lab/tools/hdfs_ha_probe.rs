@@ -35,6 +35,8 @@ struct Args {
     action: Action,
     #[arg(long)]
     ready_file: Option<PathBuf>,
+    #[arg(long, requires = "ready_file")]
+    stop_file: Option<PathBuf>,
 }
 
 fn config(args: &Args) -> HdfsConfig {
@@ -117,7 +119,14 @@ async fn main() -> Result<()> {
             })?;
             storage.namespace()?.stat(&path, false).await?;
             tokio::fs::write(ready, b"ready\n").await?;
-            for _ in 0..300 {
+            let stop = args.stop_file.as_ref().ok_or_else(|| {
+                data_mover::error::StorageError::ConfigError(
+                    "metadata-loop requires stop-file".to_string(),
+                )
+            })?;
+            loop {
+                // A stop signal requests one last stat on this same client after the switch.
+                let final_probe = stop.try_exists()?;
                 let entry = storage.namespace()?.stat(&path, false).await?;
                 if entry.size != Some(FIXTURE_SIZE) {
                     return Err(data_mover::error::StorageError::OperationError(
@@ -125,7 +134,10 @@ async fn main() -> Result<()> {
                     )
                     .into());
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                if final_probe {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         }
         Action::Cleanup => {

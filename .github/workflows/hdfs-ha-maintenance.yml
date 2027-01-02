@@ -1,0 +1,68 @@
+name: HDFS HA maintenance observation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terrasync-lab
+  cancel-in-progress: false
+
+jobs:
+  observe:
+    runs-on: [self-hosted, linux, x64, terrasync-lab, data-mover-rs]
+    timeout-minutes: 25
+    env:
+      LAB_HDFS_MODE: shared
+      RUN_ID: release-ha-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v5
+        id: candidate
+      - name: Record the start of the maintenance attempt
+        id: start
+        run: echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+      - name: Check out the shared HDFS tunnel
+        id: tunnel
+        uses: actions/checkout@v5
+        with:
+          repository: JayTsu-sh/deepsync-rs
+          ref: b02dfeebe578a4c40e63653ce01625b0a2cb77e2
+          path: .lab/terrasync-hdfs
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tests/lab/with-hdfs-tunnel.sh
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: Observe a maintenance switch on hdfscluster
+        id: observe
+        run: |
+          export HDFS_HA_OUTPUT="$GITHUB_OUTPUT"
+          exec flock --no-fork --wait 180 /tmp/terrasync-lab-tests.lock .lab/terrasync-hdfs/tests/lab/with-hdfs-tunnel.sh tests/lab/run-hdfs-ha-e2e.sh "$RUN_ID"
+      - name: Reconcile the HDFS fixture
+        id: reconcile
+        if: always() && (steps.observe.outcome == 'failure' || steps.observe.outcome == 'cancelled')
+        run: exec flock --no-fork --wait 60 /tmp/terrasync-lab-tests.lock tests/lab/cleanup-timeout.py --grace 240 300 .lab/terrasync-hdfs/tests/lab/with-hdfs-tunnel.sh tests/lab/cleanup-run.sh "$RUN_ID" --hdfs-only
+
+      - name: Report shared HA observation
+        if: always() && steps.start.outcome == 'success'
+        env:
+          STARTED_AT: ${{ steps.start.outputs.started_at }}
+          CANDIDATE_COMMIT: ${{ steps.candidate.outputs.commit }}
+          TUNNEL_COMMIT: ${{ steps.tunnel.outputs.commit }}
+          OBSERVATION: ${{ steps.observe.outputs.observation }}
+          STEP_OUTCOME: ${{ steps.observe.outcome }}
+          ACTIVE_BEFORE: ${{ steps.observe.outputs.active_before }}
+          ACTIVE_AFTER: ${{ steps.observe.outputs.active_after }}
+          FINGERPRINT: ${{ steps.observe.outputs.fingerprint }}
+          CLEANUP: ${{ steps.observe.outputs.cleanup }}
+          RECONCILIATION: ${{ steps.reconcile.outcome }}
+        run: python3 tests/hdfs_ha_evidence.py
+      - name: Upload HA evidence for this attempt
+        if: always() && steps.start.outcome == 'success'
+        uses: actions/upload-artifact@v6
+        with:
+          name: hdfs-ha-${{ env.RUN_ID }}
+          path: ${{ runner.temp }}/${{ env.RUN_ID }}-evidence.json
+          if-no-files-found: error

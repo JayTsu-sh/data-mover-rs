@@ -5,15 +5,48 @@ source "$(dirname "$0")/common.sh"
 run_id="${1:?run id required}"
 output="${2:-hdfs-memory.csv}"
 trace_output="$output.samples.csv"
+scale_gib="${HDFS_MEMORY_SCALE_GIB:-24}"
+case "$scale_gib" in
+  24|100) ;;
+  *) echo 'HDFS_MEMORY_SCALE_GIB must be 24 or 100' >&2; exit 2 ;;
+esac
+scale_label="scale-${scale_gib}g"
 validate_run_id "$run_id"
+if [[ "${LAB_HDFS_MODE:-shared}" == dedicated ]]; then
+  python3 tests/hdfs_dedicated_gate.py "$run_id"
+  export LAB_HDFS_LOCATION=hdfs://hdfs-ha/ LAB_HDFS_CONFIG_DIR="$LAB_HDFS_HA_CONFIG_DIR"
+fi
 prepare_hdfs_kerberos "$run_id"
 export LAB_HDFS_RUN_ROOT
-LAB_HDFS_RUN_ROOT="${LAB_HDFS_MEMORY_LOCATION:-$(hdfs_run_root "$run_id")}"
+LAB_HDFS_RUN_ROOT="$(hdfs_run_root "$run_id")"
+# The launcher derives its expected root from RUN_ID. Never use it as a substitute
+# for the root derived from this invocation's positional run ID.
+[[ "${LAB_HDFS_MEMORY_LOCATION:-$LAB_HDFS_RUN_ROOT}" == "$LAB_HDFS_RUN_ROOT" ]] || {
+  echo 'HDFS memory target does not match this run' >&2
+  exit 2
+}
+
+if [[ -n "${LAB_HDFS_BASE_PATH:-}" ]]; then
+  capacity_args=(--ssh-dir "${LAB_HDFS_MEMORY_CAPACITY_SSH_DIR:-$HOME/.local/share/terrasync-hdfs-ci}")
+else
+  if [[ -n "${LAB_HDFS_MEMORY_JMX_URLS:-}" ]]; then
+    IFS=, read -r -a capacity_args <<< "$LAB_HDFS_MEMORY_JMX_URLS"
+  else
+    capacity_args=("https://${LAB_HDFS_HA_NAMENODE1_HOST:-$LAB_HDFS_NAMENODE_HOST}:$LAB_HDFS_NAMENODE_HTTPS_PORT")
+    if [[ -n "${LAB_HDFS_HA_NAMENODE2_HOST:-}" ]]; then
+      capacity_args+=("https://$LAB_HDFS_HA_NAMENODE2_HOST:$LAB_HDFS_NAMENODE_HTTPS_PORT")
+    fi
+  fi
+  if [[ -n "${LAB_HDFS_MEMORY_JMX_CA_FILE:-}" ]]; then
+    capacity_args=(--ca-file "$LAB_HDFS_MEMORY_JMX_CA_FILE" "${capacity_args[@]}")
+  fi
+fi
+python3 tests/hdfs_memory_capacity.py --scale-gib "$scale_gib" --hdfs-root "$LAB_HDFS_RUN_ROOT" \
+  "${capacity_args[@]}"
 
 cleanup_memory_run() {
   local original_status="$1" cleanup_status=0
-  cargo test --test hdfs_native_contract nightly_lab_cleanup_confined_run_root -- \
-    --ignored --exact --test-threads=1 || cleanup_status=1
+  cleanup_hdfs_run_root "$run_id" || cleanup_status=1
   if (( original_status != 0 )); then exit "$original_status"; fi
   exit "$cleanup_status"
 }
@@ -25,6 +58,8 @@ destination_root="$local_root/destination"
 target_directory="$(cargo metadata --locked --no-deps --format-version 1 | \
   python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 commit="$(git rev-parse HEAD)"
+# RUN_ID and commit may be reused on retries or for a separate scale run.
+measurement_id="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
 runtime_workers="$(python3 -c \
   'import sys; sys.path.insert(0, "tests"); from hdfs_memory_budget import RUNTIME_WORKERS; print(RUNTIME_WORKERS)')"
 binary="$target_directory/release/examples/storage_copy"
@@ -35,7 +70,7 @@ cargo build --release --locked --example storage_copy --example storage_inspect
 small_size=$((256 * 1024 * 1024 + 137))
 large_size=$((2 * 1024 * 1024 * 1024 + 137))
 scale_small_size=$((1024 * 1024 * 1024 + 137))
-scale_large_size=$((100 * 1024 * 1024 * 1024 + 137))
+scale_large_size=$((scale_gib * 1024 * 1024 * 1024 + 137))
 
 generate_fixture() {
   local path="$1"
@@ -81,7 +116,7 @@ for specification in "small:$small_size" "large:$large_size"; do
   preload_fixture "$label"
 done
 
-for specification in "scale-1g:$scale_small_size" "scale-100g:$scale_large_size"; do
+for specification in "scale-1g:$scale_small_size" "$scale_label:$scale_large_size"; do
   label="${specification%%:*}"
   size="${specification#*:}"
   truncate -s "$size" "$source_root/$label.bin"
@@ -89,7 +124,7 @@ for specification in "scale-1g:$scale_small_size" "scale-100g:$scale_large_size"
 done
 
 printf '%s\n' \
-  'run_id,commit,sample_set,profile,direction,payload,bytes,read_inflight,write_inflight,chunk_mib,channel_chunks,file_concurrency,budget_mib,elapsed_s,max_rss_kib,throughput_mib_s,runtime_workers' \
+  'run_id,commit,sample_set,profile,direction,payload,bytes,read_inflight,write_inflight,chunk_mib,channel_chunks,file_concurrency,budget_mib,elapsed_s,max_rss_kib,throughput_mib_s,runtime_workers,measurement_id' \
   > "$output"
 
 run_case() {
@@ -123,9 +158,10 @@ run_case() {
         --path "$payload.bin" --report-phases
   )
   local measured_status=0
-  if [[ "$sample_set" == scale && "$payload" == scale-100g ]]; then
+  if [[ "$sample_set" == scale && "$payload" == "$scale_label" ]]; then
     python3 tests/hdfs_memory_sampler.py --trace "$trace_output" \
       --metrics "$metrics" --log "$log" --run-id "$run_id" --commit "$commit" \
+      --measurement-id "$measurement_id" --payload-bytes "$size" \
       -- "${copy_command[@]}" || measured_status=$?
   else
     /usr/bin/time -o "$metrics" -f '%e,%M' \
@@ -138,15 +174,18 @@ run_case() {
   IFS=, read -r elapsed rss < "$metrics"
   expected_probe="$("$inspector" --storage "$source_root" --path "$payload.bin")"
   destination_probe="$("$inspector" --storage "$destination" --path "$payload.bin")"
-  [[ "$destination_probe" == "$expected_probe" ]]
+  [[ "$expected_probe" == "$size"$'\t'* && "$destination_probe" == "$expected_probe" ]] || {
+    echo 'Payload size or content does not match the measured fixture' >&2
+    return 1
+  }
   throughput="$(awk -v bytes="$size" -v elapsed="$elapsed" \
     'BEGIN { printf "%.3f", bytes / 1048576 / elapsed }')"
   budget="$(python3 -c \
     'import sys; sys.path.insert(0, "tests"); from hdfs_memory_budget import budget_mib; print(budget_mib(1, 2, int(sys.argv[1]), int(sys.argv[2])))' \
     "$read" "$write")"
-  printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,2,4,1,%s,%s,%s,%s,%s\n' \
+  printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,2,4,1,%s,%s,%s,%s,%s,%s\n' \
     "$run_id" "$commit" "$sample_set" "$profile" "$direction" "$payload" "$size" "$read" "$write" \
-    "$budget" "$elapsed" "$rss" "$throughput" "$runtime_workers" | tee -a "$output"
+    "$budget" "$elapsed" "$rss" "$throughput" "$runtime_workers" "$measurement_id" | tee -a "$output"
 }
 
 for profile_spec in serial:1:1 default:4:1 high:8:16; do
@@ -158,6 +197,6 @@ for profile_spec in serial:1:1 default:4:1 high:8:16; do
 done
 
 run_case scale high hdfs-hdfs scale-1g "$scale_small_size" 8 16
-run_case scale high hdfs-hdfs scale-100g "$scale_large_size" 8 16
+run_case scale high hdfs-hdfs "$scale_label" "$scale_large_size" 8 16
 
-python3 tests/hdfs_memory_budget.py --require-100-gib --trace "$trace_output" "$output"
+python3 tests/hdfs_memory_budget.py --scale-gib "$scale_gib" --trace "$trace_output" "$output"

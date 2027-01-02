@@ -13,15 +13,24 @@ require_host_address() {
   }
 }
 
-# Kerberos service principals and dfs.client.use.datanode.hostname require the
-# runner to resolve these canonical names. Checking only the NameNode IP lets
-# metadata-only operations pass while every real data transfer fails later.
-require_host_address hdfs-namenode.hdfs.local "$LAB_HDFS_NAMENODE_HOST"
-require_host_address hdfs-datanode1.hdfs.local "$LAB_HDFS_DATANODE1_DATA"
-require_host_address hdfs-datanode2.hdfs.local "$LAB_HDFS_DATANODE2_DATA"
+# The shared HDFS tunnel verifies the NameNode, DataNode and KDC routes before
+# entering this script. Check canonical Kerberos names for a direct lab run.
+if [[ -z "${LAB_HDFS_BASE_PATH:-}" ]]; then
+  if [[ "${LAB_HDFS_MODE:-shared}" == dedicated ]]; then
+    python3 tests/hdfs_dedicated_gate.py --health
+  else
+    require_host_address hdfs-namenode.hdfs.local "$LAB_HDFS_NAMENODE_HOST"
+    if [[ -n "${LAB_HDFS_HA_NAMENODE2_HOST:-}" ]]; then
+      require_host_address hdfs-namenode2.hdfs.local "$LAB_HDFS_HA_NAMENODE2_HOST"
+    fi
+  fi
+  require_host_address hdfs-datanode1.hdfs.local "$LAB_HDFS_DATANODE1_DATA"
+  require_host_address hdfs-datanode2.hdfs.local "$LAB_HDFS_DATANODE2_DATA"
+fi
 
-if [[ -n "${LAB_HDFS_HA_NAMENODE2_HOST:-}" ]]; then
-  require_host_address hdfs-namenode2.hdfs.local "$LAB_HDFS_HA_NAMENODE2_HOST"
+# A later matrix-only failure must not suppress the HDFS-specific gates.
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  echo 'hdfs=success' >> "$GITHUB_OUTPUT"
 fi
 
 for host in "$LAB_SOURCE_MGMT" "$LAB_DEST_MGMT" "$LAB_WORKER_MGMT"; do

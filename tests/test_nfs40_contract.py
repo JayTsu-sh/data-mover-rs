@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Static safety and wiring contract for the real NFSv4.0 gate."""
 
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -9,6 +11,18 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class Nfs40ContractTest(unittest.TestCase):
+    def test_retries_preserve_original_mount_receipt(self):
+        with tempfile.TemporaryDirectory() as root:
+            receipt = Path(root) / "nfs40.mount"
+            for target, status in (("first", 0), ("first", 0), ("other", 1)):
+                result = subprocess.run(
+                    ["bash", "-ec", 'source tests/lab/common.sh; record_nfs40_mount "$1" "$2"',
+                     "_", str(receipt), target], cwd=ROOT, capture_output=True, check=False,
+                )
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(receipt.read_text(), "first\n")
+                self.assertEqual(list(Path(root).iterdir()), [receipt])
+
     def test_runner_selects_exact_v40_and_isolates_the_run(self):
         runner = (ROOT / "tests/lab/run-nfs40-contract.sh").read_text()
         self.assertIn("validate_run_id", runner)
@@ -29,8 +43,8 @@ class Nfs40ContractTest(unittest.TestCase):
 
     def test_endpoint_has_explicit_defaults(self):
         common = (ROOT / "tests/lab/common.sh").read_text()
-        self.assertIn('LAB_NFS40_DATA="${LAB_NFS40_DATA:-10.131.7.201}"', common)
-        self.assertIn('LAB_NFS40_EXPORT="${LAB_NFS40_EXPORT:-/jay_nfs}"', common)
+        self.assertIn('LAB_NFS40_DATA="${LAB_NFS40_DATA:-10.128.135.141}"', common)
+        self.assertIn('LAB_NFS40_EXPORT="${LAB_NFS40_EXPORT:-/labenv-nfs}"', common)
 
     def test_contract_exercises_acl_operations_and_typed_unsupported(self):
         contract = (ROOT / "tests/lab/tools/nfs3_contract.rs").read_text()

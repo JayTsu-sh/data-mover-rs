@@ -265,3 +265,53 @@ async fn nas_body_timeout_is_reported_without_a_follow_up_head() {
         "{result:?}"
     );
 }
+
+#[derive(Clone, Debug)]
+struct VersioningResponse(u16, &'static str);
+
+impl HttpConnector for VersioningResponse {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        assert_eq!(request.method(), "GET");
+        assert!(request.uri().contains("?versioning"));
+        let response = StatusCode::try_from(self.0)
+            .map(|status| HttpResponse::new(status, SdkBody::from(self.1)))
+            .map_err(|error| ConnectorError::other(Box::new(error), None));
+        HttpConnectorFuture::ready(response)
+    }
+}
+
+#[tokio::test]
+async fn versioning_probe_does_not_treat_denial_or_empty_404_as_unversioned() {
+    use crate::backend::S3BucketVersioning;
+
+    for (status, body, expected) in [
+        (
+            403,
+            "<Error><Code>AccessDenied</Code></Error>",
+            FailureClass::PermissionDenied,
+        ),
+        (404, "", FailureClass::NotFound),
+    ] {
+        let storage = mock_storage(VersioningResponse(status, body));
+        let result = storage.role_bucket_versioning().await;
+        assert!(
+            matches!(
+                result,
+                Err(S3ProtocolFailure::Entry {
+                    class,
+                    transience: Transience::Permanent,
+                    ..
+                }) if class == expected
+            ),
+            "{result:?}"
+        );
+    }
+    let unsupported = mock_storage(VersioningResponse(
+        501,
+        "<Error><Code>NotImplemented</Code></Error>",
+    ));
+    assert!(matches!(
+        unsupported.role_bucket_versioning().await,
+        Ok(S3BucketVersioning::Off)
+    ));
+}

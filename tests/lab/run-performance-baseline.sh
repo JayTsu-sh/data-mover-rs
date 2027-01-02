@@ -23,21 +23,9 @@ trap 'rm -f "$large_csv"' EXIT
 
 # Build this revision and use Cargo's reported artifact, including configured cross-target
 # layouts. An older executable must never be relabelled as performance evidence for this SHA.
-small_binary="$(cargo build --release --locked --example storage_small_benchmark \
-  --message-format=json-render-diagnostics | python3 -c '
-import json, pathlib, sys
-executable = None
-for line in sys.stdin:
-    message = json.loads(line)
-    target = message.get("target", {})
-    if (message.get("reason") == "compiler-artifact"
-            and target.get("name") == "storage_small_benchmark"
-            and "example" in target.get("kind", [])):
-        executable = message.get("executable")
-if not executable or not pathlib.Path(executable).is_file():
-    sys.exit("Cargo did not report the built storage_small_benchmark executable")
-print(executable)
-')"
+source .claude/skills/_shared/cargo_examples.sh
+cargo_build_examples --release --locked storage_small_benchmark
+small_binary="$(cargo_example_binary storage_small_benchmark)"
 
 tests/lab/run-inflight-benchmark.sh "$run_id" "$large_csv"
 

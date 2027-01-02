@@ -58,7 +58,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install Python contract dependencies
-        run: python3 -m pip install PyYAML==6.0.2
+        run: python3 -m pip install PyYAML==6.0.2 boto3==1.42.97 botocore==1.42.97
 
       - name: Cache cargo registry + target
         uses: actions/cache@v4
@@ -115,6 +115,11 @@ jobs:
       - name: hdfs-native rolling contract
         run: python3 tests/hdfs_upstream_contract.py
 
+      - name: Lab preparation and S3 cleanup contracts
+        run: |
+          python3 tests/test_lab_preparation.py
+          python3 tests/test_s3_lab_cleanup.py
+
       - name: HDFS directed matrix contract
         run: python3 tests/test_hdfs_directed_matrix.py
 
@@ -126,6 +131,11 @@ jobs:
 
       - name: Conditional HDFS HA gate contract
         run: python3 tests/test_hdfs_ha_gate.py
+
+      - name: HDFS lab selection and failover recovery
+        run: |
+          python3 tests/test_hdfs_kerberos_lab.py
+          python3 tests/test_hdfs_lab_modes.py
 
       - name: cargo build --examples
         run: cargo build --examples

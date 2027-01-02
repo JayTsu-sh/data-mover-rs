@@ -19,7 +19,8 @@ class MemorySamplerTests(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, str(SAMPLER), "--trace", str(root / "trace.csv"),
              "--metrics", str(root / "metrics"), "--log", str(root / "log"),
-             "--run-id", "sampler-test", "--commit", "a" * 40, *options,
+             "--run-id", "sampler-test", "--commit", "a" * 40,
+             "--measurement-id", "b" * 32, "--payload-bytes", "25769803913", *options,
              "--", sys.executable, "-c", script],
             capture_output=True, text=True, timeout=25,
         )
@@ -37,6 +38,8 @@ class MemorySamplerTests(unittest.TestCase):
         self.assertTrue({"transfer", "verification"} <= {row["phase"] for row in rows})
         self.assertTrue(all(row["run_id"] == "sampler-test" for row in rows))
         self.assertTrue(all(row["commit"] == "a" * 40 for row in rows))
+        self.assertTrue(all(row["measurement_id"] == "b" * 32 and row["bytes"] == "25769803913"
+                            for row in rows))
         elapsed, peak = (root / "metrics").read_text().strip().split(",")
         self.assertGreaterEqual(float(elapsed), .6)
         self.assertGreater(int(peak), 24 * 1024)
@@ -66,6 +69,7 @@ class MemorySamplerTests(unittest.TestCase):
         from hdfs_memory_budget import validate_trace
         with self.assertRaisesRegex(ValueError, "transfer steady-state RSS.*10%"):
             validate_trace(root / "trace.csv", run_id="sampler-test", commit="a" * 40,
+                           measurement_id="b" * 32, payload_bytes=24 * 1024**3 + 137,
                            peak_kib=peak, budget_kib=204 * 1024)
 
 

@@ -15,6 +15,7 @@
 | CIFS | ONTAP FAS2750 SVM `lizy` | SMB 3.x（签名） | WSL | share `ontap_lisaauto_cifs` 下的测试目录；匿名测试 share `dm_anon_share`；只读 share `dm_ro_share`（只读，不写） | `.claude/skills/e2e-cifs/.env` |
 | NFS | ONTAP FAS2750 SVM `lizy` `/ontap_lisaauto_nfs` | **v3** | **10.131.9.10（root）** | 导出下的测试子目录 | `e2e-nfs/.env` 的主机 / 导出，URL 不带 `noresvport` |
 | NFS | 同上 | **v4.0、v4.1** | WSL | 同上 | `e2e-nfs/.env`（`NFS_OPTIONS` 里 `version=4.0` / `4.1`） |
+| NFS | DXN CI `10.128.135.141:/labenv-nfs` | **v4.0** | 已加入导出允许列表的 CI runner | 仅 `data-mover-ci/<run-id>/` | `run-nfs40-contract.sh` 记录挂载回执，`cleanup-run.sh --non-hdfs` 核对挂载并复查目录已删除 |
 | NFS | DXN-2 `10.128.136.211:/nfs` | **v4.0**（2026-10-28 复测；v3 待复测） | 10.131.9.10 | `data-mover-test/integrity-plan/`（用户批准创建并保留） | `nfs://10.128.136.211/nfs:/data-mover-test/integrity-plan?version=4.0&noresvport=true&uid=0&gid=0`；旧 profile 的 `/nfv3_v4` 已不存在 |
 | NFS | openfs m1-source（`10.131.5.221` / node1 直连 `192.168.131.214`） | v3 | WSL（慢）/ node1 | 已有导出下的子目录（不建新导出） | URL 见 §3.3 |
 | SMB | openfs m1-source / m1-target | SMB | — | — | guest 登录目前失败（§3.3） |
@@ -24,9 +25,13 @@
 | S3 | RustFS 1.0.0（VM 105） | S3 | WSL（管理网 9001） | 桶 `data-mover-test`；临时 `data-mover-*` 桶 | `e2e-s3/rustfs/.env` |
 | S3 | DXN-1（Ceph RGW Octopus） | S3（8184 明文；8182 HTTPS 自签证书，要 `S3_USE_HTTPS=true S3_TLS_VERIFY=false`） | WSL | 桶 `data-mover-test`（**永不开版本**）；临时桶（长期批准） | `e2e-s3/dxn/.env`（`S3_COMPAT=dxn`）+ `S3_LOCATION=magnascale:tos_placement` |
 | S3 | StorageGRID 11.5.0（独立租户 `data-mover-test`） | S3（明文 HTTP） | WSL | 桶 `data-mover-test`（无版本）、`data-mover-test-ver`（开版本）；租户内临时 `data-mover-*` 桶（用完删光） | `e2e-s3/storagegrid/.env`（`S3_COMPAT=sg` → `?compat=sg`） |
-| HDFS | Kerberos 集群（NameNode VM 301） | HDFS | **runner VM 102**（无需逐次批准，2026-09-27 起） | 运行根 `/tmp/data-mover-nightly/<run>/` | `LAB_HDFS_*`（`tests/lab/README.md`） |
+| HDFS | 共享 Kerberos 集群 `hdfscluster` | HDFS HA | 已配置共享隧道的 CI runner | 仅 `/tmp/terrasync-nightly/terrasync-lab-ci/data-mover-{nightly,release}/<run-id>/hdfs` | `LAB_HDFS_MODE=shared`，仅注入本轮客户端连接故障，维护窗口由操作员切换 |
+| HDFS | 独立 Kerberos 集群（NameNode VM 301、304） | HDFS | **runner VM 102**（无需逐次批准，2026-09-27 起） | 运行根 `/tmp/data-mover-{nightly,release}/<run-id>/hdfs` | `LAB_HDFS_MODE=dedicated`，切换需显式设置 `LAB_HDFS_ALLOW_FAILOVER=true`，见 [实验室说明](../../tests/lab/README.md) |
 | 性能 | node1 + m1-source 53M 树 | NFSv3 | node1 | 只读遍历 | 见 §4 |
 | Local | WSL 本机 | — | WSL | 临时目录 | `make ci` / e2e-local |
+
+CI 运行目录中的 `<run-id>` 必须是本次工作流的唯一标识，前缀与运行类型一致。
+上表记录 CI 脚本使用的范围，不授予额外的设备访问或服务操作权限。撤销这两项共享配置时，先按原挂载回执或原隧道清理本次运行目录，再停用对应 runner 配置。
 
 **多版本 / 非多版本**：S3 的 ONTAP、RustFS、DXN、StorageGRID 都要在两种桶上各验证一遍（用户 2026-09-26）：ONTAP 用 `data-mover-test-ver` /
 `data-mover-test`；RustFS、DXN 用 `data-mover-test` + 临时版本桶。NAS 桶不支持版本。
@@ -104,7 +109,10 @@
 - 已知差异（详见 `.claude/docs/storage-s3.md`「DXN」）：UploadPartCopy 必须带 `Content-Length: 0`（否则 411）；版本桶里 CopyObject 不回
   `x-amz-version-id`；legal hold 下普通 DELETE 也 403；Object Lock 不自动开版本；重试已完成的 Complete 回 500；SSE-KMS 要 key id；
   3 个网关各自打时间戳（同 key 并发写入 `LastModified` 会倒挂）；只有 null 版本的 key 重开版本后写入再普通 DELETE 会丢掉 null 版本；
-  PUT ≤ 5 GiB、part ≥ 5 MiB、DeleteObjects ≤ 1000 key 且要 Content-MD5；UploadPartCopy 拒含空格 / % / ? / # / 非 ASCII 的源 key。
+  PUT ≤ 5 GiB、part ≥ 5 MiB、DeleteObjects ≤ 1000 key 且要 Content-MD5。
+- 早期实测中，含特殊字符的源键曾触发 UploadPartCopy 的 `InvalidArgument`。公开的 DXN `Namespace::rename` 对普通对象也返回 `Unsupported`。
+  实验室直接调用内部 `rename_with_limits` 验证 20 MiB 普通对象的分片复制和删源，
+  源键和目标键均含空格、`%`、`?`、`#` 和中文，成功后复查内容和源对象删除结果。目录标记目标由客户端拒绝，源对象保留。
 - DXN-1 也有 NFS 导出（`jay_nfs` 等，v3 / v4.0 可挂），**未批准写入**。
 
 ### 2.3 DXN-2（NAS，10.128.136.211）
