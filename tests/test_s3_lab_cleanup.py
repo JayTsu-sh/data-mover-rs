@@ -387,7 +387,7 @@ class MultipartCleanupTests(unittest.TestCase):
                             with self.assertRaisesRegex(SystemExit, "scope mismatch"):
                                 self.invoke("delete-prefix", False)
 
-    def sdk_cleanup(self, api, pages, calls, *, single=True, versioning=None):
+    def sdk_cleanup(self, api, pages, calls, *, single=True, versioning=None, command=None):
         """Exercise botocore decoding and pagination, replacing only HTTP transport."""
         import boto3
         from botocore.awsrequest import AWSResponse
@@ -416,7 +416,8 @@ class MultipartCleanupTests(unittest.TestCase):
         s3 = boto3.client("s3", region_name="us-east-1", endpoint_url="https://lab.invalid",
                           aws_access_key_id="test-id", aws_secret_access_key="test-secret")
         s3.meta.events.register("before-send.s3", respond)
-        command = "abort-multipart-prefix" if api == "ListMultipartUploads" else "delete-prefix"
+        if command is None:
+            command = "abort-multipart-prefix" if api == "ListMultipartUploads" else "delete-prefix"
         with patch.object(boto3, "client", return_value=s3):
             self.invoke(command, single)
 
@@ -470,6 +471,34 @@ class MultipartCleanupTests(unittest.TestCase):
                         self.assertEqual(calls.count("DeleteObject" if single else "DeleteObjects"), int(stage == "next"))
                         self.assertEqual(calls[-(3 if single else 2):],
                                          ["ListObjectsV2"] + ["ListMultipartUploads"] * (2 if single else 1))
+
+    def test_sdk_rejects_unrequested_listing_filters_before_mutation_and_on_recheck(self):
+        end = "<IsTruncated>false</IsTruncated>"
+        for api, tag, identity, field in (
+            ("ListObjectsV2", "Contents", "", "Delimiter"),
+            ("ListObjectsV2", "Contents", "", "StartAfter"),
+            ("ListObjectVersions", "Version", "<VersionId>v</VersionId>", "Delimiter"),
+            ("ListMultipartUploads", "Upload", "<UploadId>u</UploadId>", "Delimiter"),
+        ):
+            item = f"<{tag}><Key>{self.prefix}visible</Key>{identity}</{tag}>"
+            empty = f"<{field}/>"
+            value = f"<{field}>/</{field}>"
+            duplicate = value + f"<{field}>.</{field}>"
+            for encoding in ("", "<EncodingType>url</EncodingType>"):
+                header = end + encoding
+                for fields in (duplicate, empty * 2, value, f"<Extension>{empty}</Extension>"):
+                    with self.subTest(api=api, encoding=encoding, fields=fields):
+                        calls = []
+                        with self.assertRaisesRegex(SystemExit, "cleanup failed"):
+                            self.sdk_cleanup(api, [header + fields + item], calls)
+                        self.assertFalse({"DeleteObject", "DeleteObjects", "AbortMultipartUpload"} & set(calls))
+                with self.subTest(api=api, encoding=encoding, field=field, verify=True):
+                    pages = [header + duplicate] if tag == "Upload" else [end, header + duplicate]
+                    with self.assertRaisesRegex(SystemExit, "verify"):
+                        self.sdk_cleanup(api, pages, [], single=False, command="delete-prefix")
+                    calls = []
+                    self.sdk_cleanup(api, [header + empty + item], calls)
+                    self.assertIn("AbortMultipartUpload" if tag == "Upload" else "DeleteObject", calls)
 
     def test_sdk_rejects_duplicate_mutation_identities_before_applying_a_page(self):
         end = "<IsTruncated>false</IsTruncated>"
