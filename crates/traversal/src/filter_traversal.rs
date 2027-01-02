@@ -219,19 +219,6 @@ pub(crate) fn assert_session_paths(paths: &[String], emitted: u64) {
 }
 
 #[cfg(test)]
-fn fixture_key(filter: &DslTraversalFilter, version: u8, separator: Option<bool>) -> [u8; 32] {
-    let mut key =
-        blake3::Hasher::new_derive_key(&format!("data-mover DSL traversal filter v{version}"));
-    if let Some(windows) = separator {
-        key.update(&[u8::from(windows)]);
-    }
-    key.update(FilterExpression::selection_repr(filter.match_expressions.as_ref()).as_bytes());
-    key.update(&[0]);
-    key.update(FilterExpression::selection_repr(filter.exclude_expressions.as_ref()).as_bytes());
-    *key.finalize().as_bytes()
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{

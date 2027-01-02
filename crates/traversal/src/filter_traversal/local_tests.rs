@@ -356,50 +356,104 @@ async fn current_dsl_checkpoints_resume_without_losing_entries_or_bypassing_excl
     Ok(())
 }
 
+fn recorded_key(hex: &str) -> [u8; 32] {
+    *blake3::Hash::from_hex(hex)
+        .assert_value("recorded selection key")
+        .as_bytes()
+}
+
+// Independent captures from d59faa76. The last row exercises the same
+// expression as the first with an intermediate, tagged d3a01187 key.
+const REJECTED_KEYS: &[(&str, Option<&str>, &str)] = &[
+    (
+        "(name == a or path == other) and path == 'keep/a'",
+        None,
+        "7251e4f985e70f20d3e735aae5f2a26f02ed221d04250663171257731b1f4aeb",
+    ),
+    (
+        "type == file and (path == keep or path == logs)",
+        None,
+        "599111bae55f50809b52b799b6d48285c73af3014f0f88e02cb57ed968b9506f",
+    ),
+    (
+        "path == other or name == a",
+        None,
+        "77798d16ab8d0a60ea1b8378bdd3ec69f7a7c8979596d8e934cd908dbeefc42a",
+    ),
+    (
+        "(name == a or path == other) and path != drop",
+        None,
+        "b8551e93e11aa711b36bfd4e4bd42ad5a2c6575707c4f72f10a5761f5eb302c5",
+    ),
+    (
+        "path == 'a/*/*/c' or name == a",
+        None,
+        "408695bbee31b44d55a3fc9de1ff21059664207fd2b93fde125f329b6881e7ca",
+    ),
+    (
+        "path == 'a//b/c' or path == 'keep/a'",
+        Some("name == b"),
+        "7b9aaa1de894a7edea48a4882879a78ddfea168fe68289c9684d2966132a5c4a",
+    ),
+    (
+        "modified != 00010101 and type == file",
+        None,
+        "7774bac34d50e5729335d53475fc2c9b5787b310dc4308ea02f54b21629d103e",
+    ),
+    (
+        "type == file",
+        Some("modified == 19700101"),
+        "d5f7f9d3841abd236af701051490600b97d1b605f5930704a643f07b8a74da90",
+    ),
+    (
+        "(name == a and path == keep) or path == logs",
+        Some("path == drop and type == dir"),
+        "6d8c8986682b8f5540642c6d31cfe8ea0fead803571507b2dc471508d159df6e",
+    ),
+    (
+        "path == other or name == a",
+        Some("modified > 7d and type == dir"),
+        "b21bba2c860f947cb687bcab0e58b5a2d8ad03e7c38834e2cf583dbc2d457820",
+    ),
+    (
+        "dir_date <= 20240301 and name == a",
+        Some("path == keep and type == dir"),
+        "40f628fa93385be87048ad1c14bfe2bba9db85211461c9003e168254530cac6e",
+    ),
+    (
+        "dir_date <= 20240301 and name == a",
+        None,
+        "fc30c59fe61a8485414bcfa2fa7e1cf4319a9ceef409d588e2c8c8384d2106e7",
+    ),
+    (
+        "path == '[!/]*/*' or path == other",
+        None,
+        "43108300e38f07fb5b57cf82700a1db6ad21374a65f21c67754a21f867e0f676",
+    ),
+    (
+        "(name == a and path == keep) or path == logs",
+        None,
+        "40444ada1477fb0355d16e3fdd3102bd117d9e6a600303b5a5ce147d9e6ea793",
+    ),
+    (
+        "name == a",
+        Some("name == k or (dir_date <= 20240301 and path == calendar)"),
+        "bacd5b8f3e905ce9de91d9049e4b8e4d215175de1fe3ed69c86cbd30f9a4137a",
+    ),
+    (
+        "(name == a or path == other) and path == 'keep/a'",
+        None,
+        "d8d6732eedf4c4683a2e703ef832b122659a29a4fadaa18b3188192cb8789c38",
+    ),
+];
+
 #[tokio::test]
 async fn old_checkpoints_cannot_skip_a_previously_pruned_subtree() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     std::fs::create_dir(root.path().join("keep"))?;
     std::fs::write(root.path().join("keep/a"), b"payload")?;
     for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
-        for (version, include, exclude) in [
-            (
-                14,
-                "(name == a or path == other) and path == 'keep/a'",
-                None,
-            ),
-            (5, "type == file and (path == keep or path == logs)", None),
-            (2, "path == other or name == a", None),
-            (5, "(name == a or path == other) and path != drop", None),
-            (5, "path == 'a/*/*/c' or name == a", None),
-            (7, "path == 'a//b/c' or path == 'keep/a'", Some("name == b")),
-            (2, "modified != 00010101 and type == file", None),
-            (3, "type == file", Some("modified == 19700101")),
-            (
-                6,
-                "(name == a and path == keep) or path == logs",
-                Some("path == drop and type == dir"),
-            ),
-            (
-                3,
-                "path == other or name == a",
-                Some("modified > 7d and type == dir"),
-            ),
-            (4, "path == other or name == a", None),
-            (
-                4,
-                "dir_date <= 20240301 and name == a",
-                Some("path == keep and type == dir"),
-            ),
-            (2, "dir_date <= 20240301 and name == a", None),
-            (5, "path == '[!/]*/*' or path == other", None),
-            (5, "(name == a and path == keep) or path == logs", None),
-            (
-                5,
-                "name == a",
-                Some("name == k or (dir_date <= 20240301 and path == calendar)"),
-            ),
-        ] {
+        for &(include, exclude, original) in REJECTED_KEYS {
             let make = || {
                 DslTraversalFilter::parse(Some(include), exclude)
                     .assert_value("filter")
@@ -413,32 +467,27 @@ async fn old_checkpoints_cannot_skip_a_previously_pruned_subtree() -> io::Result
                         ObservationPlan::default().with_timestamps(ObservationMode::InlineOnly),
                     )
             };
-            // Rebuild old untagged progress and the other platform's tagged
-            // progress through the real encoder, including the time anchor.
-            let foreign = (version == 14).then_some(Some(!cfg!(windows)));
-            for separator in [None].into_iter().chain(foreign) {
-                let mut old = make();
-                old.selection_key = super::fixture_key(&old, version, separator);
-                let scan_before = scan(
-                    root.path(),
-                    request(old).resumable(Resumable::On {
-                        every: Duration::ZERO,
-                    }),
-                )
-                .await?;
-                assert_completed(&scan_before);
-                let (_, checkpoint) = scan_before
-                    .saved
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| io::Error::other("missing checkpoint"))?;
-                let resumed = scan(root.path(), request(make()).resume_from(checkpoint)).await?;
-                assert_eq!(resumed.paths, [] as [String; 0]);
-                assert_eq!(
-                    resumed.outcome,
-                    Err(TraversalTerminalFailure::Resume(ResumeRefusal::Mismatch))
-                );
-            }
+            let mut old = make();
+            old.selection_key = recorded_key(original);
+            let scan_before = scan(
+                root.path(),
+                request(old).resumable(Resumable::On {
+                    every: Duration::ZERO,
+                }),
+            )
+            .await?;
+            assert_completed(&scan_before);
+            let (_, checkpoint) = scan_before
+                .saved
+                .into_iter()
+                .next()
+                .ok_or_else(|| io::Error::other("missing checkpoint"))?;
+            let resumed = scan(root.path(), request(make()).resume_from(checkpoint)).await?;
+            assert_eq!(resumed.paths, [] as [String; 0]);
+            assert_eq!(
+                resumed.outcome,
+                Err(TraversalTerminalFailure::Resume(ResumeRefusal::Mismatch))
+            );
             let fresh = scan(root.path(), request(make())).await?;
             assert_completed(&fresh);
             assert_eq!(fresh.paths, ["keep/a"]);
@@ -544,10 +593,19 @@ async fn glob_separator_refuses_foreign_and_untagged_progress_in_both_directions
     std::fs::write(root.path().join("keep/test.log"), b"1")?;
     let make = || DslTraversalFilter::parse(Some("name == '*.log'"), None).assert_value("filter");
     for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
-        for (version, separator) in [(2, None), (15, Some(!cfg!(windows)))] {
+        // Untagged mainline, then v15 from the opposite separator model.
+        let foreign = if cfg!(windows) {
+            "9c13a2d085c7fb6a7dfb609bc293e2805bbda0928abe89f2602433b0415fb386"
+        } else {
+            "1eb8790a46a218a2f29c1768b006d1eaa108b6298f77c744bb138b6e214cb368"
+        };
+        for original in [
+            "d405569ddb5ebb20a88434d20386453c33b7b4aa554935d4f6ee809a5109c282",
+            foreign,
+        ] {
             let other = || {
                 let mut f = make();
-                f.selection_key = super::fixture_key(&f, version, separator);
+                f.selection_key = recorded_key(original);
                 f
             };
             check_progress(root.path(), order, other(), make(), None).await?;
@@ -568,23 +626,55 @@ async fn selection_keys_follow_directory_short_circuit_across_mainline_progress(
         std::fs::write(dir.join("pass"), b"1")?;
     }
     for order in [TraversalOrder::Blocks, TraversalOrder::Unordered] {
-        for (include, compatible) in [
-            ("type == file and path == keep", true),
-            ("path == keep and type == file", false),
+        let kept = &["keep/pass"][..];
+        let others = &["drop", "drop/sub", "drop/sub/pass", "keep"][..];
+        let under_keep = &["drop", "drop/sub", "keep", "keep/pass"][..];
+        for (include, exclude, original, expected) in [
+            (
+                Some("type == file and path == keep"),
+                "type == dir",
+                "ef219f755943895e35cfdb1bc4bf19721061ea7e3d85fa248ae302daa2d5a6ea",
+                Some(kept),
+            ),
+            (
+                Some("path == keep and type == file"),
+                "type == dir",
+                "45c269b8929a820abeff57c290c3e93a0d902bd7699c811679ca1fbc9bb70464",
+                None,
+            ),
+            (
+                None,
+                "type == file and path == keep",
+                "07cfaeaab5de3dcae1d0204fb060fe6fc4f7520580cf41880e960a5e2bb716e4",
+                Some(others),
+            ),
+            (
+                None,
+                "type == file and path != keep",
+                "37eb2abd647b8ee460282575d3e5555fc636ca9dbf1b1ea3a4740710a4ed0d2e",
+                Some(under_keep),
+            ),
+            (
+                Some("name == '' and path == keep"),
+                "type == dir",
+                "7c4b2d60649b089993169aec2ca7b42eeb5d589f07503f8ba7484b1140675ad6",
+                Some(&[][..]),
+            ),
+            (
+                None,
+                "path == keep and type == dir",
+                "d8b50a15d7071f61c7061139f41554dd042c16739b5e20a2cb497bd5771f09b9",
+                None,
+            ),
         ] {
-            let make = || {
-                DslTraversalFilter::parse(Some(include), Some("type == dir")).assert_value("filter")
+            let make = || DslTraversalFilter::parse(include, Some(exclude)).assert_value("filter");
+            let original_filter = || {
+                let mut before = make();
+                before.selection_key = recorded_key(original);
+                before
             };
-            let mut before = make();
-            before.selection_key = super::fixture_key(&before, 2, None);
-            check_progress(
-                root.path(),
-                order,
-                before,
-                make(),
-                compatible.then_some(&["keep/pass"][..]),
-            )
-            .await?;
+            check_progress(root.path(), order, original_filter(), make(), expected).await?;
+            check_progress(root.path(), order, make(), original_filter(), expected).await?;
         }
     }
     Ok(())

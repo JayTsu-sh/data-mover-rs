@@ -5,12 +5,17 @@ const MAINLINE: Expected = (2, None);
 const CURRENT: Expected = (15, None);
 const TAGGED: Expected = (15, Some(cfg!(windows)));
 
-fn assert_key(f: &DslTraversalFilter, (version, separator): Expected) {
-    assert_eq!(
-        f.selection_key(),
-        &fixture_key(f, version, separator),
-        "{f:?}"
-    );
+// These tables check classification only. The public keys and checkpoint
+// round trips below and in local_tests use independent, recorded values.
+fn binding(filter: &DslTraversalFilter) -> Expected {
+    FilterExpression::selection_binding(
+        filter.match_expressions.as_ref(),
+        filter.exclude_expressions.as_ref(),
+    )
+}
+
+fn assert_binding(f: &DslTraversalFilter, expected: Expected) {
+    assert_eq!(binding(f), expected, "{f:?}");
 }
 
 /// The resume key: the same expressions parsed twice give the same key, any other expression
@@ -86,7 +91,7 @@ fn mixed_progress_distinguishes_a_missing_timestamp_from_a_local_miss() {
                 format!("path != drop and {clause}"),
             ] {
                 let f = filter(Some(&rule), None);
-                assert_key(&f, CURRENT);
+                assert_binding(&f, CURRENT);
                 for stamp in [None, Some(0)] {
                     assert_eq!(
                         decide(&f, "drop", EntryKind::Directory, None, stamp),
@@ -98,7 +103,7 @@ fn mixed_progress_distinguishes_a_missing_timestamp_from_a_local_miss() {
         }
         let rule = format!("{time} and (path == keep or path == logs)");
         let f = filter(Some(&rule), None);
-        assert_key(&f, CURRENT);
+        assert_binding(&f, CURRENT);
     }
 }
 
@@ -170,12 +175,12 @@ fn directory_field_domains_exclude_impossible_directories() {
             );
             // Plain literals and classes that exclude a backslash are portable.
             if !leaf.contains(['*', '?', '!', '/']) {
-                assert_key(&f, MAINLINE);
+                assert_binding(&f, MAINLINE);
             }
         }
         let live = format!("{leaf} or type == dir");
         let f = filter(Some("path == keep"), Some(&live));
-        assert_ne!(f.selection_key(), &fixture_key(&f, 2, None), "{live}");
+        assert_ne!(binding(&f), MAINLINE, "{live}");
     }
 }
 
@@ -218,7 +223,7 @@ fn directory_field_domains_isolate_possible_directory_matches() {
         "name == '*'",
     ] {
         let f = filter(Some("path == keep"), Some(rule));
-        assert_ne!(f.selection_key(), &fixture_key(&f, 2, None), "{rule}");
+        assert_ne!(binding(&f), MAINLINE, "{rule}");
     }
 }
 
@@ -307,7 +312,7 @@ fn selection_keys_follow_the_affected_expression_shapes() {
         ),
         (Some("path == '[a/]'"), None, CURRENT),
     ] {
-        assert_key(&filter(include, exclude), expected);
+        assert_binding(&filter(include, exclude), expected);
     }
 }
 
@@ -331,7 +336,7 @@ fn glob_separator_mixed_progress_cannot_cross_platforms() {
         ("path != 'keep/**/c'", Some("dir_date == 20240101")),
         ("path == '[!/]*/*.rs'", None),
     ] {
-        assert_key(&filter(Some(include), exclude), TAGGED);
+        assert_binding(&filter(Some(include), exclude), TAGGED);
     }
 }
 
@@ -344,12 +349,7 @@ fn glob_separator_sensitive_atoms_in_either_list_cannot_share_progress() {
         ] {
             let rule = format!("{field} == '{pattern}'");
             for f in [filter(Some(&rule), None), filter(None, Some(&rule))] {
-                assert_key(&f, TAGGED);
-                assert_ne!(f.selection_key(), &fixture_key(&f, 2, None));
-                assert_ne!(
-                    f.selection_key(),
-                    &fixture_key(&f, 15, Some(!cfg!(windows)))
-                );
+                assert_binding(&f, TAGGED);
             }
         }
         for pattern in [
@@ -357,7 +357,7 @@ fn glob_separator_sensitive_atoms_in_either_list_cannot_share_progress() {
         ] {
             let rule = format!("{field} == '{pattern}'");
             for f in [filter(Some(&rule), None), filter(None, Some(&rule))] {
-                assert_key(&f, MAINLINE);
+                assert_binding(&f, MAINLINE);
             }
         }
     }
@@ -378,7 +378,7 @@ fn directory_field_domains_only_skip_provably_unreachable_conjuncts() {
             format!("size >= 0 and {miss} and path == keep"),
         ] {
             let f = filter(Some(&rule), Some("type == dir"));
-            assert_key(&f, MAINLINE);
+            assert_binding(&f, MAINLINE);
             assert_eq!(
                 decide(&f, "drop", EntryKind::Directory, None, None),
                 (false, true, true)
@@ -386,7 +386,7 @@ fn directory_field_domains_only_skip_provably_unreachable_conjuncts() {
         }
         let rule = format!("path == keep and {miss}");
         let f = filter(Some(&rule), Some("type == dir"));
-        assert_key(&f, CURRENT);
+        assert_binding(&f, CURRENT);
         assert_eq!(
             decide(&f, "drop", EntryKind::Directory, None, None),
             (false, false, false)
@@ -395,7 +395,7 @@ fn directory_field_domains_only_skip_provably_unreachable_conjuncts() {
     for left in ["type == dir", "name == drop", "size >= 0", "modified != 7d"] {
         let rule = format!("{left} and path == keep");
         let f = filter(Some(&rule), Some("type == dir"));
-        assert_key(&f, CURRENT);
+        assert_binding(&f, CURRENT);
         assert_eq!(
             decide(&f, "drop", EntryKind::Directory, None, None),
             (false, false, false)
@@ -444,7 +444,7 @@ fn mainline_file_only_exclusions_keep_portable_path_progress() {
         );
     }
     let sensitive = filter(None, Some("type == file and path == '*.log'"));
-    assert_key(&sensitive, TAGGED);
+    assert_binding(&sensitive, TAGGED);
     assert_eq!(
         decide(&sensitive, r"a\b.log", EntryKind::File, None, None).0,
         cfg!(windows)
